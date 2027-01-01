@@ -1305,9 +1305,17 @@ mod game {
         play_script: Option<crate::play_script::PlayScriptSession>,
         play_audio_metrics: Option<Arc<crate::play_script::AudioPlayMetrics>>,
         play_script_field_audio_obs: Vec<fn64_audio::AudioUnderrunObservation>,
+        play_script_field_audio_dropped: u64,
         play_last_ai_buffers: u64,
         #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
-        play_cpu_receipt: Option<fn64_cpu_runtime::CpuRunReceipt>,
+        play_pre_cpu_receipt: Option<fn64_cpu_runtime::CpuRunReceipt>,
+        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+        play_window_cpu_receipt: Option<fn64_cpu_runtime::CpuRunReceipt>,
+        play_end_canonical: u64,
+        play_end_batched_idle: u64,
+        play_staged_hd_source: Option<StagedHdPinSource>,
+        play_staged_native_sig: Option<((u32, u32), u64)>,
+        play_staged_resident_sig: Option<(u32, u32, u32, u64)>,
         play_execution_lane: crate::netplay::ExecutionLane,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
@@ -1511,6 +1519,34 @@ mod game {
         hud_timing: crate::stack::HudTiming,
     }
 
+    /// Lazy readback handle for the currently staged enhanced geometry raster,
+    /// retained only during `--play-script` runs so `Stage::Keep` (`FrameChoice::Hold`)
+    /// pin fields can hash the exact 4x/HD pixels on screen without per-field readback.
+    enum StagedHdPinSource {
+        Resident {
+            width: u32,
+            height: u32,
+            image: Arc<dyn fn64_render::ResidentPresentationImage>,
+        },
+        PreHashed(String),
+    }
+
+    impl StagedHdPinSource {
+        fn hash(&self) -> Option<String> {
+            match self {
+                Self::Resident {
+                    width,
+                    height,
+                    image,
+                } => image
+                    .read_rgba8()
+                    .ok()
+                    .map(|px| crate::play_script::hash_rgba8(*width, *height, &px)),
+                Self::PreHashed(digest) => Some(digest.clone()),
+            }
+        }
+    }
+
     /// `fn64-emu`'s record of one prepared field: what a successful
     /// presentation of it must attribute, sealed at preparation because only
     /// this thread holds the bytes and the ABI state they came from.
@@ -1531,6 +1567,7 @@ mod game {
         presented_post_vi: bool,
         staged_render_scale: u32,
         staged_geometry_field: Option<fn64_render::PresentedPostViField>,
+        play_picture: Option<crate::play_script::PreparedPlayPicture>,
         requested: u32,
         native_diagnostic: bool,
         /// Sampled only for a heartbeat-carrying frame.
@@ -1577,12 +1614,21 @@ mod game {
                     .staged_geometry_field
                     .as_ref()
                     .map(fn64_render::PresentedPostViField::share_native_field),
+                play_picture: None,
                 requested: self.requested,
                 native_diagnostic: self.native_diagnostic,
                 checkpoint: None,
                 policy_before: self.policy_before,
                 present_cache_generation: self.present_cache_generation,
                 census_origin: None,
+            }
+        }
+
+        pub(super) fn carry_play_picture_from(&mut self, older: &Self) {
+            if let (Some(newer), Some(older)) =
+                (self.play_picture.as_mut(), older.play_picture.as_ref())
+            {
+                newer.carry_stage_from(older);
             }
         }
     }
@@ -3133,6 +3179,7 @@ mod game {
                     script,
                     ps.report.clone(),
                     ps.fields,
+                    ps.play_window_start,
                     &ps.pin_fields,
                     knobs.audio.enabled && audio_controls.is_some(),
                     play_audio_metrics.clone(),
@@ -3347,10 +3394,6 @@ mod game {
                 .unwrap_or_else(|error| {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
-            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-            if play_script.is_some() {
-                fn64_abi::recompiled::set_dynamic_mapped_execution_telemetry_enabled(true);
-            }
             #[cfg(not(fn64_game_linked))]
             if let Some(group) = parsed_memory_rules {
                 let group_label = group.label().to_owned();
@@ -3626,9 +3669,17 @@ mod game {
                 play_script,
                 play_audio_metrics,
                 play_script_field_audio_obs: Vec::new(),
+                play_script_field_audio_dropped: 0,
                 play_last_ai_buffers: fn64_abi::audio_output_stats().ai_buffers,
                 #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
-                play_cpu_receipt: None,
+                play_pre_cpu_receipt: None,
+                #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+                play_window_cpu_receipt: None,
+                play_end_canonical: 0,
+                play_end_batched_idle: 0,
+                play_staged_hd_source: None,
+                play_staged_native_sig: None,
+                play_staged_resident_sig: None,
                 play_execution_lane: lane,
                 netplay,
                 in_flight_field: None,
@@ -4220,6 +4271,8 @@ mod game {
             if self.play_script.is_some() {
                 self.play_script_field_audio_obs
                     .extend_from_slice(&self.audio_underrun_observation_scratch);
+                self.play_script_field_audio_dropped =
+                    self.play_script_field_audio_dropped.saturating_add(dropped);
             }
             self.audio_underrun_seq
                 .record(&self.audio_underrun_observation_scratch, dropped);
@@ -4779,24 +4832,6 @@ mod game {
                 self.last_resident_post_vi = None;
                 self.rgba_holds_a_frame = true;
             }
-            if let Some(ps) = self.play_script.as_mut() {
-                let field_num = ps.current_field_number();
-                if self.rgba_holds_a_frame {
-                    ps.observe_materialized_picture(
-                        field_num,
-                        self.fb_width as u32,
-                        self.fb_height as u32,
-                        &self.rgba,
-                    );
-                } else if let Some(field) = resident_post_vi_fast.as_ref() {
-                    let origin = field
-                        .presentation()
-                        .scanout
-                        .registers()
-                        .map_or(0, |r| r.origin());
-                    ps.observe_resident_picture(origin, field.width(), field.height(), swap_count);
-                }
-            }
             if let Some(rom) = crate::box_art::take_boot_request(
                 &mut self.boot_art,
                 !blank && self.rgba_holds_a_frame,
@@ -4959,8 +4994,11 @@ mod game {
                 }
             };
             let has_geometry_control = self.video.geometry_control.is_some();
+            let play_field_num = self.play_script.as_ref().map(|ps| ps.current_field_number());
+            let mut play_picture: Option<crate::play_script::PreparedPlayPicture> = None;
             let stage = match selection {
                 FrameChoice::Buffered(field) => {
+                    let mut pin_hd_hash: Option<String> = None;
                     if let Ok(image) = field.presentation_geometry() {
                         let inferred_ws = fn64_render_wgpu::PresentationWidescreenMode::infer_from_geometry_width(
                             field.width(),
@@ -4993,6 +5031,34 @@ mod game {
                                 image.height()
                             );
                         }
+                        if play_field_num.is_some() {
+                            if play_wants_pin {
+                                pin_hd_hash = image.try_rgba8().ok().map(|px| {
+                                    crate::play_script::hash_rgba8(
+                                        image.width(),
+                                        image.height(),
+                                        px,
+                                    )
+                                });
+                            }
+                            self.play_staged_hd_source = if let Some(res) = image.resident_image() {
+                                Some(StagedHdPinSource::Resident {
+                                    width: image.width(),
+                                    height: image.height(),
+                                    image: Arc::clone(res),
+                                })
+                            } else if let Some(digest) = pin_hd_hash.as_ref() {
+                                Some(StagedHdPinSource::PreHashed(digest.clone()))
+                            } else {
+                                image.try_rgba8().ok().map(|px| {
+                                    StagedHdPinSource::PreHashed(crate::play_script::hash_rgba8(
+                                        image.width(),
+                                        image.height(),
+                                        px,
+                                    ))
+                                })
+                            };
+                        }
                         self.staged_render_scale = requested;
                         self.staged_scale_fallback = None;
                         self.staged_geometry_field = Some(field.share_native_field());
@@ -5009,6 +5075,57 @@ mod game {
                             native_diagnostic,
                         );
                         self.staged_geometry_field = None;
+                        self.play_staged_hd_source = None;
+                    }
+                    if let Some(field_number) = play_field_num {
+                        let (native_signature, resident_signature, pin_native_hash) =
+                            if play_wants_pin || field.resident_image().is_none() {
+                                if let Ok(px) = field.try_rgba8() {
+                                    let h = crate::play_script::fnv1a_64_dimensioned(
+                                        field.width(),
+                                        field.height(),
+                                        px,
+                                    );
+                                    (
+                                        Some(((field.width(), field.height()), h)),
+                                        None,
+                                        play_wants_pin.then(|| format!("{h:016x}")),
+                                    )
+                                } else {
+                                    let origin = field
+                                        .presentation()
+                                        .scanout
+                                        .registers()
+                                        .map_or(0, |r| r.origin());
+                                    (None, Some((origin, field.width(), field.height(), swap_count)), None)
+                                }
+                            } else {
+                                let origin = field
+                                    .presentation()
+                                    .scanout
+                                    .registers()
+                                    .map_or(0, |r| r.origin());
+                                (None, Some((origin, field.width(), field.height(), swap_count)), None)
+                            };
+                        self.play_staged_native_sig = native_signature;
+                        self.play_staged_resident_sig = resident_signature;
+                        let pins = if play_wants_pin {
+                            vec![crate::play_script::PinnedPictureHash {
+                                field_number,
+                                native_hash: pin_native_hash,
+                                hd_hash: pin_hd_hash,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        play_picture = Some(crate::play_script::PreparedPlayPicture {
+                            native_signature,
+                            resident_signature,
+                            is_hd: self.staged_render_scale > 1,
+                            is_widescreen: self.video.field_camera
+                                != crate::video_config::CameraAspect::Original,
+                            pins,
+                        });
                     }
                     post_vi(field, self.video.field_camera)
                 }
@@ -5028,10 +5145,59 @@ mod game {
                         native_diagnostic,
                     );
                     self.staged_geometry_field = None;
-                    post_vi(
-                        current_field.take().expect("checked is_some above"),
-                        self.video.field_camera,
-                    )
+                    self.play_staged_hd_source = None;
+                    let field = current_field.take().expect("checked is_some above");
+                    if let Some(field_number) = play_field_num {
+                        let (native_signature, resident_signature, pin_native_hash) =
+                            if play_wants_pin || field.resident_image().is_none() {
+                                if let Ok(px) = field.try_rgba8() {
+                                    let h = crate::play_script::fnv1a_64_dimensioned(
+                                        field.width(),
+                                        field.height(),
+                                        px,
+                                    );
+                                    (
+                                        Some(((field.width(), field.height()), h)),
+                                        None,
+                                        play_wants_pin.then(|| format!("{h:016x}")),
+                                    )
+                                } else {
+                                    let origin = field
+                                        .presentation()
+                                        .scanout
+                                        .registers()
+                                        .map_or(0, |r| r.origin());
+                                    (None, Some((origin, field.width(), field.height(), swap_count)), None)
+                                }
+                            } else {
+                                let origin = field
+                                    .presentation()
+                                    .scanout
+                                    .registers()
+                                    .map_or(0, |r| r.origin());
+                                (None, Some((origin, field.width(), field.height(), swap_count)), None)
+                            };
+                        self.play_staged_native_sig = native_signature;
+                        self.play_staged_resident_sig = resident_signature;
+                        let pins = if play_wants_pin {
+                            vec![crate::play_script::PinnedPictureHash {
+                                field_number,
+                                native_hash: pin_native_hash,
+                                hd_hash: None,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        play_picture = Some(crate::play_script::PreparedPlayPicture {
+                            native_signature,
+                            resident_signature,
+                            is_hd: false,
+                            is_widescreen: self.video.field_camera
+                                != crate::video_config::CameraAspect::Original,
+                            pins,
+                        });
+                    }
+                    post_vi(field, self.video.field_camera)
                 }
                 FrameChoice::Current
                     if current_field.is_none()
@@ -5049,15 +5215,41 @@ mod game {
                         native_diagnostic,
                     );
                     self.staged_geometry_field = None;
+                    self.play_staged_hd_source = None;
                     #[cfg(feature = "field-costs")]
                     let _cost = fn64_runtime::field_costs::picture(
                         fn64_runtime::field_costs::Picture::Stage,
                     );
                     self.field_history = Default::default();
+                    let width = self.fb_width as u32;
+                    let height = self.fb_height as u32;
+                    if let Some(field_number) = play_field_num {
+                        let h = crate::play_script::fnv1a_64_dimensioned(width, height, &self.rgba);
+                        let native_signature = Some(((width, height), h));
+                        self.play_staged_native_sig = native_signature;
+                        self.play_staged_resident_sig = None;
+                        let pins = if play_wants_pin {
+                            vec![crate::play_script::PinnedPictureHash {
+                                field_number,
+                                native_hash: Some(format!("{h:016x}")),
+                                hd_hash: None,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        play_picture = Some(crate::play_script::PreparedPlayPicture {
+                            native_signature,
+                            resident_signature: None,
+                            is_hd: false,
+                            is_widescreen: self.video.field_camera
+                                != crate::video_config::CameraAspect::Original,
+                            pins,
+                        });
+                    }
                     Stage::Native {
                         rgba: self.rgba.clone(),
-                        width: self.fb_width as u32,
-                        height: self.fb_height as u32,
+                        width,
+                        height,
                     }
                 }
                 FrameChoice::Hold | FrameChoice::Current => {
@@ -5068,18 +5260,56 @@ mod game {
                         has_geometry_control,
                         native_diagnostic,
                     );
+                    if let Some(field_number) = play_field_num {
+                        let is_hd = self.staged_render_scale > 1;
+                        let pins = if play_wants_pin {
+                            let pin_native_hash = if self.rgba_holds_a_frame {
+                                Some(crate::play_script::hash_rgba8(
+                                    self.fb_width as u32,
+                                    self.fb_height as u32,
+                                    &self.rgba,
+                                ))
+                            } else {
+                                self.last_resident_post_vi.as_ref().and_then(|field| {
+                                    field.try_rgba8().ok().map(|px| {
+                                        crate::play_script::hash_rgba8(
+                                            field.width(),
+                                            field.height(),
+                                            px,
+                                        )
+                                    })
+                                })
+                            };
+                            let pin_hd_hash = is_hd
+                                .then(|| {
+                                    self.play_staged_hd_source
+                                        .as_ref()
+                                        .and_then(StagedHdPinSource::hash)
+                                })
+                                .flatten();
+                            vec![crate::play_script::PinnedPictureHash {
+                                field_number,
+                                native_hash: pin_native_hash,
+                                hd_hash: pin_hd_hash,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        play_picture = Some(crate::play_script::PreparedPlayPicture {
+                            native_signature: self.play_staged_native_sig,
+                            resident_signature: self.play_staged_resident_sig,
+                            is_hd,
+                            is_widescreen: self.video.field_camera
+                                != crate::video_config::CameraAspect::Original,
+                            pins,
+                        });
+                    }
                     Stage::Keep
                 }
             };
             // The identity consumers of a successful submission, decided now:
             // the window reports success later, and only this thread holds
             // the bytes. Ordinary fields still skip the serial FNV pass.
-            if let Some(ps) = self.play_script.as_mut() {
-                if self.video.field_camera != crate::video_config::CameraAspect::Original {
-                    let field_num = ps.current_field_number();
-                    ps.note_widescreen_field(field_num);
-                }
-            }
             let hash_required = (presentation_identity.is_some()
                 && self.presentation_trace.is_enabled())
                 || (presentation_identity.is_some()
@@ -5130,6 +5360,7 @@ mod game {
                     .staged_geometry_field
                     .as_ref()
                     .map(fn64_render::PresentedPostViField::share_native_field),
+                play_picture,
                 requested,
                 native_diagnostic,
                 checkpoint: heartbeat_due.then(|| GuestCheckpoint {
@@ -5222,6 +5453,7 @@ mod game {
                 if matches!(newer.stage, Stage::Keep) {
                     newer.record.picture_at = older.record.picture_at;
                     newer.stage = older.stage;
+                    newer.record.carry_play_picture_from(&older.record);
                 }
                 newer
             });
@@ -5232,6 +5464,7 @@ mod game {
         /// `present` used to do inline, joined to the record of the field the
         /// attempt showed.
         fn on_present_report(&mut self, report: PresentReport) {
+            let fresh_submission = report.record.is_some();
             let record = match report.record {
                 Some(record) => {
                     assert_eq!(record.seq, report.seq, "present report names another frame");
@@ -5283,10 +5516,12 @@ mod game {
             };
             let presented_at = report.ended;
             self.perf.submitted(presented_at, record.picture_at);
-            if let Some(ps) = self.play_script.as_mut() {
-                ps.note_submitted_present();
-            }
             let game_surface = !report.overlay_open_before && !report.overlay_active_after;
+            if game_surface && fresh_submission {
+                if let Some(ps) = self.play_script.as_mut() {
+                    ps.note_submitted_present(record.play_picture.as_ref());
+                }
+            }
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if game_surface {
                 self.play_submitted(record.picture_at);
@@ -5931,6 +6166,15 @@ mod game {
             }
             // Scanout production is independent of presentation: drain every
             // pump so suppression cannot retain unbounded observations.
+            // Interleaving closed: the audio callback pushes underrun
+            // observations BEFORE incrementing the cumulative health atomics
+            // (`crates/fn64-audio/src/lib.rs`), so snapshotting `audio_stream_health()`
+            // BEFORE draining observations guarantees every slot counted in
+            // `play_audio_health` already has its observation enqueued.
+            let play_audio_health = self
+                .play_script
+                .as_ref()
+                .and_then(|_| fn64_abi::audio_stream_health());
             self.drain_vi_scanout_trace();
             self.drain_audio_underrun_trace();
             let completed_at = std::time::Instant::now();
@@ -5948,6 +6192,8 @@ mod game {
                         .as_ref()
                         .is_some_and(|m| m.ever_activated() && !m.in_idle_gap());
                 let obs = std::mem::take(&mut self.play_script_field_audio_obs);
+                let dropped_obs = std::mem::take(&mut self.play_script_field_audio_dropped);
+                let audio_stream_hz = fn64_abi::audio_rates().map(|(_, stream)| stream);
                 ps.finish_field(
                     pump_wall,
                     play_cpu_dur,
@@ -5955,9 +6201,12 @@ mod game {
                     self.ui.window_open,
                     self.ui.surface_occluded,
                     self.ui.window_minimized,
+                    self.ui.window_focused,
                     self.ui.occlusion_epoch,
-                    fn64_abi::audio_stream_health(),
+                    play_audio_health,
+                    audio_stream_hz,
                     &obs,
+                    dropped_obs,
                     ai_busy,
                 );
             }
@@ -6030,13 +6279,11 @@ mod game {
                 .is_some_and(|ps| ps.wants_pin_hash(ps.current_field_number()));
             if self.ui.surface_occluded {
                 // Hidden windows can stop receiving RedrawRequested. CPU-side
-                // diagnostics still consume each completed field.
+                // diagnostics still consume each completed field. Play-script
+                // picture counters count strictly on acknowledged game-surface
+                // presents, so occluded fields must not synthesize presents.
                 if self.needs_every_presentation() {
                     self.publish_frame(endpoint);
-                } else if self.play_script.is_some() {
-                    // Observe pin hashes, unique presents, and HD counters even
-                    // on occluded runs while `window_visible_all_seconds` stays false.
-                    let _ = self.prepare_frame();
                 }
             } else if (!suppress_pump_redraw || play_wants_pin)
                 && self
@@ -6052,10 +6299,16 @@ mod game {
                     self.invalidate_present_cache();
                 }
             }
-            if self.play_script.as_ref().is_some_and(|ps| ps.is_complete()) {
-                self.exit_path = "play-script-complete";
-                self.drain_reports_on_exit = true;
-                return Flow::Exit;
+            if let Some(ps) = self.play_script.as_mut() {
+                if ps.is_complete() {
+                    self.exit_path = "play-script-complete";
+                    self.drain_reports_on_exit = true;
+                    return Flow::Exit;
+                }
+                if ps.should_pause_for_play_window_start() {
+                    ps.mark_play_window_pause();
+                    return Flow::Exit;
+                }
             }
             self.settle_frame_trip()
         }
@@ -6527,6 +6780,7 @@ mod game {
                             ui.window_open,
                             ui.surface_occluded,
                             ui.window_minimized,
+                            ui.window_focused,
                             ui.occlusion_epoch,
                         );
                     }
@@ -6764,6 +7018,7 @@ mod game {
                                 ui.window_open,
                                 ui.surface_occluded,
                                 ui.window_minimized,
+                                ui.window_focused,
                                 ui.occlusion_epoch,
                             );
                         }
@@ -6795,6 +7050,76 @@ mod game {
         }
     }
 
+    fn snapshot_play_instruction_counters() -> (u64, u64) {
+        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+        {
+            (
+                fn64_abi::recompiled::canonical_block_charged_instructions_v1().unwrap_or(0),
+                fn64_abi::recompiled::batched_idle_instructions(),
+            )
+        }
+        #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
+        {
+            (0, 0)
+        }
+    }
+
+    /// Drive `run_paced` for a play-script session, splitting `measure_cpu_run`
+    /// into at most two segments (pre-window boot + measured play window) so
+    /// `play_native_share` measures strictly `[play_start_field ..= fields_run]`
+    /// without per-field `RunState` allocation overhead.
+    fn run_play_script_paced(shell: &mut Shell, endpoint: &Endpoint) {
+        let Some(play_start_field) = shell.play_script.as_ref().map(|ps| ps.play_start_field())
+        else {
+            run_paced(&mut *shell, endpoint);
+            return;
+        };
+        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+        {
+            if play_start_field > 1 {
+                let ((), pre_receipt) =
+                    fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, endpoint));
+                shell.play_pre_cpu_receipt = Some(pre_receipt);
+                if shell
+                    .play_script
+                    .as_mut()
+                    .is_some_and(|ps| ps.take_play_window_pause())
+                {
+                    let (start_canonical, start_batched_idle) =
+                        snapshot_play_instruction_counters();
+                    if let Some(ps) = shell.play_script.as_mut() {
+                        ps.begin_play_window(start_canonical, start_batched_idle);
+                    }
+                    let ((), play_receipt) =
+                        fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, endpoint));
+                    shell.play_window_cpu_receipt = Some(play_receipt);
+                }
+            } else {
+                let ((), play_receipt) =
+                    fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, endpoint));
+                shell.play_window_cpu_receipt = Some(play_receipt);
+            }
+        }
+        #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
+        {
+            let _ = play_start_field;
+            run_paced(&mut *shell, endpoint);
+            if shell
+                .play_script
+                .as_mut()
+                .is_some_and(|ps| ps.take_play_window_pause())
+            {
+                if let Some(ps) = shell.play_script.as_mut() {
+                    ps.begin_play_window(0, 0);
+                }
+                run_paced(&mut *shell, endpoint);
+            }
+        }
+        let (end_canonical, end_batched_idle) = snapshot_play_instruction_counters();
+        shell.play_end_canonical = end_canonical;
+        shell.play_end_batched_idle = end_batched_idle;
+    }
+
     /// The whole life of `fn64-emu`: boot every thread-local ABI owner, hand
     /// the window what it needs, pace the guest, and tear the ABI down on this
     /// same thread before its TLS drops -- by the guard when anything after
@@ -6823,16 +7148,7 @@ mod game {
         // a source file (see `intake::hotkey_hint`).
         println!("{}", crate::intake::hotkey_hint(&ready.screenshot_dir));
         endpoint.announce_ready(ready);
-        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
-        if shell.play_script.is_some() {
-            let ((), receipt) =
-                fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, &endpoint));
-            shell.play_cpu_receipt = Some(receipt);
-        } else {
-            run_paced(&mut *shell, &endpoint);
-        }
-        #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
-        run_paced(&mut *shell, &endpoint);
+        run_play_script_paced(&mut *shell, &endpoint);
         #[cfg(not(fn64_game_linked))]
         if let Some(states) = &mut shell.save_states {
             states.finish();
@@ -7144,7 +7460,9 @@ mod game {
             #[cfg(fn64_game_linked)]
             let raw_sha = raw_sha_owned.as_deref();
             match crate::play_script::PlayScript::load(&ps.script, raw_sha)
-                .and_then(|script| script.resolve_run_plan(ps.fields, &ps.pin_fields))
+                .and_then(|script| {
+                    script.resolve_run_plan(ps.fields, ps.play_window_start, &ps.pin_fields)
+                })
             {
                 Ok(_) => {}
                 Err(err) => {
@@ -7424,43 +7742,26 @@ mod game {
                     }
                 }
             };
-            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+            #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
             let native_share = {
-                let canonical =
-                    fn64_abi::recompiled::canonical_block_charged_instructions_v1().unwrap_or(0);
-                let telem = fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1();
-                let rdram = shell.rdram.bytes();
-                if let Some(receipt) = shell.play_cpu_receipt.as_ref() {
-                    crate::play_script::native_share_from_cpu_receipt(
-                        canonical,
-                        receipt,
-                        Some((&telem, rdram)),
-                    )
-                } else {
-                    let (dyn_total, dyn_idle) =
-                        crate::play_script::classify_dynamic_telemetry(&telem, rdram);
-                    crate::play_script::compute_native_shares(
-                        canonical,
-                        0,
-                        dyn_total,
-                        dyn_idle,
-                        std::collections::BTreeMap::new(),
-                    )
-                }
-            };
-            #[cfg(all(fn64_cpu_runtime, fn64_game_linked))]
-            let native_share = {
-                if let Some(receipt) = shell.play_cpu_receipt.as_ref() {
-                    let native_total = receipt.counts().native.total_instructions();
-                    let canonical = fn64_abi::recompiled::canonical_block_charged_instructions_v1()
-                        .unwrap_or(native_total);
-                    crate::play_script::native_share_from_cpu_receipt(canonical, receipt, None)
-                } else {
-                    crate::play_script::NativeShareSummary::default()
-                }
+                let (start_canonical, start_batched_idle) = ps.play_window_start_counters();
+                crate::play_script::native_share_from_window_receipts(
+                    ps.play_start_field(),
+                    ps.fields_run(),
+                    shell.play_end_canonical,
+                    shell.play_end_batched_idle,
+                    start_canonical,
+                    start_batched_idle,
+                    shell.play_pre_cpu_receipt.as_ref(),
+                    shell.play_window_cpu_receipt.as_ref(),
+                )
             };
             #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
-            let native_share = crate::play_script::NativeShareSummary::default();
+            let native_share = crate::play_script::NativeShareSummary {
+                play_start_field: ps.play_start_field(),
+                play_end_field: ps.fields_run(),
+                ..Default::default()
+            };
             let report = ps.build_report(
                 outcome,
                 shell.identity.id(),
@@ -7470,8 +7771,6 @@ mod game {
                 shell.video.effective_scale_factor(),
                 widescreen,
                 native_share,
-                shell.geometry_playback.enhanced,
-                shell.geometry_playback.hd_sd_switches(),
                 shell.geometry_playback.refusal_reasons(),
                 final_audio_health,
                 audio_stream_hz,

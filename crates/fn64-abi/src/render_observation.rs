@@ -175,7 +175,57 @@ pub fn thread_cpu_time() -> Option<Duration> {
     Some(Duration::new(value.tv_sec as u64, value.tv_nsec as u32))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn thread_cpu_time() -> Option<Duration> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut core::ffi::c_void,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: `GetCurrentThread` returns the calling thread's pseudo-handle;
+    // all four `FileTime` pointers refer to valid, aligned local stack storage
+    // for the duration of the call and are not retained by `GetThreadTimes`.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks_100ns = |ft: FileTime| -> u64 {
+        (u64::from(ft.high_date_time) << 32) | u64::from(ft.low_date_time)
+    };
+    // `GetThreadTimes` reports kernel and user CPU time in 100 ns intervals.
+    let total_100ns = ticks_100ns(kernel).checked_add(ticks_100ns(user))?;
+    let secs = total_100ns / 10_000_000;
+    let nanos = ((total_100ns % 10_000_000) * 100) as u32;
+    Some(Duration::new(secs, nanos))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn thread_cpu_time() -> Option<Duration> {
     None
 }
@@ -1465,5 +1515,18 @@ mod tests {
         });
         assert!(trap.is_err());
         ENABLED.with(|cell| cell.set(false));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn thread_cpu_time_is_available_and_monotonic() {
+        let start = thread_cpu_time().expect("thread_cpu_time must succeed on Unix and Windows");
+        let mut acc = 0u64;
+        for i in 0..10_000u64 {
+            acc = acc.wrapping_add(i.wrapping_mul(31));
+        }
+        std::hint::black_box(acc);
+        let end = thread_cpu_time().expect("second thread_cpu_time call must succeed");
+        assert!(end >= start);
     }
 }

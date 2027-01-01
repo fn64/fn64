@@ -1565,6 +1565,7 @@ impl WindowApp {
             overlay_active: self.overlay.active(&self.video),
             surface_occluded: self.surface_occluded,
             window_minimized: self.window_minimized,
+            window_focused: self.window_focused,
             window_open: self.window.is_some(),
             occlusion_epoch: self.occlusion_epoch,
         };
@@ -1746,6 +1747,7 @@ impl WindowApp {
                 if matches!(frame.stage, Stage::Keep) {
                     frame.record.picture_at = older.record.picture_at;
                     frame.stage = older.stage;
+                    frame.record.carry_play_picture_from(&older.record);
                 }
             }
             self.pending = Some(frame);
@@ -3723,6 +3725,15 @@ impl WindowApp {
                     window.request_redraw();
                 }
                 self.window = Some(window);
+                if let Some(w) = &self.window {
+                    self.window_focused = w.has_focus();
+                    let sz = w.inner_size();
+                    self.window_minimized =
+                        w.is_minimized() == Some(true) || sz.width == 0 || sz.height == 0;
+                    if let Some(controls) = self.audio_controls.as_ref() {
+                        self.audio.apply_to(controls, self.window_focused);
+                    }
+                }
                 self.commit_auto_scale_now();
                 if let Some(px) = self.presenter.as_ref() {
                     let info = px.adapter_info();
@@ -3978,6 +3989,7 @@ impl WindowApp {
                         .as_ref()
                         .is_some_and(|w| w.is_minimized() == Some(true));
                 self.cover_warnings(gone || self.window_minimized || self.surface_occluded);
+                self.sync();
                 if !gone {
                     self.note_auto_scale_viewport(Instant::now());
                 }
@@ -4010,6 +4022,9 @@ impl WindowApp {
                 if let Some(controls) = self.audio_controls.as_ref() {
                     self.audio.apply_to(controls, focused);
                 }
+                // Propagate focus transitions immediately so even a brief
+                // background switch latches into the visibility scorecard.
+                self.sync();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -4044,6 +4059,7 @@ impl WindowApp {
             }
             WindowEvent::Occluded(occluded) => {
                 self.note_occlusion(occluded);
+                self.sync();
                 if !occluded {
                     self.start_game_surface(event_loop);
                     if let Some(window) = &self.window {
@@ -4627,6 +4643,19 @@ impl WindowApp {
             self.request_redraw_if_visible();
         }
         let now = Instant::now();
+        if let Some(window) = &self.window {
+            let focused = window.has_focus();
+            let sz = window.inner_size();
+            let minimized = window.is_minimized() == Some(true) || sz.width == 0 || sz.height == 0;
+            if focused != self.window_focused || minimized != self.window_minimized {
+                self.window_focused = focused;
+                self.window_minimized = minimized;
+                if let Some(controls) = self.audio_controls.as_ref() {
+                    self.audio.apply_to(controls, focused);
+                }
+                self.sync();
+            }
+        }
         let auto_save_blocked = self.netplay_active || self.recording_active();
         match AutoSaveScreenshotHook::on_periodic_tick(
             &mut self.auto_save_screenshot,

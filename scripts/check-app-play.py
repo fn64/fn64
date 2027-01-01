@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Cross-platform real-play scorecard runner for the release desktop app (fn64).
 
-Runs a private scene list against the built release `fn64` / `fn64.exe` binary
-via `--play-script` / `--play-report`, rejects disturbed hosts and occluded or
-minimized windows, and compares emulation-thread time, active audio underruns,
-HD/widescreen/native shares, and deterministic pin hashes against a baseline.
+Runs a private scene list (`fn64.app-play-scenes.v1` or `fn64.flagship.v1`)
+against the built release `fn64` / `fn64.exe` binary via `--play-script` /
+`--play-report`, rejects disturbed hosts and occluded/minimized/unfocused
+windows, binds reports to the exact engine revision + ROM + script digests, and
+compares emulation wall time, emulation thread CPU time, active audio
+underruns, HD/widescreen/native shares, and deterministic 1x + 4x pin hashes
+against a baseline.
 
 Usage:
   python3 scripts/check-app-play.py --self-test
   python3 scripts/check-app-play.py --scenes path/to/scenes.json --write-baseline base.json
-  python3 scripts/check-app-play.py --scenes path/to/scenes.json --baseline base.json
+  python3 scripts/check-app-play.py --scenes path/to/scenes.json --baseline base.json --require-clean
+  python3 scripts/check-app-play.py --verify-receipt summary.json --scenes path/to/scenes.json --expected-engine-sha <SHA>
 """
 
 from __future__ import annotations
@@ -17,9 +21,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 import dataclasses
+import hashlib
 import json
+import math
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 SCENES_SCHEMA_V1 = "fn64.app-play-scenes.v1"
+FLAGSHIP_PANEL_SCHEMA_V1 = "fn64.flagship.v1"
 BASELINE_SCHEMA_V1 = "fn64.app-play-baseline.v1"
 REPORT_SCHEMA_V1 = "fn64.app-play-report.v1"
 SUMMARY_SCHEMA_V1 = "fn64.app-play-check-summary.v1"
@@ -39,44 +47,173 @@ SCALE_TO_FLAG = {
     8: "8x",
 }
 
+NATIVE_EXECUTION_LANES = (
+    "native-resident",
+    "native-overlays",
+    "linked-rs",
+    "linked-c",
+)
+
+SAFE_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+HEX_RE = re.compile(r"^[0-9a-f]+$")
+
 REQUIRED_REPORT_KEYS = (
     "schema",
     "outcome",
     "engine_sha",
     "dirty",
+    "build_stamped",
     "platform",
+    "arch",
     "gpu_backend",
+    "active_renderer",
     "engine_mode",
+    "execution_lane",
+    "rom_sha256",
+    "play_script_sha256",
+    "input_provenance",
     "scale",
     "widescreen",
     "target_fields",
+    "play_start_field",
+    "play_end_field",
     "fields_run",
     "unique_presents",
     "submitted_presents",
     "window_visible_all_seconds",
     "occluded_fields",
     "occlusion_transitions",
+    "unfocused_fields",
+    "focus_loss_transitions",
     "emulation_ms",
+    "emulation_cpu_ms",
     "wall_ms",
+    "canonical_instructions",
+    "batched_idle_instructions",
     "native_instructions",
+    "play_native_instructions",
+    "play_non_idle_instructions",
+    "dynamic_instructions",
+    "idle_instructions",
+    "non_idle_instructions",
     "play_native_share",
     "non_idle_native_share",
+    "native_by_origin",
     "hd_fields",
     "hd_sd_switches",
     "ws_fields",
     "refusal_reasons",
     "audio_enabled",
+    "audio_stream_hz",
+    "audio_callbacks",
     "audio_underrun_slots",
     "audio_underrun_ms",
     "audio_idle_silence_ms",
     "audio_active_underrun_slots",
+    "audio_idle_underrun_slots",
+    "audio_contention_slots",
+    "audio_dropped_slots",
+    "audio_unobserved_underrun_slots",
+    "audio_observation_drops",
     "pin_hashes",
+    "hd_pin_hashes",
 )
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value))
+
+
+def _is_nonneg_finite(value: Any) -> bool:
+    return _is_finite_number(value) and float(value) >= 0.0
+
+
+def _is_unit_share(value: Any) -> bool:
+    return _is_finite_number(value) and 0.0 <= float(value) <= 1.0
+
+
+def _is_hex(value: Any, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and HEX_RE.match(value) is not None
+
+
+def _is_optional_pin_hex(value: Any) -> bool:
+    return value is None or _is_hex(value, 16)
+
+
+def validate_scene_id(scene_id: Any, source: str = "scene") -> str:
+    """Enforce a safe single filename component for report/profile paths."""
+    if not isinstance(scene_id, str) or not scene_id:
+        raise ValueError(f"{source}: scene id must be a non-empty string")
+    if (
+        "/" in scene_id
+        or "\\" in scene_id
+        or ".." in scene_id
+        or scene_id in (".", "..")
+        or Path(scene_id).name != scene_id
+        or Path(scene_id).is_absolute()
+        or not SAFE_SCENE_ID_RE.match(scene_id)
+    ):
+        raise ValueError(
+            f"{source}: unsafe scene id {scene_id!r} "
+            "(must be a safe single filename component matching [A-Za-z0-9][A-Za-z0-9._-]* without '..')"
+        )
+    return scene_id
+
+
+def compute_normalized_rom_sha256(path: Path) -> str:
+    """Compute SHA-256 of the big-endian (.z64) normalized N64 ROM image."""
+    raw = path.read_bytes()
+    if len(raw) >= 4:
+        magic = raw[:4]
+        if magic == b"\x37\x80\x40\x12":
+            # Byte-swapped .v64 -> big-endian .z64
+            buf = bytearray(raw)
+            buf[0::2], buf[1::2] = raw[1::2], raw[0::2]
+            raw = bytes(buf)
+        elif magic == b"\x40\x12\x37\x80":
+            # Word-swapped little-endian .n64 -> big-endian .z64
+            buf = bytearray(raw)
+            for off in range(0, len(buf) - (len(buf) % 4), 4):
+                buf[off : off + 4] = raw[off : off + 4][::-1]
+            raw = bytes(buf)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def resolve_git_head(repo_root: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip().lower()
+            if _is_hex(sha, 40):
+                return sha
+    except Exception:
+        pass
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
 class Thresholds:
     max_emulation_slowdown_pct: float = 5.0
+    max_emulation_cpu_slowdown_pct: float = 5.0
     emulation_abs_floor_ms: float = 0.15
     max_worst_fps_drop: float = 2.0
     max_audio_active_underrun_delta: int = 0
@@ -108,13 +245,17 @@ class SceneSpec:
     rom: Path
     play_script: Path
     fields: int | None = None
+    play_window_start: int | None = None
     pin_fields: tuple[int, ...] = ()
     engine_mode: str = "native"
     scale: int | None = None
     widescreen: str | None = None
     min_unique_presents: int = 1
     expected_gpu_backend: str | None = None
+    expected_rom_sha256: str | None = None
+    expected_script_sha256: str | None = None
     allow_audio_disabled: bool = False
+    allow_missing_hd_pins: bool = False
     extra_args: tuple[str, ...] = ()
     thresholds: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
@@ -213,17 +354,116 @@ def _resolve_scene_path(raw: str, base_dir: Path, fallback_root: Path | None) ->
     return alt if alt.exists() else candidate
 
 
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return obj
+
+
+def _load_flagship_panel(
+    path: Path,
+    raw: Mapping[str, Any],
+    rom_dir: Path | None,
+    script_dir: Path | None,
+) -> list[SceneSpec]:
+    entries = raw.get("scenes")
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError(f"{path}: `scenes` must be a non-empty object for {FLAGSHIP_PANEL_SCHEMA_V1}")
+
+    base_dir = path.parent.resolve()
+    scenes: list[SceneSpec] = []
+    for rom_sha, item in entries.items():
+        if not _is_hex(rom_sha, 64) or not isinstance(item, dict):
+            raise ValueError(
+                f"{path}: flagship panel keys must be 64-char lowercase hex ROM SHA-256 digests"
+            )
+        validate_scene_id(rom_sha, str(path))
+        rom_raw = item.get("rom")
+        script_raw = item.get("script")
+        pins_raw = item.get("pins")
+        if not isinstance(rom_raw, str) or not rom_raw:
+            raise ValueError(f"{path}: flagship scene {rom_sha!r} missing string `rom`")
+        if not isinstance(script_raw, str) or not script_raw:
+            raise ValueError(f"{path}: flagship scene {rom_sha!r} missing string `script`")
+        if (
+            not isinstance(pins_raw, list)
+            or not pins_raw
+            or any(not _is_strict_int(p) or p < 1 for p in pins_raw)
+            or pins_raw != sorted(set(pins_raw))
+        ):
+            raise ValueError(
+                f"{path}: flagship scene {rom_sha!r} `pins` must be strictly increasing positive integers"
+            )
+        rom_path = _resolve_scene_path(rom_raw, base_dir, rom_dir)
+        script_path = _resolve_scene_path(script_raw, base_dir, script_dir)
+        if rom_path.is_file():
+            actual_rom_sha = compute_normalized_rom_sha256(rom_path)
+            if actual_rom_sha != rom_sha:
+                raise ValueError(
+                    f"{path}: flagship scene ROM {rom_path} normalized SHA-256 "
+                    f"{actual_rom_sha} != panel key {rom_sha}"
+                )
+        script_sha = compute_file_sha256(script_path) if script_path.is_file() else None
+
+        base_scene = SceneSpec(
+            scene_id=rom_sha,
+            rom=rom_path,
+            play_script=script_path,
+            fields=pins_raw[-1],
+            play_window_start=pins_raw[0],
+            pin_fields=tuple(pins_raw),
+            engine_mode="native",
+            scale=4,
+            widescreen="16:9",
+            min_unique_presents=1,
+            expected_rom_sha256=rom_sha,
+            expected_script_sha256=script_sha,
+            extra_args=("--hd-textures", "false"),
+        )
+        scenes.append(base_scene)
+
+        pack_raw = item.get("pack")
+        if pack_raw is not None:
+            if not isinstance(pack_raw, str) or not pack_raw:
+                raise ValueError(f"{path}: flagship scene {rom_sha!r} invalid `pack`")
+            pack_path = _resolve_scene_path(pack_raw, base_dir, rom_dir)
+            pack_scene_id = validate_scene_id(f"{rom_sha}_pack", str(path))
+            scenes.append(
+                SceneSpec(
+                    scene_id=pack_scene_id,
+                    rom=rom_path,
+                    play_script=script_path,
+                    fields=pins_raw[-1],
+                    play_window_start=pins_raw[0],
+                    pin_fields=tuple(pins_raw),
+                    engine_mode="native",
+                    scale=4,
+                    widescreen="16:9",
+                    min_unique_presents=1,
+                    expected_rom_sha256=rom_sha,
+                    expected_script_sha256=script_sha,
+                    extra_args=("--hd-texture-pack", str(pack_path)),
+                )
+            )
+    return scenes
+
+
 def load_scenes(
     path: Path,
     rom_dir: Path | None = None,
     script_dir: Path | None = None,
 ) -> list[SceneSpec]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object_pairs)
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: expected top-level JSON object")
-    if raw.get("schema") != SCENES_SCHEMA_V1:
+    schema = raw.get("schema")
+    if schema == FLAGSHIP_PANEL_SCHEMA_V1:
+        return _load_flagship_panel(path, raw, rom_dir, script_dir)
+    if schema != SCENES_SCHEMA_V1:
         raise ValueError(
-            f"{path}: expected schema {SCENES_SCHEMA_V1!r}, got {raw.get('schema')!r}"
+            f"{path}: expected schema {SCENES_SCHEMA_V1!r} or {FLAGSHIP_PANEL_SCHEMA_V1!r}, "
+            f"got {schema!r}"
         )
     entries = raw.get("scenes")
     if not isinstance(entries, list) or not entries:
@@ -235,9 +475,7 @@ def load_scenes(
     for idx, item in enumerate(entries):
         if not isinstance(item, dict):
             raise ValueError(f"{path}: scene[{idx}] must be an object")
-        scene_id = item.get("id")
-        if not isinstance(scene_id, str) or not scene_id.strip():
-            raise ValueError(f"{path}: scene[{idx}] missing non-empty string `id`")
+        scene_id = validate_scene_id(item.get("id"), f"{path}: scene[{idx}]")
         if scene_id in seen_ids:
             raise ValueError(f"{path}: duplicate scene id {scene_id!r}")
         seen_ids.add(scene_id)
@@ -250,13 +488,23 @@ def load_scenes(
             raise ValueError(f"{path}: scene {scene_id!r} missing string `play_script`")
 
         fields = item.get("fields")
-        if fields is not None and (not isinstance(fields, int) or isinstance(fields, bool) or fields < 1):
+        if fields is not None and (not _is_strict_int(fields) or fields < 1):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `fields`: {fields!r}")
 
-        pin_raw = item.get("pin_fields", [])
-        if not isinstance(pin_raw, list) or any(
-            not isinstance(f, int) or isinstance(f, bool) or f < 1 for f in pin_raw
+        play_window_start = item.get("play_window_start")
+        if play_window_start is not None and (
+            not _is_strict_int(play_window_start) or play_window_start < 1
         ):
+            raise ValueError(
+                f"{path}: scene {scene_id!r} invalid `play_window_start`: {play_window_start!r}"
+            )
+        if fields is not None and play_window_start is not None and play_window_start > fields:
+            raise ValueError(
+                f"{path}: scene {scene_id!r} `play_window_start` ({play_window_start}) > `fields` ({fields})"
+            )
+
+        pin_raw = item.get("pin_fields", [])
+        if not isinstance(pin_raw, list) or any(not _is_strict_int(f) or f < 1 for f in pin_raw):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `pin_fields`: {pin_raw!r}")
 
         engine_mode = item.get("engine_mode", "native")
@@ -266,7 +514,7 @@ def load_scenes(
             )
 
         scale = item.get("scale")
-        if scale is not None and scale not in SCALE_TO_FLAG:
+        if scale is not None and (not _is_strict_int(scale) or scale not in SCALE_TO_FLAG):
             raise ValueError(
                 f"{path}: scene {scene_id!r} `scale` must be one of {sorted(SCALE_TO_FLAG)}"
             )
@@ -278,12 +526,20 @@ def load_scenes(
             )
 
         min_unique = item.get("min_unique_presents", 1)
-        if not isinstance(min_unique, int) or isinstance(min_unique, bool) or min_unique < 0:
+        if not _is_nonneg_int(min_unique):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `min_unique_presents`")
 
         expected_backend = item.get("expected_gpu_backend")
         if expected_backend is not None and not isinstance(expected_backend, str):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `expected_gpu_backend`")
+
+        expected_rom_sha = item.get("expected_rom_sha256")
+        if expected_rom_sha is not None and not _is_hex(expected_rom_sha, 64):
+            raise ValueError(f"{path}: scene {scene_id!r} invalid `expected_rom_sha256`")
+
+        expected_script_sha = item.get("expected_script_sha256")
+        if expected_script_sha is not None and not _is_hex(expected_script_sha, 64):
+            raise ValueError(f"{path}: scene {scene_id!r} invalid `expected_script_sha256`")
 
         extra_args_raw = item.get("extra_args", [])
         if not isinstance(extra_args_raw, list) or any(not isinstance(a, str) for a in extra_args_raw):
@@ -293,19 +549,30 @@ def load_scenes(
         if not isinstance(thresholds_raw, dict):
             raise ValueError(f"{path}: scene {scene_id!r} `thresholds` must be an object")
 
+        rom_path = _resolve_scene_path(rom_raw, base_dir, rom_dir)
+        script_path = _resolve_scene_path(script_raw, base_dir, script_dir)
+        if expected_rom_sha is None and rom_path.is_file():
+            expected_rom_sha = compute_normalized_rom_sha256(rom_path)
+        if expected_script_sha is None and script_path.is_file():
+            expected_script_sha = compute_file_sha256(script_path)
+
         scenes.append(
             SceneSpec(
                 scene_id=scene_id,
-                rom=_resolve_scene_path(rom_raw, base_dir, rom_dir),
-                play_script=_resolve_scene_path(script_raw, base_dir, script_dir),
+                rom=rom_path,
+                play_script=script_path,
                 fields=fields,
+                play_window_start=play_window_start,
                 pin_fields=tuple(pin_raw),
                 engine_mode=engine_mode,
                 scale=scale,
                 widescreen=widescreen,
                 min_unique_presents=min_unique,
                 expected_gpu_backend=expected_backend,
+                expected_rom_sha256=expected_rom_sha,
+                expected_script_sha256=expected_script_sha,
                 allow_audio_disabled=bool(item.get("allow_audio_disabled", False)),
+                allow_missing_hd_pins=bool(item.get("allow_missing_hd_pins", False)),
                 extra_args=tuple(extra_args_raw),
                 thresholds=dict(thresholds_raw),
             )
@@ -325,6 +592,8 @@ def build_app_command(
     cmd.extend(["--play-report", str(report_path)])
     if scene.fields is not None:
         cmd.extend(["--fields", str(scene.fields)])
+    if scene.play_window_start is not None:
+        cmd.extend(["--play-window-start", str(scene.play_window_start)])
     if scene.pin_fields:
         cmd.extend(["--play-pin-fields", ",".join(str(f) for f in scene.pin_fields)])
     if scene.scale is not None:
@@ -339,18 +608,50 @@ def build_app_command(
     return cmd
 
 
+def _validate_timing_block(
+    block: Any,
+    name: str,
+    required_keys: tuple[str, ...],
+    failures: list[str],
+) -> Mapping[str, float] | None:
+    if not isinstance(block, Mapping):
+        failures.append(f"malformed {name} object (expected JSON object, got {type(block).__name__})")
+        return None
+    parsed: dict[str, float] = {}
+    for key in required_keys:
+        if key not in block:
+            failures.append(f"{name} missing required key {key!r}")
+            return None
+        val = block[key]
+        if not _is_nonneg_finite(val):
+            failures.append(f"{name}.{key} must be a finite non-negative number (got {val!r})")
+            return None
+        parsed[key] = float(val)
+    if parsed["p50"] > parsed["p95"] + 1e-6 or parsed["p95"] > parsed["max"] + 1e-6:
+        failures.append(
+            f"{name} quantiles out of order: p50={parsed['p50']}, p95={parsed['p95']}, max={parsed['max']}"
+        )
+    return parsed
+
+
 def validate_report(
-    report: Mapping[str, Any],
+    report: Any,
     scene: SceneSpec,
     thresholds: Thresholds,
     require_clean: bool = False,
     allow_no_audio: bool = False,
+    expected_engine_sha: str | None = None,
 ) -> list[str]:
-    """Validate structural integrity, visibility, cleanliness, and host steadiness."""
-    failures: list[str] = []
+    """Strictly validate structural integrity, identity binding, visibility/focus,
+    numeric finiteness/ranges, audio accounting, and counter consistency."""
+    if not isinstance(report, Mapping):
+        return [f"malformed play report: expected JSON object, got {type(report).__name__}"]
+
     missing = [key for key in REQUIRED_REPORT_KEYS if key not in report]
     if missing:
         return [f"report missing required keys: {', '.join(missing)}"]
+
+    failures: list[str] = []
 
     if report["schema"] != REPORT_SCHEMA_V1:
         failures.append(
@@ -359,43 +660,197 @@ def validate_report(
     if report["outcome"] != "completed":
         failures.append(f"run did not complete cleanly: outcome={report['outcome']!r}")
 
-    target_fields = int(report["target_fields"])
-    fields_run = int(report["fields_run"])
-    if fields_run <= 0 or fields_run < target_fields:
-        failures.append(f"incomplete field count: fields_run={fields_run} < target_fields={target_fields}")
+    # Revision, ROM, and play-script identity binding (B7).
+    engine_sha = report["engine_sha"]
+    if not isinstance(engine_sha, str) or not engine_sha:
+        failures.append("engine_sha must be a non-empty string")
+    if require_clean:
+        if report["dirty"] is not False or report["build_stamped"] is not True:
+            failures.append(
+                f"build is dirty or unstamped (engine_sha={engine_sha!r}, "
+                f"dirty={report['dirty']!r}, build_stamped={report['build_stamped']!r})"
+            )
+        elif not _is_hex(engine_sha, 40):
+            failures.append(
+                f"clean build requires 40-char lowercase hex engine_sha (got {engine_sha!r})"
+            )
+    if expected_engine_sha is not None:
+        if not _is_hex(expected_engine_sha, 40):
+            failures.append(f"invalid expected_engine_sha {expected_engine_sha!r}")
+        elif engine_sha != expected_engine_sha:
+            failures.append(
+                f"engine_sha mismatch: report has {engine_sha!r}, expected {expected_engine_sha!r}"
+            )
+
+    rom_sha = report["rom_sha256"]
+    if not _is_hex(rom_sha, 64):
+        failures.append(f"rom_sha256 must be 64 lowercase hex chars (got {rom_sha!r})")
+    elif scene.expected_rom_sha256 is None:
+        failures.append(
+            f"cannot verify rom_sha256 binding: ROM {scene.rom} unavailable and expected_rom_sha256 unset"
+        )
+    elif rom_sha != scene.expected_rom_sha256:
+        failures.append(
+            f"rom_sha256 mismatch: report has {rom_sha!r}, expected {scene.expected_rom_sha256!r}"
+        )
+
+    script_sha = report["play_script_sha256"]
+    if not _is_hex(script_sha, 64):
+        failures.append(
+            f"play_script_sha256 must be 64 lowercase hex chars (got {script_sha!r})"
+        )
+    elif scene.expected_script_sha256 is None:
+        failures.append(
+            f"cannot verify play_script_sha256 binding: script {scene.play_script} unavailable and expected_script_sha256 unset"
+        )
+    elif script_sha != scene.expected_script_sha256:
+        failures.append(
+            f"play_script_sha256 mismatch: report has {script_sha!r}, expected {scene.expected_script_sha256!r}"
+        )
+
+    for str_key in (
+        "platform",
+        "arch",
+        "gpu_backend",
+        "active_renderer",
+        "widescreen",
+        "input_provenance",
+    ):
+        if not isinstance(report[str_key], str) or not report[str_key].strip():
+            failures.append(f"{str_key} must be a non-empty string (got {report[str_key]!r})")
+
+    # Strict non-negative integer field checks (reject bools, floats, negatives).
+    int_keys = (
+        "scale",
+        "target_fields",
+        "play_start_field",
+        "play_end_field",
+        "fields_run",
+        "unique_presents",
+        "submitted_presents",
+        "occluded_fields",
+        "occlusion_transitions",
+        "unfocused_fields",
+        "focus_loss_transitions",
+        "canonical_instructions",
+        "batched_idle_instructions",
+        "native_instructions",
+        "play_native_instructions",
+        "play_non_idle_instructions",
+        "dynamic_instructions",
+        "idle_instructions",
+        "non_idle_instructions",
+        "hd_fields",
+        "hd_sd_switches",
+        "ws_fields",
+        "audio_callbacks",
+        "audio_underrun_slots",
+        "audio_active_underrun_slots",
+        "audio_idle_underrun_slots",
+        "audio_contention_slots",
+        "audio_dropped_slots",
+        "audio_unobserved_underrun_slots",
+        "audio_observation_drops",
+    )
+    bad_ints = [k for k in int_keys if not _is_nonneg_int(report[k])]
+    if bad_ints:
+        failures.append(f"non-integer or negative counter(s): {', '.join(bad_ints)}")
+        return failures
+
+    target_fields = report["target_fields"]
+    play_start_field = report["play_start_field"]
+    play_end_field = report["play_end_field"]
+    fields_run = report["fields_run"]
+    if target_fields < 1 or fields_run < target_fields:
+        failures.append(
+            f"incomplete field count: fields_run={fields_run} < target_fields={target_fields}"
+        )
     if scene.fields is not None and fields_run != scene.fields:
         failures.append(f"fields_run={fields_run} != requested scene fields={scene.fields}")
+    if not (1 <= play_start_field <= play_end_field <= fields_run):
+        failures.append(
+            f"invalid play window bounds: play_start_field={play_start_field}, "
+            f"play_end_field={play_end_field}, fields_run={fields_run}"
+        )
+    if scene.play_window_start is not None and play_start_field != scene.play_window_start:
+        failures.append(
+            f"play_start_field={play_start_field} != requested {scene.play_window_start}"
+        )
 
-    # Occluded, hidden, or minimized runs are invalid measurements and must be discarded.
+    # Visibility AND foreground focus enforcement (B4).
     if report["window_visible_all_seconds"] is not True:
         failures.append(
             "run discarded: window_visible_all_seconds is false "
             f"(occluded_fields={report['occluded_fields']}, "
             f"occlusion_transitions={report['occlusion_transitions']}, "
+            f"unfocused_fields={report['unfocused_fields']}, "
+            f"focus_loss_transitions={report['focus_loss_transitions']}, "
             f"submitted_presents={report['submitted_presents']})"
         )
-    elif int(report["occluded_fields"]) > 0 or int(report["occlusion_transitions"]) > 0:
+    if report["occluded_fields"] > 0 or report["occlusion_transitions"] > 0:
         failures.append(
             "run discarded: non-zero occlusion counters "
             f"(occluded_fields={report['occluded_fields']}, "
             f"occlusion_transitions={report['occlusion_transitions']})"
         )
+    if report["unfocused_fields"] > 0 or report["focus_loss_transitions"] > 0:
+        failures.append(
+            "run discarded: window lost foreground focus during run "
+            f"(unfocused_fields={report['unfocused_fields']}, "
+            f"focus_loss_transitions={report['focus_loss_transitions']})"
+        )
 
-    if int(report["submitted_presents"]) < 1:
+    # Post-present picture accounting invariants (B6).
+    submitted = report["submitted_presents"]
+    unique_presents = report["unique_presents"]
+    hd_fields = report["hd_fields"]
+    ws_fields = report["ws_fields"]
+    if submitted < 1:
         failures.append("run discarded: submitted_presents=0 (window never presented)")
-    if int(report["unique_presents"]) < scene.min_unique_presents:
+    if submitted > fields_run:
         failures.append(
-            f"unique_presents={report['unique_presents']} < min_unique_presents={scene.min_unique_presents}"
+            f"impossible present count: submitted_presents={submitted} > fields_run={fields_run}"
+        )
+    if unique_presents > submitted:
+        failures.append(
+            f"impossible picture count: unique_presents={unique_presents} > submitted_presents={submitted}"
+        )
+    if unique_presents < scene.min_unique_presents:
+        failures.append(
+            f"unique_presents={unique_presents} < min_unique_presents={scene.min_unique_presents}"
+        )
+    if hd_fields > submitted:
+        failures.append(
+            f"impossible geometry count: hd_fields={hd_fields} > submitted_presents={submitted}"
+        )
+    if ws_fields > submitted:
+        failures.append(
+            f"impossible geometry count: ws_fields={ws_fields} > submitted_presents={submitted}"
         )
 
-    if require_clean and report["dirty"] is not False:
-        failures.append(f"build is dirty (engine_sha={report['engine_sha']!r}, dirty={report['dirty']!r})")
-
-    if report["engine_mode"] != scene.engine_mode:
+    # Mode, lane, scale, widescreen, backend checks (B7).
+    engine_mode = report["engine_mode"]
+    execution_lane = report["execution_lane"]
+    if engine_mode != scene.engine_mode:
         failures.append(
-            f"engine_mode mismatch: got {report['engine_mode']!r}, expected {scene.engine_mode!r}"
+            f"engine_mode mismatch: got {engine_mode!r}, expected {scene.engine_mode!r}"
         )
-    if scene.scale is not None and int(report["scale"]) != scene.scale:
+    if engine_mode == "native":
+        if execution_lane not in NATIVE_EXECUTION_LANES:
+            failures.append(
+                f"inconsistent execution_lane {execution_lane!r} for engine_mode='native'"
+            )
+    elif engine_mode == "dynamic":
+        if execution_lane != "dynamic":
+            failures.append(
+                f"inconsistent execution_lane {execution_lane!r} for engine_mode='dynamic'"
+            )
+    else:
+        failures.append(f"invalid engine_mode {engine_mode!r}")
+
+    if report["scale"] not in SCALE_TO_FLAG:
+        failures.append(f"invalid scale {report['scale']!r}")
+    elif scene.scale is not None and report["scale"] != scene.scale:
         failures.append(f"scale mismatch: got {report['scale']}x, expected {scene.scale}x")
     if scene.widescreen is not None and report["widescreen"] != scene.widescreen:
         failures.append(
@@ -409,37 +864,176 @@ def validate_report(
             f"gpu_backend mismatch: got {report['gpu_backend']!r}, expected {scene.expected_gpu_backend!r}"
         )
 
-    if not allow_no_audio and not scene.allow_audio_disabled and report["audio_enabled"] is not True:
-        failures.append("audio_enabled is false (real-play scorecard requires live audio unless allowed)")
+    # Instruction counters & native share consistency (B1, B2, B7).
+    canonical = report["canonical_instructions"]
+    batched_idle = report["batched_idle_instructions"]
+    idle = report["idle_instructions"]
+    non_idle = report["non_idle_instructions"]
+    native_ins = report["native_instructions"]
+    play_native = report["play_native_instructions"]
+    play_non_idle = report["play_non_idle_instructions"]
+    dynamic_ins = report["dynamic_instructions"]
 
-    # Validate nested timing dicts and detect disturbed wall-clock stalls
-    # (e.g. OS sleep / App Nap / window drag causing a huge wall gap unrelated to emulation cost).
-    emu = report.get("emulation_ms")
-    wall = report.get("wall_ms")
-    if not isinstance(emu, Mapping) or not all(k in emu for k in ("p50", "p95", "max", "mean")):
-        failures.append("malformed emulation_ms object")
-    if not isinstance(wall, Mapping) or not all(
-        k in wall for k in ("p50", "p95", "max", "worst_second_fps")
-    ):
-        failures.append("malformed wall_ms object")
-    if isinstance(emu, Mapping) and isinstance(wall, Mapping):
-        wall_max = float(wall["max"])
-        emu_max = float(emu["max"])
-        if wall_max > thresholds.max_disturbed_wall_ms and emu_max < wall_max * 0.5:
+    if canonical == 0 or non_idle == 0 or play_non_idle == 0:
+        failures.append(
+            f"zero instruction counters: canonical={canonical}, non_idle={non_idle}, "
+            f"play_non_idle={play_non_idle}"
+        )
+    if batched_idle != idle or batched_idle > canonical:
+        failures.append(
+            f"inconsistent idle instruction counters: batched_idle={batched_idle}, "
+            f"idle={idle}, canonical={canonical}"
+        )
+    if non_idle + idle != canonical:
+        failures.append(
+            f"instruction conservation mismatch: non_idle({non_idle}) + idle({idle}) != canonical({canonical})"
+        )
+    if native_ins + dynamic_ins != non_idle:
+        failures.append(
+            f"instruction conservation mismatch: native({native_ins}) + dynamic({dynamic_ins}) != non_idle({non_idle})"
+        )
+    if play_native > native_ins or play_native > play_non_idle or play_non_idle > non_idle:
+        failures.append(
+            f"inconsistent play-window instruction counters: play_native={play_native}, "
+            f"play_non_idle={play_non_idle}, native={native_ins}, non_idle={non_idle}"
+        )
+    if engine_mode == "native" and (native_ins == 0 or play_native == 0):
+        failures.append(
+            f"native mode reported zero native instructions "
+            f"(native_instructions={native_ins}, play_native_instructions={play_native})"
+        )
+    if engine_mode == "dynamic" and (native_ins != 0 or play_native != 0):
+        failures.append(
+            f"dynamic mode reported non-zero native instructions "
+            f"(native_instructions={native_ins}, play_native_instructions={play_native})"
+        )
+
+    play_share = report["play_native_share"]
+    non_idle_share = report["non_idle_native_share"]
+    if not _is_unit_share(play_share):
+        failures.append(f"play_native_share out of range [0, 1]: {play_share!r}")
+    elif play_non_idle > 0 and abs(float(play_share) - (play_native / play_non_idle)) > 1e-4:
+        failures.append(
+            f"play_native_share={play_share} disagrees with play_native/play_non_idle="
+            f"{play_native / play_non_idle:.6f}"
+        )
+    if not _is_unit_share(non_idle_share):
+        failures.append(f"non_idle_native_share out of range [0, 1]: {non_idle_share!r}")
+    elif non_idle > 0 and abs(float(non_idle_share) - (native_ins / non_idle)) > 1e-4:
+        failures.append(
+            f"non_idle_native_share={non_idle_share} disagrees with native/non_idle="
+            f"{native_ins / non_idle:.6f}"
+        )
+
+    # Audio accounting & live-callback verification (B1, B5).
+    audio_enabled = report["audio_enabled"]
+    if not isinstance(audio_enabled, bool):
+        failures.append(f"audio_enabled must be boolean (got {audio_enabled!r})")
+    if not _is_nonneg_finite(report["audio_underrun_ms"]):
+        failures.append(f"invalid audio_underrun_ms: {report['audio_underrun_ms']!r}")
+    if not _is_nonneg_finite(report["audio_idle_silence_ms"]):
+        failures.append(f"invalid audio_idle_silence_ms: {report['audio_idle_silence_ms']!r}")
+
+    total_slots = report["audio_underrun_slots"]
+    active_slots = report["audio_active_underrun_slots"]
+    idle_slots = report["audio_idle_underrun_slots"]
+    contention_slots = report["audio_contention_slots"]
+    unobserved_slots = report["audio_unobserved_underrun_slots"]
+    obs_drops = report["audio_observation_drops"]
+    if active_slots + idle_slots != total_slots:
+        failures.append(
+            f"audio slot conservation mismatch: active({active_slots}) + idle({idle_slots}) != total({total_slots})"
+        )
+    if active_slots < contention_slots:
+        failures.append(
+            f"audio contention conservation mismatch: active({active_slots}) < contention({contention_slots})"
+        )
+    if obs_drops > 0:
+        failures.append(
+            f"audio observation loss detected: audio_observation_drops={obs_drops}"
+        )
+    if unobserved_slots > 0:
+        failures.append(
+            f"unobserved audio underrun slots detected: audio_unobserved_underrun_slots={unobserved_slots}"
+        )
+
+    if audio_enabled is True:
+        if report["audio_callbacks"] < 1:
             failures.append(
-                f"disturbed run detected: wall_ms.max={wall_max:.2f}ms exceeded "
-                f"{thresholds.max_disturbed_wall_ms:.1f}ms while emulation_ms.max={emu_max:.2f}ms"
+                "audio_callbacks is 0 (live audio stream never serviced a callback)"
+            )
+        stream_hz = report["audio_stream_hz"]
+        if not _is_strict_int(stream_hz) or stream_hz <= 0:
+            failures.append(f"invalid audio_stream_hz for live audio: {stream_hz!r}")
+    elif not allow_no_audio and not scene.allow_audio_disabled:
+        failures.append(
+            "audio_enabled is false (real-play scorecard requires live audio unless allowed)"
+        )
+
+    # Validate timing dicts (emulation_ms, emulation_cpu_ms, wall_ms) (B1, B3).
+    emu = _validate_timing_block(
+        report["emulation_ms"], "emulation_ms", ("p50", "p95", "max", "mean"), failures
+    )
+    _validate_timing_block(
+        report["emulation_cpu_ms"],
+        "emulation_cpu_ms",
+        ("p50", "p95", "max", "mean"),
+        failures,
+    )
+    wall = _validate_timing_block(
+        report["wall_ms"], "wall_ms", ("p50", "p95", "max", "worst_second_fps"), failures
+    )
+    if emu is not None and wall is not None:
+        if wall["max"] > thresholds.max_disturbed_wall_ms and emu["max"] < wall["max"] * 0.5:
+            failures.append(
+                f"disturbed run detected: wall_ms.max={wall['max']:.2f}ms exceeded "
+                f"{thresholds.max_disturbed_wall_ms:.1f}ms while emulation_ms.max={emu['max']:.2f}ms"
             )
 
-    # Check requested pin fields are materialized and non-null.
-    pins = report.get("pin_hashes")
+    # Validate 1x native and 4x/HD pin hashes (B6).
+    pins = report["pin_hashes"]
+    hd_pins = report["hd_pin_hashes"]
     if not isinstance(pins, Mapping):
         failures.append("malformed pin_hashes map")
     else:
+        for k, v in pins.items():
+            if not isinstance(k, str) or not _is_optional_pin_hex(v):
+                failures.append(f"malformed pin_hashes[{k!r}]={v!r}")
         for pin in scene.pin_fields:
             key = str(pin)
-            if not pins.get(key):
-                failures.append(f"missing deterministic pin hash for field {key}")
+            if not _is_hex(pins.get(key), 16):
+                failures.append(f"missing deterministic 1x pin hash for field {key}")
+
+    if not isinstance(hd_pins, Mapping):
+        failures.append("malformed hd_pin_hashes map")
+    else:
+        for k, v in hd_pins.items():
+            if not isinstance(k, str) or not _is_optional_pin_hex(v):
+                failures.append(f"malformed hd_pin_hashes[{k!r}]={v!r}")
+        if report["scale"] > 1 and hd_fields > 0 and scene.pin_fields and not scene.allow_missing_hd_pins:
+            present_hd_pins = [str(pin) for pin in scene.pin_fields if _is_hex(hd_pins.get(str(pin)), 16)]
+            if not present_hd_pins:
+                failures.append(
+                    "missing enhanced 4x/HD pin hashes despite scale>1 and hd_fields>0"
+                )
+            elif hd_fields == submitted:
+                for pin in scene.pin_fields:
+                    key = str(pin)
+                    if not _is_hex(hd_pins.get(key), 16):
+                        failures.append(f"missing enhanced HD pin hash for field {key}")
+
+    if not isinstance(report["refusal_reasons"], Mapping):
+        failures.append("malformed refusal_reasons map")
+    else:
+        for k, v in report["refusal_reasons"].items():
+            if not isinstance(k, str) or not _is_nonneg_int(v):
+                failures.append(f"malformed refusal_reasons[{k!r}]={v!r}")
+    if not isinstance(report["native_by_origin"], Mapping):
+        failures.append("malformed native_by_origin map")
+    else:
+        for k, v in report["native_by_origin"].items():
+            if not isinstance(k, str) or not _is_nonneg_int(v):
+                failures.append(f"malformed native_by_origin[{k!r}]={v!r}")
 
     return failures
 
@@ -463,13 +1057,20 @@ def compare_against_baseline(
             )
         return failures
 
-    # 1. Emulation-thread timing regression check (`p50`, `p95`, `mean`).
+    # 1a. Emulation-thread wall-time regression check (`p50`, `p95`, `mean`).
     actual_emu = actual["emulation_ms"]
     base_emu = baseline["emulation_ms"]
     for stat in ("p50", "p95", "mean"):
         a_val = float(actual_emu[stat])
         b_val = float(base_emu[stat])
-        if b_val <= 0.0:
+        if not math.isfinite(b_val) or b_val < 0.0:
+            failures.append(f"malformed baseline emulation_ms.{stat}={b_val!r}")
+            continue
+        if b_val == 0.0:
+            if a_val > thresholds.emulation_abs_floor_ms:
+                failures.append(
+                    f"emulation_ms.{stat} regressed: {a_val:.3f}ms vs baseline 0.000ms"
+                )
             continue
         limit = b_val * (1.0 + thresholds.max_emulation_slowdown_pct / 100.0)
         delta = a_val - b_val
@@ -479,6 +1080,35 @@ def compare_against_baseline(
                 f"emulation_ms.{stat} regressed: {a_val:.3f}ms vs baseline {b_val:.3f}ms "
                 f"(+{pct:.1f}%, limit +{thresholds.max_emulation_slowdown_pct:.1f}%)"
             )
+
+    # 1b. Emulation-thread CPU-time regression check (`p50`, `p95`, `mean`) (B3).
+    base_cpu = baseline.get("emulation_cpu_ms")
+    actual_cpu = actual.get("emulation_cpu_ms")
+    if base_cpu is None:
+        failures.append("baseline missing emulation_cpu_ms (regenerate baseline)")
+    elif actual_cpu is None:
+        failures.append("actual report missing emulation_cpu_ms")
+    else:
+        for stat in ("p50", "p95", "mean"):
+            a_val = float(actual_cpu[stat])
+            b_val = float(base_cpu[stat])
+            if not math.isfinite(b_val) or b_val < 0.0:
+                failures.append(f"malformed baseline emulation_cpu_ms.{stat}={b_val!r}")
+                continue
+            if b_val == 0.0:
+                if a_val > thresholds.emulation_abs_floor_ms:
+                    failures.append(
+                        f"emulation_cpu_ms.{stat} regressed: {a_val:.3f}ms vs baseline 0.000ms"
+                    )
+                continue
+            limit = b_val * (1.0 + thresholds.max_emulation_cpu_slowdown_pct / 100.0)
+            delta = a_val - b_val
+            if a_val > limit and delta > thresholds.emulation_abs_floor_ms:
+                pct = (delta / b_val) * 100.0
+                failures.append(
+                    f"emulation_cpu_ms.{stat} regressed: {a_val:.3f}ms vs baseline {b_val:.3f}ms "
+                    f"(+{pct:.1f}%, limit +{thresholds.max_emulation_cpu_slowdown_pct:.1f}%)"
+                )
 
     # 2. Worst-second FPS regression check.
     a_fps = float(actual["wall_ms"]["worst_second_fps"])
@@ -528,7 +1158,7 @@ def compare_against_baseline(
             f"max drop {thresholds.max_ws_share_drop:.4f})"
         )
 
-    # 6. Native instruction share stability.
+    # 6. Native instruction share stability (windowed play_native_share & full-run non_idle).
     a_play_native = float(actual["play_native_share"])
     b_play_native = float(baseline["play_native_share"])
     if a_play_native < b_play_native - thresholds.max_native_share_drop:
@@ -544,7 +1174,7 @@ def compare_against_baseline(
             f"{b_non_idle_native:.4f} (max drop {thresholds.max_non_idle_native_share_drop:.4f})"
         )
 
-    # 7. Deterministic picture hashes at pinned fields.
+    # 7. Deterministic 1x native and 4x/HD picture hashes at pinned fields (B6).
     base_pins = baseline.get("pin_hashes") or {}
     actual_pins = actual.get("pin_hashes") or {}
     for field_key, expected_hash in sorted(base_pins.items()):
@@ -556,19 +1186,39 @@ def compare_against_baseline(
                 f"pin_hashes[{field_key}] mismatch: got {got_hash!r}, baseline {expected_hash!r}"
             )
 
+    base_hd_pins = baseline.get("hd_pin_hashes") or {}
+    actual_hd_pins = actual.get("hd_pin_hashes") or {}
+    for field_key, expected_hash in sorted(base_hd_pins.items()):
+        if expected_hash is None:
+            continue
+        got_hash = actual_hd_pins.get(field_key)
+        if got_hash != expected_hash:
+            failures.append(
+                f"hd_pin_hashes[{field_key}] mismatch: got {got_hash!r}, baseline {expected_hash!r}"
+            )
+
     return failures
 
 
 def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "engine_mode": report["engine_mode"],
+        "execution_lane": report["execution_lane"],
+        "rom_sha256": report["rom_sha256"],
+        "play_script_sha256": report["play_script_sha256"],
         "scale": report["scale"],
         "widescreen": report["widescreen"],
+        "play_start_field": report["play_start_field"],
+        "play_end_field": report["play_end_field"],
         "fields_run": report["fields_run"],
         "unique_presents": report["unique_presents"],
+        "submitted_presents": report["submitted_presents"],
         "emulation_ms": report["emulation_ms"],
+        "emulation_cpu_ms": report["emulation_cpu_ms"],
         "wall_ms": report["wall_ms"],
         "native_instructions": report["native_instructions"],
+        "play_native_instructions": report["play_native_instructions"],
+        "play_non_idle_instructions": report["play_non_idle_instructions"],
         "play_native_share": report["play_native_share"],
         "non_idle_native_share": report["non_idle_native_share"],
         "hd_fields": report["hd_fields"],
@@ -578,6 +1228,7 @@ def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
         "audio_underrun_slots": report["audio_underrun_slots"],
         "audio_idle_silence_ms": report["audio_idle_silence_ms"],
         "pin_hashes": report["pin_hashes"],
+        "hd_pin_hashes": report["hd_pin_hashes"],
     }
 
 
@@ -590,6 +1241,85 @@ def load_baseline(path: Path) -> dict[str, Any]:
     return data
 
 
+def verify_receipt(
+    receipt: Any,
+    scenes: Sequence[SceneSpec],
+    thresholds: Thresholds,
+    baseline_data: Mapping[str, Any] | None = None,
+    expected_engine_sha: str | None = None,
+    require_clean: bool = True,
+    allow_no_audio: bool = False,
+) -> tuple[bool, list[str]]:
+    """Re-verify a saved scorecard summary or single-scene report receipt against
+    exact engine revision, ROM, play-script, visibility/focus, audio, and baseline gates."""
+    failures: list[str] = []
+    if not isinstance(receipt, Mapping):
+        return False, [f"malformed receipt: expected JSON object, got {type(receipt).__name__}"]
+
+    baseline_scenes = baseline_data.get("scenes", {}) if baseline_data else {}
+    schema = receipt.get("schema")
+
+    reports_by_id: dict[str, Any] = {}
+    if schema == SUMMARY_SCHEMA_V1:
+        if receipt.get("status") != "pass":
+            failures.append(f"receipt status is not 'pass' (got {receipt.get('status')!r})")
+        entries = receipt.get("scenes")
+        if not isinstance(entries, list):
+            return False, ["malformed summary receipt: `scenes` must be a list"]
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                failures.append("malformed scene entry in receipt")
+                continue
+            sid = entry.get("id")
+            if not isinstance(sid, str):
+                failures.append("scene entry missing string `id`")
+                continue
+            if entry.get("status") != "pass":
+                failures.append(f"{sid}: receipt scene status is {entry.get('status')!r}")
+            reports_by_id[sid] = entry.get("report")
+    elif schema == REPORT_SCHEMA_V1:
+        if len(scenes) != 1:
+            return (
+                False,
+                [
+                    f"single-report receipt requires a 1-scene list, got {len(scenes)} scenes"
+                ],
+            )
+        reports_by_id[scenes[0].scene_id] = receipt
+    else:
+        return (
+            False,
+            [
+                f"unexpected receipt schema {schema!r} "
+                f"(expected {SUMMARY_SCHEMA_V1!r} or {REPORT_SCHEMA_V1!r})"
+            ],
+        )
+
+    for scene in scenes:
+        scene_thresholds = thresholds.with_overrides(scene.thresholds)
+        if scene.scene_id not in reports_by_id:
+            failures.append(f"{scene.scene_id}: missing from receipt")
+            continue
+        rep = reports_by_id[scene.scene_id]
+        scene_failures = validate_report(
+            rep,
+            scene,
+            scene_thresholds,
+            require_clean=require_clean,
+            allow_no_audio=allow_no_audio,
+            expected_engine_sha=expected_engine_sha,
+        )
+        base_entry = baseline_scenes.get(scene.scene_id)
+        if baseline_data is not None and base_entry is None:
+            scene_failures.append(f"scene {scene.scene_id!r} absent from baseline")
+        elif not scene_failures:
+            scene_failures.extend(compare_against_baseline(rep, base_entry, scene_thresholds))
+        for msg in scene_failures:
+            failures.append(f"{scene.scene_id}: {msg}")
+
+    return (not failures), failures
+
+
 def run_suite(
     app_cmd: Sequence[str],
     scenes: Sequence[SceneSpec],
@@ -598,6 +1328,7 @@ def run_suite(
     reports_dir: Path | None = None,
     profile_dir: Path | None = None,
     require_clean: bool = False,
+    expected_engine_sha: str | None = None,
     allow_busy_host: bool = False,
     allow_no_audio: bool = False,
     timeout_secs: float = 300.0,
@@ -615,10 +1346,14 @@ def run_suite(
                 "schema": SUMMARY_SCHEMA_V1,
                 "status": "disturbed_host",
                 "host_check": quiet_detail,
+                "expected_engine_sha": expected_engine_sha,
                 "scenes": [],
                 "failures": [quiet_detail],
             },
         )
+
+    for scene in scenes:
+        validate_scene_id(scene.scene_id, "run_suite")
 
     temp_reports: tempfile.TemporaryDirectory[str] | None = None
     if reports_dir is None:
@@ -682,35 +1417,43 @@ def run_suite(
                     + (f" ({' | '.join(stderr_tail)})" if stderr_tail else "")
                 )
 
-            report_obj: dict[str, Any] | None = None
+            report_obj: Any = None
+            report_loaded = False
             if not report_path.is_file():
                 scene_failures.append(f"missing play report at {report_path}")
             else:
                 try:
                     report_obj = json.loads(report_path.read_text(encoding="utf-8"))
+                    report_loaded = True
                 except Exception as exc:
                     scene_failures.append(f"unreadable JSON report {report_path}: {exc}")
 
-            if report_obj is not None:
-                raw_reports[scene.scene_id] = report_obj
-                scene_failures.extend(
-                    validate_report(
-                        report_obj,
-                        scene,
-                        scene_thresholds,
-                        require_clean=require_clean,
-                        allow_no_audio=allow_no_audio,
-                    )
-                )
-                base_entry = baseline_scenes.get(scene.scene_id)
-                if baseline_data is not None and base_entry is None:
+            if report_loaded:
+                if not isinstance(report_obj, dict):
                     scene_failures.append(
-                        f"scene {scene.scene_id!r} absent from baseline (refresh baseline or remove scene)"
+                        f"malformed play report: expected JSON object, got {type(report_obj).__name__}"
                     )
-                elif not scene_failures:
+                else:
+                    raw_reports[scene.scene_id] = report_obj
                     scene_failures.extend(
-                        compare_against_baseline(report_obj, base_entry, scene_thresholds)
+                        validate_report(
+                            report_obj,
+                            scene,
+                            scene_thresholds,
+                            require_clean=require_clean,
+                            allow_no_audio=allow_no_audio,
+                            expected_engine_sha=expected_engine_sha,
+                        )
                     )
+                    base_entry = baseline_scenes.get(scene.scene_id)
+                    if baseline_data is not None and base_entry is None:
+                        scene_failures.append(
+                            f"scene {scene.scene_id!r} absent from baseline (refresh baseline or remove scene)"
+                        )
+                    elif not scene_failures:
+                        scene_failures.extend(
+                            compare_against_baseline(report_obj, base_entry, scene_thresholds)
+                        )
 
             for f in scene_failures:
                 all_failures.append(f"{scene.scene_id}: {f}")
@@ -721,7 +1464,7 @@ def run_suite(
                     "status": "pass" if not scene_failures else "fail",
                     "elapsed_secs": elapsed,
                     "report_path": str(report_path) if reports_dir is not None else None,
-                    "report": report_obj,
+                    "report": report_obj if isinstance(report_obj, dict) else None,
                     "failures": scene_failures,
                 }
             )
@@ -734,6 +1477,7 @@ def run_suite(
         "status": "pass" if not all_failures else "fail",
         "host_check": quiet_detail,
         "platform": platform.system().lower(),
+        "expected_engine_sha": expected_engine_sha,
         "scenes": scene_results,
         "failures": all_failures,
         "_raw_reports": raw_reports,
@@ -758,11 +1502,16 @@ def write_baseline_file(path: Path, raw_reports: Mapping[str, Mapping[str, Any]]
     os.replace(tmp, path)
 
 
-def _synthetic_report(**overrides: Any) -> dict[str, Any]:
+def _synthetic_report(
+    rom_sha256: str = "b" * 64,
+    script_sha256: str = "c" * 64,
+    engine_sha: str = "a" * 40,
+    **overrides: Any,
+) -> dict[str, Any]:
     base: dict[str, Any] = {
         "schema": REPORT_SCHEMA_V1,
         "outcome": "completed",
-        "engine_sha": "a" * 40,
+        "engine_sha": engine_sha,
         "dirty": False,
         "build_stamped": True,
         "platform": "macos",
@@ -772,27 +1521,35 @@ def _synthetic_report(**overrides: Any) -> dict[str, Any]:
         "active_renderer": "wgpu",
         "engine_mode": "native",
         "execution_lane": "native-overlays",
-        "rom_sha256": "b" * 64,
-        "play_script_sha256": "c" * 64,
+        "rom_sha256": rom_sha256,
+        "play_script_sha256": script_sha256,
         "input_provenance": "stamped script",
         "scale": 4,
         "widescreen": "16:9",
         "target_fields": 300,
+        "play_start_field": 60,
+        "play_end_field": 300,
         "fields_run": 300,
         "unique_presents": 180,
         "submitted_presents": 300,
         "window_visible_all_seconds": True,
         "occluded_fields": 0,
         "occlusion_transitions": 0,
+        "unfocused_fields": 0,
+        "focus_loss_transitions": 0,
         "emulation_ms": {"p50": 4.0, "p95": 5.5, "max": 7.0, "mean": 4.2},
+        "emulation_cpu_ms": {"p50": 3.5, "p95": 4.8, "max": 6.0, "mean": 3.6},
         "wall_ms": {"p50": 16.67, "p95": 17.2, "max": 18.5, "worst_second_fps": 59.8},
         "canonical_instructions": 1_000_000,
+        "batched_idle_instructions": 50_000,
         "native_instructions": 920_000,
+        "play_native_instructions": 760_000,
+        "play_non_idle_instructions": 800_000,
         "dynamic_instructions": 30_000,
         "idle_instructions": 50_000,
         "non_idle_instructions": 950_000,
-        "play_native_share": 0.92,
-        "non_idle_native_share": 0.968421,
+        "play_native_share": 0.95,
+        "non_idle_native_share": round(920_000 / 950_000, 6),
         "native_by_origin": {"proven_resident": 700_000, "proven_overlay": 220_000},
         "hd_fields": 292,
         "hd_sd_switches": 1,
@@ -808,21 +1565,29 @@ def _synthetic_report(**overrides: Any) -> dict[str, Any]:
         "audio_idle_underrun_slots": 0,
         "audio_contention_slots": 0,
         "audio_dropped_slots": 0,
+        "audio_unobserved_underrun_slots": 0,
+        "audio_observation_drops": 0,
         "pin_hashes": {"60": "1111222233334444", "180": "5555666677778888"},
+        "hd_pin_hashes": {"60": "aaaa222233334444", "180": "bbbb666677778888"},
     }
     base.update(overrides)
     return base
 
 
 def run_self_test() -> int:
-    """Prove clean runs pass and every planted regression/disturbance fails loudly."""
+    """Prove clean runs pass and every planted regression/disturbance/bypass fails loudly."""
     thresholds = Thresholds()
+    expected_sha = "a" * 40
     with tempfile.TemporaryDirectory(prefix="fn64-check-app-play-selftest-") as td:
         root = Path(td)
         rom_path = root / "synthetic.z64"
-        rom_path.write_bytes(b"\x80\x37\x12\x40" + b"\x00" * 60)
+        rom_bytes = b"\x80\x37\x12\x40" + b"\x00" * 60
+        rom_path.write_bytes(rom_bytes)
+        rom_sha = compute_normalized_rom_sha256(rom_path)
+
         script_path = root / "synthetic.play.json"
         script_path.write_text(json.dumps([[0, 0, 0]] * 300), encoding="utf-8")
+        script_sha = compute_file_sha256(script_path)
 
         scenes_path = root / "scenes.json"
         scenes_path.write_text(
@@ -835,6 +1600,7 @@ def run_self_test() -> int:
                             "rom": "synthetic.z64",
                             "play_script": "synthetic.play.json",
                             "fields": 300,
+                            "play_window_start": 60,
                             "pin_fields": [60, 180],
                             "engine_mode": "native",
                             "scale": 4,
@@ -848,7 +1614,46 @@ def run_self_test() -> int:
         )
         scenes = load_scenes(scenes_path)
         assert len(scenes) == 1
-        scene = scenes[0]
+        assert scenes[0].expected_rom_sha256 == rom_sha
+        assert scenes[0].expected_script_sha256 == script_sha
+
+        # C1: Verify fn64.flagship.v1 panel loading (both base + optional pack).
+        pack_dir = root / "pack_dir"
+        pack_dir.mkdir()
+        flagship_path = root / "flagship.json"
+        flagship_path.write_text(
+            json.dumps(
+                {
+                    "schema": FLAGSHIP_PANEL_SCHEMA_V1,
+                    "scenes": {
+                        rom_sha: {
+                            "rom": "synthetic.z64",
+                            "script": "synthetic.play.json",
+                            "pins": [60, 120, 180, 240, 300],
+                            "pack": "pack_dir",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        flagship_scenes = load_scenes(flagship_path)
+        assert len(flagship_scenes) == 2
+        assert flagship_scenes[0].scene_id == rom_sha
+        assert flagship_scenes[0].play_window_start == 60
+        assert flagship_scenes[0].fields == 300
+        assert flagship_scenes[0].pin_fields == (60, 120, 180, 240, 300)
+        assert "--hd-textures" in build_app_command(["fn64"], flagship_scenes[0], root / "r.json", None)
+        assert flagship_scenes[1].scene_id == f"{rom_sha}_pack"
+        assert "--hd-texture-pack" in build_app_command(["fn64"], flagship_scenes[1], root / "r2.json", None)
+
+        # C2: Unsafe scene IDs (path traversal / separators) must be rejected loudly.
+        for bad_id in ("../escape", "a/b", "a\\b", ".", "..", "scene..bad", " bad"):
+            try:
+                validate_scene_id(bad_id, "self-test")
+                raise AssertionError(f"unsafe scene_id {bad_id!r} was not rejected!")
+            except ValueError:
+                pass
 
         # Build a cross-platform mock app binary driven via sys.executable.
         mock_app = root / "mock_app.py"
@@ -870,14 +1675,24 @@ def run_self_test() -> int:
         quiet_sampler = lambda: (0.20, "synthetic_quiet ratio=0.20")
         busy_sampler = lambda: (1.50, "synthetic_busy ratio=1.50")
 
-        # 1. Clean baseline write + pass check (including benign idle AI silence increase!).
-        clean = _synthetic_report()
+        def make_report(**overrides: Any) -> dict[str, Any]:
+            params: dict[str, Any] = {
+                "rom_sha256": rom_sha,
+                "script_sha256": script_sha,
+                "engine_sha": expected_sha,
+            }
+            params.update(overrides)
+            return _synthetic_report(**params)
+
+        # 1. Clean baseline write + pass check + receipt verification.
+        clean = make_report()
         mock_payload_file.write_text(json.dumps(clean), encoding="utf-8")
         ok, summary = run_suite(
             app_cmd,
             scenes,
             thresholds,
             require_clean=True,
+            expected_engine_sha=expected_sha,
             host_sampler=quiet_sampler,
         )
         assert ok, f"clean baseline run failed unexpectedly: {summary['failures']}"
@@ -888,6 +1703,8 @@ def run_self_test() -> int:
             "--play-report",
             "--fields",
             "300",
+            "--play-window-start",
+            "60",
             "--play-pin-fields",
             "60,180",
             "--render-scale",
@@ -901,9 +1718,62 @@ def run_self_test() -> int:
         baseline_path = root / "baseline.json"
         write_baseline_file(baseline_path, summary["_raw_reports"])
         baseline = load_baseline(baseline_path)
+        assert "emulation_cpu_ms" in baseline["scenes"]["synthetic_hd_ws"]
+        assert "hd_pin_hashes" in baseline["scenes"]["synthetic_hd_ws"]
+
+        # Verify receipt passes for matching revision and fails for wrong revision/ROM/script (B7).
+        clean_receipt = {k: v for k, v in summary.items() if k != "_raw_reports"}
+        receipt_path = root / "summary.receipt.json"
+        receipt_path.write_text(json.dumps(clean_receipt), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "--verify-receipt",
+                    str(receipt_path),
+                    "--scenes",
+                    str(scenes_path),
+                    "--baseline",
+                    str(baseline_path),
+                    "--expected-engine-sha",
+                    expected_sha,
+                ]
+            )
+            == 0
+        ), "CLI --verify-receipt failed on valid receipt"
+        bad_rev_ok, bad_rev_failures = verify_receipt(
+            clean_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha="f" * 40,
+            require_clean=True,
+        )
+        assert not bad_rev_ok and any("engine_sha mismatch" in m for m in bad_rev_failures)
+        tampered_rom_receipt = json.loads(json.dumps(clean_receipt))
+        tampered_rom_receipt["scenes"][0]["report"]["rom_sha256"] = "d" * 64
+        bad_rom_ok, bad_rom_failures = verify_receipt(
+            tampered_rom_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not bad_rom_ok and any("rom_sha256 mismatch" in m for m in bad_rom_failures)
+        tampered_script_receipt = json.loads(json.dumps(clean_receipt))
+        tampered_script_receipt["scenes"][0]["report"]["play_script_sha256"] = "e" * 64
+        bad_script_ok, bad_script_failures = verify_receipt(
+            tampered_script_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not bad_script_ok and any("play_script_sha256 mismatch" in m for m in bad_script_failures)
 
         # Idle AI silence gap with 0 active underruns MUST PASS (never falsely fails).
-        idle_gap_report = _synthetic_report(
+        idle_gap_report = make_report(
             audio_idle_silence_ms=250.0,
             audio_underrun_slots=64,
             audio_idle_underrun_slots=64,
@@ -916,23 +1786,83 @@ def run_self_test() -> int:
             thresholds,
             baseline_data=baseline,
             require_clean=True,
+            expected_engine_sha=expected_sha,
             host_sampler=quiet_sampler,
         )
         assert ok, f"idle-silence run should pass with 0 active underruns: {summary['failures']}"
 
-        # 2. Planted regressions & invalid/disturbed runs MUST ALL FAIL LOUDLY.
+        # 2. Planted regressions, bypasses, & malformed reports MUST ALL FAIL LOUDLY.
+        planted_raw_cases: list[tuple[str, str, Callable[[], tuple[float | None, str]], str]] = [
+            (
+                "planted_null_json_report",
+                "null",
+                quiet_sampler,
+                "expected JSON object, got NoneType",
+            ),
+            (
+                "planted_array_json_report",
+                "[]",
+                quiet_sampler,
+                "expected JSON object, got list",
+            ),
+            (
+                "planted_nan_share",
+                json.dumps(make_report()).replace('"play_native_share": 0.95', '"play_native_share": NaN'),
+                quiet_sampler,
+                "play_native_share out of range",
+            ),
+        ]
+
         planted_cases: list[tuple[str, dict[str, Any], Callable[[], tuple[float | None, str]], str]] = [
             (
-                "planted_10pct_slowdown",
-                _synthetic_report(
+                "planted_10pct_wall_slowdown",
+                make_report(
                     emulation_ms={"p50": 4.40, "p95": 6.05, "max": 7.70, "mean": 4.62}
                 ),
                 quiet_sampler,
                 "emulation_ms.p50 regressed",
             ),
             (
+                "planted_10pct_cpu_only_slowdown",
+                make_report(
+                    emulation_cpu_ms={"p50": 3.85, "p95": 5.28, "max": 6.60, "mean": 3.96}
+                ),
+                quiet_sampler,
+                "emulation_cpu_ms.p50 regressed",
+            ),
+            (
+                "planted_missing_cpu_timing",
+                make_report(emulation_cpu_ms=None),
+                quiet_sampler,
+                "malformed emulation_cpu_ms",
+            ),
+            (
+                "planted_share_gt_one",
+                make_report(play_native_share=1.5),
+                quiet_sampler,
+                "play_native_share out of range",
+            ),
+            (
+                "planted_negative_underrun",
+                make_report(audio_active_underrun_slots=-5),
+                quiet_sampler,
+                "non-integer or negative counter",
+            ),
+            (
+                "planted_zero_audio_callbacks",
+                make_report(audio_callbacks=0),
+                quiet_sampler,
+                "audio_callbacks is 0",
+            ),
+            (
+                "planted_missing_instruction_counters",
+                {k: v for k, v in make_report().items() if k != "canonical_instructions"},
+                quiet_sampler,
+                "report missing required keys",
+            ),
+            (
                 "planted_active_audio_underrun",
-                _synthetic_report(
+                make_report(
                     audio_underrun_slots=64,
                     audio_underrun_ms=0.667,
                     audio_active_underrun_slots=64,
@@ -941,32 +1871,52 @@ def run_self_test() -> int:
                 "audio_active_underrun_slots regressed",
             ),
             (
+                "planted_audio_observation_drops",
+                make_report(audio_observation_drops=2),
+                quiet_sampler,
+                "audio_observation_drops=2",
+            ),
+            (
+                "planted_audio_unobserved_slots",
+                make_report(
+                    audio_underrun_slots=16,
+                    audio_active_underrun_slots=16,
+                    audio_unobserved_underrun_slots=16,
+                ),
+                quiet_sampler,
+                "audio_unobserved_underrun_slots=16",
+            ),
+            (
                 "planted_hd_drop",
-                _synthetic_report(hd_fields=240),
+                make_report(hd_fields=240),
                 quiet_sampler,
                 "hd_share dropped",
             ),
             (
                 "planted_hd_sd_switch_spike",
-                _synthetic_report(hd_sd_switches=5),
+                make_report(hd_sd_switches=5),
                 quiet_sampler,
                 "hd_sd_switches increased",
             ),
             (
                 "planted_widescreen_drop",
-                _synthetic_report(ws_fields=240),
+                make_report(ws_fields=240),
                 quiet_sampler,
                 "ws_share dropped",
             ),
             (
                 "planted_native_share_drop",
-                _synthetic_report(non_idle_native_share=0.88),
+                make_report(
+                    native_instructions=836_000,
+                    dynamic_instructions=114_000,
+                    non_idle_native_share=round(836_000 / 950_000, 6),
+                ),
                 quiet_sampler,
                 "non_idle_native_share dropped",
             ),
             (
                 "planted_occluded_window",
-                _synthetic_report(
+                make_report(
                     window_visible_all_seconds=False,
                     occluded_fields=12,
                     occlusion_transitions=2,
@@ -975,42 +1925,133 @@ def run_self_test() -> int:
                 "window_visible_all_seconds is false",
             ),
             (
+                "planted_focus_loss_without_occlusion",
+                make_report(
+                    window_visible_all_seconds=False,
+                    unfocused_fields=3,
+                    focus_loss_transitions=1,
+                ),
+                quiet_sampler,
+                "window lost foreground focus",
+            ),
+            (
+                "planted_unique_gt_submitted_presents",
+                make_report(unique_presents=180, submitted_presents=1),
+                quiet_sampler,
+                "unique_presents=180 > submitted_presents=1",
+            ),
+            (
                 "planted_disturbed_busy_host",
-                _synthetic_report(),
+                make_report(),
                 busy_sampler,
                 "host is busy/disturbed",
             ),
             (
                 "planted_disturbed_wall_stall",
-                _synthetic_report(
+                make_report(
                     wall_ms={"p50": 16.67, "p95": 17.5, "max": 260.0, "worst_second_fps": 59.5}
                 ),
                 quiet_sampler,
                 "disturbed run detected",
             ),
             (
-                "planted_pin_hash_drift",
-                _synthetic_report(
+                "planted_1x_pin_hash_drift",
+                make_report(
                     pin_hashes={"60": "deadbeefcafebabe", "180": "5555666677778888"}
                 ),
                 quiet_sampler,
                 "pin_hashes[60] mismatch",
             ),
             (
+                "planted_4x_hd_pin_hash_drift",
+                make_report(
+                    hd_pin_hashes={"60": "deadbeefcafebabe", "180": "bbbb666677778888"}
+                ),
+                quiet_sampler,
+                "hd_pin_hashes[60] mismatch",
+            ),
+            (
                 "planted_engine_mode_mismatch",
-                _synthetic_report(engine_mode="dynamic"),
+                make_report(
+                    engine_mode="dynamic",
+                    execution_lane="dynamic",
+                    native_instructions=0,
+                    play_native_instructions=0,
+                    dynamic_instructions=950_000,
+                    play_native_share=0.0,
+                    non_idle_native_share=0.0,
+                ),
                 quiet_sampler,
                 "engine_mode mismatch",
             ),
             (
+                "planted_native_mode_zero_native_instructions",
+                make_report(
+                    engine_mode="native",
+                    execution_lane="native-resident",
+                    native_instructions=0,
+                    play_native_instructions=0,
+                    dynamic_instructions=950_000,
+                    play_native_share=0.0,
+                    non_idle_native_share=0.0,
+                ),
+                quiet_sampler,
+                "native mode reported zero native instructions",
+            ),
+            (
+                "planted_native_mode_dynamic_lane",
+                make_report(engine_mode="native", execution_lane="dynamic"),
+                quiet_sampler,
+                "inconsistent execution_lane 'dynamic'",
+            ),
+            (
+                "planted_wrong_engine_sha",
+                make_report(engine_sha="e" * 40),
+                quiet_sampler,
+                "engine_sha mismatch",
+            ),
+            (
+                "planted_wrong_rom_sha",
+                make_report(rom_sha256="d" * 64),
+                quiet_sampler,
+                "rom_sha256 mismatch",
+            ),
+            (
+                "planted_wrong_script_sha",
+                make_report(play_script_sha256="f" * 64),
+                quiet_sampler,
+                "play_script_sha256 mismatch",
+            ),
+            (
                 "planted_dirty_build",
-                _synthetic_report(dirty=True),
+                make_report(dirty=True),
                 quiet_sampler,
                 "build is dirty",
             ),
         ]
 
+        total_cases = 0
+        for name, raw_text, sampler, expected_substring in planted_raw_cases:
+            total_cases += 1
+            mock_payload_file.write_text(raw_text, encoding="utf-8")
+            ok, summary = run_suite(
+                app_cmd,
+                scenes,
+                thresholds,
+                baseline_data=baseline,
+                require_clean=True,
+                expected_engine_sha=expected_sha,
+                host_sampler=sampler,
+            )
+            assert not ok, f"self-test case {name} unexpectedly passed!"
+            joined = " ; ".join(summary["failures"])
+            assert expected_substring in joined, (
+                f"self-test case {name} failed with wrong reason: expected {expected_substring!r} in {joined!r}"
+            )
+            print(f"[self-test] PASS (caught {name}): {summary['failures'][0]}")
+
         for name, payload, sampler, expected_substring in planted_cases:
+            total_cases += 1
             mock_payload_file.write_text(json.dumps(payload), encoding="utf-8")
             ok, summary = run_suite(
                 app_cmd,
@@ -1018,6 +2059,7 @@ def run_self_test() -> int:
                 thresholds,
                 baseline_data=baseline,
                 require_clean=True,
+                expected_engine_sha=expected_sha,
                 host_sampler=sampler,
             )
             assert not ok, f"self-test case {name} unexpectedly passed!"
@@ -1028,8 +2070,8 @@ def run_self_test() -> int:
             print(f"[self-test] PASS (caught {name}): {summary['failures'][0]}")
 
     print(
-        f"[check-app-play] self-test passed (clean + idle-silence-pass + "
-        f"{len(planted_cases)} planted regressions/disturbances caught loudly)"
+        f"[check-app-play] self-test passed (clean + idle-silence + flagship-panel + "
+        f"safe-scene-id + receipt-verify + {total_cases} planted regressions/bypasses caught loudly)"
     )
     return 0
 
@@ -1041,7 +2083,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in planted-regression and disturbed-run self-tests and exit.",
+        help="Run built-in planted-regression, bypass, and disturbed-run self-tests and exit.",
+    )
+    parser.add_argument(
+        "--verify-receipt",
+        type=Path,
+        default=None,
+        help="Re-verify a saved summary or play-report JSON receipt against --scenes and revision/baseline gates.",
     )
     parser.add_argument(
         "--bin",
@@ -1053,7 +2101,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--scenes",
         type=Path,
         default=None,
-        help="Path to private scene list JSON (schema fn64.app-play-scenes.v1).",
+        help="Path to private scene list JSON (`fn64.app-play-scenes.v1` or `fn64.flagship.v1`).",
     )
     parser.add_argument(
         "--rom-dir",
@@ -1098,9 +2146,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional path to write the machine-readable check summary JSON.",
     )
     parser.add_argument(
+        "--expected-engine-sha",
+        type=str,
+        default=None,
+        help="Exact 40-char git SHA that reports must carry (defaults to HEAD when --require-clean or --verify-receipt is set).",
+    )
+    parser.add_argument(
         "--require-clean",
         action="store_true",
-        help="Reject reports whose build reports dirty=true.",
+        help="Reject reports whose build reports dirty=true or unstamped engine_sha.",
     )
     parser.add_argument(
         "--allow-busy-host",
@@ -1122,7 +2176,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--max-slowdown-pct",
         type=float,
         default=Thresholds.max_emulation_slowdown_pct,
-        help="Maximum allowed emulation_ms slowdown percentage over baseline (default: 5.0).",
+        help="Maximum allowed emulation_ms and emulation_cpu_ms slowdown percentage over baseline (default: 5.0).",
     )
     parser.add_argument(
         "--max-hd-drop",
@@ -1161,21 +2215,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parent.parent
-    app_bin = (args.bin or default_app_binary(repo_root)).resolve()
-    if not app_bin.is_file():
-        print(f"error: app binary not found at {app_bin} (build with `cargo build --release -p fn64-shell`)", file=sys.stderr)
-        return 2
-
     scenes = load_scenes(args.scenes, rom_dir=args.rom_dir, script_dir=args.script_dir)
     baseline_data = load_baseline(args.baseline) if args.baseline is not None else None
     thresholds = Thresholds(
         max_emulation_slowdown_pct=args.max_slowdown_pct,
+        max_emulation_cpu_slowdown_pct=args.max_slowdown_pct,
         max_hd_share_drop=args.max_hd_drop,
         max_ws_share_drop=args.max_ws_drop,
         max_native_share_drop=args.max_native_drop,
         max_non_idle_native_share_drop=args.max_native_drop,
         max_load_ratio=args.max_load_ratio,
     )
+
+    expected_engine_sha = args.expected_engine_sha
+    if expected_engine_sha is None and (args.require_clean or args.verify_receipt is not None):
+        expected_engine_sha = resolve_git_head(repo_root)
+        if expected_engine_sha is None:
+            print(
+                "error: cannot resolve git HEAD for revision binding; pass --expected-engine-sha <40-hex>",
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.verify_receipt is not None:
+        try:
+            receipt_data = json.loads(args.verify_receipt.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"error: unreadable receipt {args.verify_receipt}: {exc}", file=sys.stderr)
+            return 1
+        ok, failures = verify_receipt(
+            receipt_data,
+            scenes,
+            thresholds,
+            baseline_data=baseline_data,
+            expected_engine_sha=expected_engine_sha,
+            require_clean=True,
+            allow_no_audio=args.allow_no_audio,
+        )
+        if ok:
+            print(
+                f"[check-app-play] RECEIPT OK ({len(scenes)} scene(s), engine_sha={expected_engine_sha})"
+            )
+            return 0
+        for msg in failures:
+            print(f"  FAIL: {msg}", file=sys.stderr)
+        return 1
+
+    app_bin = (args.bin or default_app_binary(repo_root)).resolve()
+    if not app_bin.is_file():
+        print(
+            f"error: app binary not found at {app_bin} (build with `cargo build --release -p fn64-shell`)",
+            file=sys.stderr,
+        )
+        return 2
 
     ok, summary = run_suite(
         [str(app_bin)],
@@ -1185,6 +2277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reports_dir=args.reports_dir,
         profile_dir=args.profile_dir,
         require_clean=args.require_clean,
+        expected_engine_sha=expected_engine_sha,
         allow_busy_host=args.allow_busy_host,
         allow_no_audio=args.allow_no_audio,
         timeout_secs=args.timeout_secs,
@@ -1199,34 +2292,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         rep = entry.get("report")
         if rep:
             emu = rep["emulation_ms"]
+            cpu = rep.get("emulation_cpu_ms") or {}
             wall = rep["wall_ms"]
             print(
-                f"[check-app-play] {entry['id']}: {entry['status'].upper()} "
+                f"[{entry['status'].upper()}] {entry['id']}: "
                 f"mode={rep['engine_mode']} backend={rep['gpu_backend']} "
-                f"scale={rep['scale']}x ws={rep['widescreen']} "
-                f"emu_p50={emu['p50']:.3f}ms emu_p95={emu['p95']:.3f}ms "
-                f"worst_fps={wall['worst_second_fps']:.2f} "
+                f"emu_p50={emu['p50']:.2f}ms cpu_p50={cpu.get('p50', 0.0):.2f}ms "
+                f"emu_p95={emu['p95']:.2f}ms worst_fps={wall['worst_second_fps']:.2f} "
                 f"native={rep['play_native_share']:.3f}/{rep['non_idle_native_share']:.3f} "
-                f"hd={rep['hd_fields']}/{rep['fields_run']} sw={rep['hd_sd_switches']} "
-                f"ws_f={rep['ws_fields']} "
-                f"audio_active_underruns={rep['audio_active_underrun_slots']} "
-                f"idle_silence={rep['audio_idle_silence_ms']:.1f}ms "
+                f"hd={rep['hd_fields']}/{rep['submitted_presents']} "
+                f"ws={rep['ws_fields']}/{rep['submitted_presents']} "
+                f"audio_active_underrun={rep['audio_active_underrun_slots']} "
                 f"visible={rep['window_visible_all_seconds']}"
             )
         else:
-            print(f"[check-app-play] {entry['id']}: {entry['status'].upper()}")
-        for err in entry.get("failures", []):
-            print(f"  FAIL: {err}", file=sys.stderr)
+            print(f"[{entry['status'].upper()}] {entry['id']}: no valid report")
+        for msg in entry.get("failures", []):
+            print(f"  FAIL: {msg}", file=sys.stderr)
 
     if ok and args.write_baseline is not None:
         write_baseline_file(args.write_baseline, raw_reports)
         print(f"[check-app-play] wrote baseline to {args.write_baseline}")
 
     if not ok:
-        if not summary["scenes"]:
-            for err in summary["failures"]:
-                print(f"FAIL: {err}", file=sys.stderr)
+        print(
+            f"[check-app-play] FAILED ({len(summary['failures'])} issue(s))",
+            file=sys.stderr,
+        )
         return 1
+    print(f"[check-app-play] PASS ({len(scenes)} scene(s))")
     return 0
 
 

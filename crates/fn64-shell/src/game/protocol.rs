@@ -137,6 +137,7 @@ pub(super) struct UiState {
     pub overlay_active: bool,
     pub surface_occluded: bool,
     pub window_minimized: bool,
+    pub window_focused: bool,
     pub window_open: bool,
     pub occlusion_epoch: u64,
 }

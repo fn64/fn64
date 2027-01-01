@@ -516,9 +516,11 @@ fn child() {
         "soft patch native aot" => run_soft_patch_native_aot_scene(&dir, false),
         "soft patch native invalidated" => run_soft_patch_native_aot_scene(&dir, true),
         "mod profile memory rules gate" => run_mod_profile_memory_rules_gate_scene(&dir),
-        "play script visible native" => run_play_script_scene(&dir, true, false, false),
-        "play script dynamic occluded" => run_play_script_scene(&dir, false, true, false),
-        "play script dynamic minimized" => run_play_script_scene(&dir, false, false, true),
+        "play script visible native" => run_play_script_scene(&dir, true, false, false, false),
+        "play script visible dynamic" => run_play_script_scene(&dir, false, false, false, false),
+        "play script dynamic occluded" => run_play_script_scene(&dir, false, true, false, false),
+        "play script dynamic minimized" => run_play_script_scene(&dir, false, false, true, false),
+        "play script dynamic unfocused" => run_play_script_scene(&dir, false, false, false, true),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -2187,7 +2189,13 @@ fn play_script_native_build() -> GeneratedProgram {
     }
 }
 
-fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimize_mid_run: bool) {
+fn run_play_script_scene(
+    dir: &Path,
+    native: bool,
+    occlude_mid_run: bool,
+    minimize_mid_run: bool,
+    unfocus_mid_run: bool,
+) {
     let rom_bytes = std::fs::read(dir.join("game.z64")).unwrap();
     if native {
         native_program::install(
@@ -2204,6 +2212,7 @@ fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimi
         script: script_path,
         report: Some(report_path),
         fields: Some(6),
+        play_window_start: Some(4),
         pin_fields: vec![1, 4, 6],
     });
     let (event_tx, event_rx) = channel();
@@ -2221,8 +2230,7 @@ fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimi
         );
         let ready = shell.ready_info(&k);
         endpoint.announce_ready(ready);
-        let ((), receipt) = fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, &endpoint));
-        shell.play_cpu_receipt = Some(receipt);
+        super::run_play_script_paced(&mut *shell, &endpoint);
         shell.drain_final_reports(&endpoint);
         let path = shell.exit_path;
         super::prepare_clean_exit(&mut shell, path, &mut abi);
@@ -2239,6 +2247,7 @@ fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimi
         overlay_active: false,
         surface_occluded: false,
         window_minimized: false,
+        window_focused: true,
         window_open: true,
         occlusion_epoch: 0,
     };
@@ -2275,7 +2284,7 @@ fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimi
                         costs: None,
                         stage_sha256: None,
                     }));
-                    if presented == 2 && (occlude_mid_run || minimize_mid_run) {
+                    if presented == 2 && (occlude_mid_run || minimize_mid_run || unfocus_mid_run) {
                         if occlude_mid_run {
                             ui.surface_occluded = true;
                             ui.occlusion_epoch += 1;
@@ -2283,6 +2292,14 @@ fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimi
                         if minimize_mid_run {
                             ui.window_minimized = true;
                         }
+                        if unfocus_mid_run {
+                            ui.window_focused = false;
+                        }
+                        let _ = session.send(EmuCommand::Ui(ui));
+                    } else if presented == 3 && unfocus_mid_run && !ui.window_focused {
+                        // Restore focus after one unfocused frame: the earlier
+                        // background focus loss must remain latched false.
+                        ui.window_focused = true;
                         let _ = session.send(EmuCommand::Ui(ui));
                     }
                 }
@@ -2346,28 +2363,45 @@ fn play_script_replays_field_indexed_inputs_and_emits_full_real_play_report() {
     })
     .to_string();
 
-    // 1. Visible native run (twice to verify deterministic pin hashes).
+    // 1. Visible native run (twice to verify deterministic pin hashes + play-window split).
     let (native_a, _) = run_once("play script visible native", &holds_script);
     let (native_b, _) = run_once("play script visible native", &holds_script);
     assert_eq!(native_a.schema, crate::play_script::PLAY_REPORT_SCHEMA_V1);
     assert_eq!(native_a.outcome, "completed");
     assert_eq!(native_a.target_fields, 6);
+    assert_eq!(native_a.play_start_field, 4);
+    assert_eq!(native_a.play_end_field, 6);
     assert_eq!(native_a.fields_run, 6);
     assert_eq!(native_a.engine_mode, "native");
     assert_eq!(native_a.gpu_backend, "metal");
     assert!(native_a.window_visible_all_seconds);
     assert_eq!(native_a.occluded_fields, 0);
     assert_eq!(native_a.occlusion_transitions, 0);
+    assert_eq!(native_a.unfocused_fields, 0);
+    assert_eq!(native_a.focus_loss_transitions, 0);
     assert!(native_a.submitted_presents >= 1);
+    assert!(native_a.unique_presents <= native_a.submitted_presents);
     assert!(
         native_a.unique_presents >= 2,
         "field-indexed input hold must change pixel 0 across fields (unique_presents={})",
         native_a.unique_presents
     );
     assert!(native_a.native_instructions > 0);
+    assert!(native_a.play_native_instructions > 0);
+    assert!(
+        native_a.play_native_instructions < native_a.native_instructions,
+        "play-window native count ({}) must exclude pre-window boot fields (total={})",
+        native_a.play_native_instructions,
+        native_a.native_instructions
+    );
     assert!(native_a.play_native_share > 0.0);
     assert!(native_a.non_idle_native_share > 0.0);
+    assert!(
+        native_a.emulation_cpu_ms.is_some(),
+        "Unix/Windows must emit emulation_cpu_ms"
+    );
     assert_eq!(native_a.pin_hashes, native_b.pin_hashes);
+    assert_eq!(native_a.hd_pin_hashes, native_b.hd_pin_hashes);
     assert_ne!(
         native_a.pin_hashes.get("1"),
         native_a.pin_hashes.get("4"),
@@ -2375,25 +2409,47 @@ fn play_script_replays_field_indexed_inputs_and_emits_full_real_play_report() {
     );
     assert!(native_a.pin_hashes.get("6").and_then(|v| v.as_ref()).is_some());
 
-    // 2. Occluded dynamic run: flagged window_visible_all_seconds = false, native_instructions = 0.
+    // 2. Visible dynamic run: deterministic pin hashes match native, native_instructions = 0.
+    let (visible_dyn, _) = run_once("play script visible dynamic", &holds_script);
+    assert_eq!(visible_dyn.outcome, "completed");
+    assert_eq!(visible_dyn.engine_mode, "dynamic");
+    assert_eq!(visible_dyn.gpu_backend, "dx12");
+    assert_eq!(visible_dyn.native_instructions, 0);
+    assert_eq!(visible_dyn.play_native_instructions, 0);
+    assert_eq!(visible_dyn.play_native_share, 0.0);
+    assert!(visible_dyn.window_visible_all_seconds);
+    assert!(visible_dyn.unique_presents <= visible_dyn.submitted_presents);
+    assert_eq!(
+        visible_dyn.pin_hashes, native_a.pin_hashes,
+        "deterministic pin hashes must match between native and dynamic on visible runs"
+    );
+
+    // 3. Occluded dynamic run: flagged false AND does not count unsubmitted pictures after occlusion.
     let (occluded, _) = run_once("play script dynamic occluded", &holds_script);
     assert_eq!(occluded.outcome, "completed");
     assert_eq!(occluded.fields_run, 6);
-    assert_eq!(occluded.engine_mode, "dynamic");
-    assert_eq!(occluded.gpu_backend, "dx12");
-    assert_eq!(occluded.native_instructions, 0);
-    assert_eq!(occluded.play_native_share, 0.0);
     assert!(!occluded.window_visible_all_seconds);
     assert!(occluded.occluded_fields > 0);
     assert!(occluded.occlusion_transitions >= 1);
+    assert!(occluded.unique_presents <= occluded.submitted_presents);
+    assert_eq!(occluded.pin_hashes.get("1"), native_a.pin_hashes.get("1"));
     assert_eq!(
-        occluded.pin_hashes, native_a.pin_hashes,
-        "deterministic pin hashes must match between native and dynamic and stay captured when occluded"
+        occluded.pin_hashes.get("6").and_then(|v| v.as_ref()),
+        None,
+        "occluded unsubmitted field 6 must not fabricate a pin hash"
     );
 
-    // 3. Minimized dynamic run (Windows Resized(0x0) / is_minimized path): flagged false.
+    // 4. Minimized dynamic run (Windows Resized(0x0) / is_minimized path): flagged false.
     let (minimized, _) = run_once("play script dynamic minimized", &holds_script);
     assert_eq!(minimized.outcome, "completed");
     assert!(!minimized.window_visible_all_seconds);
     assert!(minimized.occluded_fields > 0);
+
+    // 5. Unfocused dynamic run (brief background switch with zero occlusion): latched false!
+    let (unfocused, _) = run_once("play script dynamic unfocused", &holds_script);
+    assert_eq!(unfocused.outcome, "completed");
+    assert!(!unfocused.window_visible_all_seconds);
+    assert_eq!(unfocused.occluded_fields, 0);
+    assert_eq!(unfocused.occlusion_transitions, 0);
+    assert!(unfocused.focus_loss_transitions >= 1);
 }

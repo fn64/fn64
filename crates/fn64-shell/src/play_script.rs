@@ -7,12 +7,12 @@
 //! objects) through the real windowed GPU presentation + live cpal audio path
 //! without altering existing `--controller-replay` or `--field-replay` modes.
 
-use fn64_boot_harness::field_replay::{fnv1a_64, TIMING_REVISION};
+use fn64_boot_harness::field_replay::TIMING_REVISION;
 use fn64_runtime::ContInput;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,6 +34,7 @@ pub struct PlayScriptKnobs {
     pub script: PathBuf,
     pub report: Option<PathBuf>,
     pub fields: Option<u64>,
+    pub play_window_start: Option<u64>,
     pub pin_fields: Vec<u64>,
 }
 
@@ -378,12 +379,14 @@ impl PlayScript {
         }
     }
 
-    /// Resolve effective target field count and merged pin fields against CLI overrides.
+    /// Resolve effective target field count, play-window start field, and merged
+    /// pin fields against CLI overrides.
     pub fn resolve_run_plan(
         &self,
         requested_fields: Option<u64>,
+        requested_window_start: Option<u64>,
         extra_pin_fields: &[u64],
-    ) -> io::Result<(u64, BTreeSet<u64>)> {
+    ) -> io::Result<(u64, u64, BTreeSet<u64>)> {
         let total = self.fields();
         let target_fields = match requested_fields {
             Some(0) => {
@@ -416,7 +419,25 @@ impl PlayScript {
             }
             pins.insert(field);
         }
-        Ok((target_fields, pins))
+        let play_start_field = match requested_window_start {
+            Some(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--play-window-start must be at least 1",
+                ));
+            }
+            Some(start) if start > target_fields => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "--play-window-start {start} exceeds target field count {target_fields}"
+                    ),
+                ));
+            }
+            Some(start) => start,
+            None => pins.iter().next().copied().unwrap_or(1),
+        };
+        Ok((target_fields, play_start_field, pins))
     }
 }
 
@@ -739,6 +760,25 @@ impl AudioPlayMetrics {
     }
 }
 
+/// Dimension-bound 64-bit FNV-1a digest over `(width, height, rgba8)` bytes.
+pub fn fnv1a_64_dimensioned(width: u32, height: u32, rgba8: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in width
+        .to_be_bytes()
+        .into_iter()
+        .chain(height.to_be_bytes())
+        .chain(rgba8.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn hash_rgba8(width: u32, height: u32, rgba8: &[u8]) -> String {
+    format!("{:016x}", fnv1a_64_dimensioned(width, height, rgba8))
+}
+
 /// Final audio accounting emitted in the play-script JSON report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioReportSummary {
@@ -752,12 +792,21 @@ pub struct AudioReportSummary {
     pub audio_idle_underrun_slots: u64,
     pub audio_contention_slots: u64,
     pub audio_dropped_slots: u64,
+    pub audio_unobserved_underrun_slots: u64,
+    pub audio_observation_drops: u64,
 }
 
 /// Separates AI-idle gaps from real active-audio glitches over a play-script run.
 ///
-/// Conservation invariant:
-/// `total_underrun_slots == active_underrun_slots + idle_underrun_slots`.
+/// Conservation invariants:
+/// - `total_underrun_slots == active_underrun_slots + idle_underrun_slots`
+/// - `active_underrun_slots >= contention_slots` (cumulative contention is
+///   reconciled independently of field-level idle state)
+/// - Any unobserved underrun slots (e.g. from observation ring overflow) are
+///   counted in `unobserved_underrun_slots` and attributed fail-closed to
+///   `active`, never silently bucketed into `idle`.
+/// - Sealing at the final completed field isolates the scorecard from the
+///   post-run presentation drain window.
 #[derive(Debug)]
 pub struct AudioUnderrunTracker {
     metrics: Option<Arc<AudioPlayMetrics>>,
@@ -765,10 +814,15 @@ pub struct AudioUnderrunTracker {
     start_health: Option<fn64_audio::AudioStreamHealth>,
     start_idle_ns: u64,
     last_underrun_slots: u64,
+    last_contention_slots: u64,
     last_active_dma_events: u64,
     last_idle_frames: u64,
     active_underrun_slots: u64,
     idle_underrun_slots: u64,
+    unobserved_underrun_slots: u64,
+    observation_drops: u64,
+    pending_obs: VecDeque<(fn64_audio::AudioUnderrunReason, u64, bool)>,
+    sealed_cut: Option<(Option<fn64_audio::AudioStreamHealth>, Option<u32>, u64)>,
 }
 
 impl AudioUnderrunTracker {
@@ -778,6 +832,7 @@ impl AudioUnderrunTracker {
         initial_health: Option<fn64_audio::AudioStreamHealth>,
     ) -> Self {
         let start_underrun = initial_health.map_or(0, |h| h.underrun_sample_slots.get());
+        let start_contention = initial_health.map_or(0, |h| h.contention_sample_slots.get());
         let (start_idle_ns, last_active_dma_events, last_idle_frames) =
             metrics.as_ref().map_or((0, 0, 0), |m| {
                 (
@@ -792,32 +847,54 @@ impl AudioUnderrunTracker {
             start_health: initial_health,
             start_idle_ns,
             last_underrun_slots: start_underrun,
+            last_contention_slots: start_contention,
             last_active_dma_events,
             last_idle_frames,
             active_underrun_slots: 0,
             idle_underrun_slots: 0,
+            unobserved_underrun_slots: 0,
+            observation_drops: 0,
+            pending_obs: VecDeque::new(),
+            sealed_cut: None,
         }
     }
 
     /// Observe one completed VI field's audio stream health and drained
     /// callback underrun observations.
+    ///
+    /// Callers must snapshot `health` BEFORE draining `observations`: the
+    /// audio callback pushes the observation before incrementing the health
+    /// atomics, so draining second guarantees every slot counted in `health`
+    /// already has its observation enqueued (unless `dropped_observations > 0`),
+    /// while any observation from an in-flight callback whose health atomic
+    /// has not yet incremented carries forward in `pending_obs` to the next
+    /// field's `delta_slots`.
     pub fn observe_field(
         &mut self,
         health: Option<fn64_audio::AudioStreamHealth>,
         observations: &[fn64_audio::AudioUnderrunObservation],
+        dropped_observations: u64,
         ai_busy: bool,
     ) {
+        if self.sealed_cut.is_some() {
+            return;
+        }
+        self.observation_drops = self.observation_drops.saturating_add(dropped_observations);
         let Some(health) = health else {
             return;
         };
         if self.start_health.is_none() {
             self.start_health = Some(health);
             self.last_underrun_slots = health.underrun_sample_slots.get();
+            self.last_contention_slots = health.contention_sample_slots.get();
             return;
         }
         let now_slots = health.underrun_sample_slots.get();
+        let now_contention = health.contention_sample_slots.get();
         let delta_slots = now_slots.saturating_sub(self.last_underrun_slots);
+        let delta_contention = now_contention.saturating_sub(self.last_contention_slots);
         self.last_underrun_slots = now_slots;
+        self.last_contention_slots = now_contention;
 
         let (ever_activated, in_idle_gap, delta_active_dmas, delta_idle_frames) =
             if let Some(m) = &self.metrics {
@@ -832,41 +909,51 @@ impl AudioUnderrunTracker {
                 (ai_busy, false, u64::from(ai_busy), 0)
             };
 
-        if delta_slots == 0 {
-            return;
-        }
-
         // Only a strictly AI-idle window (before first active AI DMA, or with
         // zero active AI DMA events, AI FIFO not busy, and idle-silence state
-        // active) may classify RingEmpty/RingShort underruns as idle-gap slots.
-        // ProducerContention is ALWAYS an active glitch.
-        let pure_idle_ai =
-            !ever_activated || (delta_active_dmas == 0 && !ai_busy && (delta_idle_frames > 0 || in_idle_gap));
+        // active) may classify explicitly observed RingEmpty/RingShort underruns
+        // as idle-gap slots. ProducerContention and unobserved slots are NEVER
+        // classified as idle.
+        let pure_idle_ai = !ever_activated
+            || (delta_active_dmas == 0 && !ai_busy && (delta_idle_frames > 0 || in_idle_gap));
 
-        let mut attributed_active = 0u64;
-        let mut attributed_idle = 0u64;
-        let mut obs_sum = 0u64;
         for obs in observations {
             let missing = obs
                 .requested_sample_slots
                 .get()
                 .saturating_sub(obs.delivered_sample_slots.get());
-            if missing == 0 {
-                continue;
+            if missing > 0 {
+                self.pending_obs.push_back((obs.reason, missing, pure_idle_ai));
             }
-            let room = delta_slots.saturating_sub(obs_sum);
-            if room == 0 {
+        }
+
+        if delta_slots == 0 {
+            return;
+        }
+
+        let mut attributed_active = 0u64;
+        let mut attributed_idle = 0u64;
+        let mut obs_sum = 0u64;
+        let mut obs_contention = 0u64;
+        while obs_sum < delta_slots {
+            let Some((reason, missing, obs_pure_idle)) = self.pending_obs.pop_front() else {
                 break;
-            }
+            };
+            let room = delta_slots - obs_sum;
             let credit = missing.min(room);
+            if missing > credit {
+                self.pending_obs
+                    .push_front((reason, missing - credit, obs_pure_idle));
+            }
             obs_sum += credit;
-            match obs.reason {
+            match reason {
                 fn64_audio::AudioUnderrunReason::ProducerContention => {
+                    obs_contention += credit;
                     attributed_active += credit;
                 }
                 fn64_audio::AudioUnderrunReason::RingEmpty
                 | fn64_audio::AudioUnderrunReason::RingShort => {
-                    if pure_idle_ai {
+                    if obs_pure_idle {
                         attributed_idle += credit;
                     } else {
                         attributed_active += credit;
@@ -874,53 +961,85 @@ impl AudioUnderrunTracker {
                 }
             }
         }
-        let remainder = delta_slots.saturating_sub(obs_sum);
-        if remainder > 0 {
-            if pure_idle_ai {
-                attributed_idle += remainder;
-            } else {
-                attributed_active += remainder;
-            }
+        // Reconcile cumulative contention independently of field-level idle state.
+        let unobserved_after_obs = delta_slots.saturating_sub(obs_sum);
+        let unobserved_contention = delta_contention
+            .saturating_sub(obs_contention)
+            .min(unobserved_after_obs);
+        attributed_active += unobserved_contention;
+
+        // Fail closed on any remaining unobserved underrun slots: never silently
+        // hide unexplained observation loss inside idle buckets.
+        let unexplained = unobserved_after_obs.saturating_sub(unobserved_contention);
+        if unexplained > 0 {
+            self.unobserved_underrun_slots =
+                self.unobserved_underrun_slots.saturating_add(unexplained);
+            attributed_active += unexplained;
         }
         self.active_underrun_slots += attributed_active;
         self.idle_underrun_slots += attributed_idle;
     }
 
-    pub fn finalize(
-        &self,
+    /// Freeze the audio measurement boundary strictly at the final completed
+    /// VI field, before the 250 ms post-run presentation drain window begins.
+    pub fn seal_at_final_field(
+        &mut self,
         final_health: Option<fn64_audio::AudioStreamHealth>,
         stream_hz: Option<u32>,
-    ) -> AudioReportSummary {
-        let channels = self.metrics.as_ref().map_or(2, |m| m.channels());
-        let idle_silence_ns = self
+    ) {
+        if self.sealed_cut.is_some() {
+            return;
+        }
+        let idle_ns = self
             .metrics
             .as_ref()
             .map_or(0, |m| m.idle_silence_ns().saturating_sub(self.start_idle_ns));
-        let (callbacks, total_slots, contention_slots, dropped_slots) = match (self.start_health, final_health) {
-            (Some(start), Some(end)) => (
-                end.callbacks.saturating_sub(start.callbacks),
-                end.underrun_sample_slots
-                    .get()
-                    .saturating_sub(start.underrun_sample_slots.get()),
-                end.contention_sample_slots
-                    .get()
-                    .saturating_sub(start.contention_sample_slots.get()),
-                end.dropped_sample_slots
-                    .get()
-                    .saturating_sub(start.dropped_sample_slots.get()),
+        self.sealed_cut = Some((final_health, stream_hz, idle_ns));
+    }
+
+    pub fn finalize(
+        &self,
+        fallback_health: Option<fn64_audio::AudioStreamHealth>,
+        fallback_stream_hz: Option<u32>,
+    ) -> AudioReportSummary {
+        let channels = self.metrics.as_ref().map_or(2, |m| m.channels());
+        let (final_health, stream_hz, idle_silence_ns) = match self.sealed_cut {
+            Some(sealed) => sealed,
+            None => (
+                fallback_health,
+                fallback_stream_hz,
+                self.metrics
+                    .as_ref()
+                    .map_or(0, |m| m.idle_silence_ns().saturating_sub(self.start_idle_ns)),
             ),
-            (None, Some(end)) => (
-                end.callbacks,
-                end.underrun_sample_slots.get(),
-                end.contention_sample_slots.get(),
-                end.dropped_sample_slots.get(),
-            ),
-            _ => (0, 0, 0, 0),
         };
-        // Reconcile any terminal slots observed between the last field and final snapshot.
+        let (callbacks, total_slots, contention_slots, dropped_slots) =
+            match (self.start_health, final_health) {
+                (Some(start), Some(end)) => (
+                    end.callbacks.saturating_sub(start.callbacks),
+                    end.underrun_sample_slots
+                        .get()
+                        .saturating_sub(start.underrun_sample_slots.get()),
+                    end.contention_sample_slots
+                        .get()
+                        .saturating_sub(start.contention_sample_slots.get()),
+                    end.dropped_sample_slots
+                        .get()
+                        .saturating_sub(start.dropped_sample_slots.get()),
+                ),
+                (None, Some(end)) => (
+                    end.callbacks,
+                    end.underrun_sample_slots.get(),
+                    end.contention_sample_slots.get(),
+                    end.dropped_sample_slots.get(),
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        // Reconcile any slots observed between the last field and the sealed cut
+        // (zero when `seal_at_final_field` is called right after the final field).
         let tracked = self.active_underrun_slots + self.idle_underrun_slots;
         let extra = total_slots.saturating_sub(tracked);
-        let active_slots = self.active_underrun_slots + extra;
+        let active_slots = (self.active_underrun_slots + extra).max(contention_slots).min(total_slots);
         let idle_slots = total_slots.saturating_sub(active_slots);
         let underrun_ms = match stream_hz {
             Some(hz) if hz > 0 => {
@@ -939,43 +1058,77 @@ impl AudioUnderrunTracker {
             audio_idle_underrun_slots: idle_slots,
             audio_contention_slots: contention_slots,
             audio_dropped_slots: dropped_slots,
+            audio_unobserved_underrun_slots: self.unobserved_underrun_slots + extra,
+            audio_observation_drops: self.observation_drops,
         }
     }
 }
 
-/// Window visibility tracker ensuring hidden, occluded, or minimized runs are
-/// flagged and discarded by downstream measurement gates.
+/// Window visibility & foreground focus tracker ensuring hidden, occluded,
+/// minimized, or background/unfocused runs are latched and discarded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VisibilityTracker {
     ever_opened: bool,
     initial_epoch: Option<u64>,
+    last_focused: Option<bool>,
     occluded_fields: u64,
     occlusion_transitions: u64,
+    unfocused_fields: u64,
+    focus_loss_transitions: u64,
     any_occluded_observation: bool,
+    any_unfocused_observation: bool,
     submitted_presents: u64,
 }
 
 impl VisibilityTracker {
-    pub fn observe_ui(&mut self, window_open: bool, occluded: bool, minimized: bool, epoch: u64) {
-        if window_open {
-            self.ever_opened = true;
+    pub fn observe_ui(
+        &mut self,
+        window_open: bool,
+        occluded: bool,
+        minimized: bool,
+        focused: bool,
+        epoch: u64,
+    ) {
+        if !window_open {
+            if self.ever_opened {
+                self.any_occluded_observation = true;
+            }
+            return;
         }
+        self.ever_opened = true;
+        if !focused {
+            self.any_unfocused_observation = true;
+            if self.last_focused != Some(false) {
+                self.focus_loss_transitions += 1;
+            }
+        }
+        self.last_focused = Some(focused);
         if let Some(first) = self.initial_epoch {
             if epoch > first {
                 self.occlusion_transitions = epoch - first;
             }
-        } else if window_open {
+        } else {
             self.initial_epoch = Some(epoch);
         }
-        if !window_open || occluded || minimized {
+        if occluded || minimized {
             self.any_occluded_observation = true;
         }
     }
 
-    pub fn observe_field(&mut self, window_open: bool, occluded: bool, minimized: bool, epoch: u64) {
-        self.observe_ui(window_open, occluded, minimized, epoch);
+    pub fn observe_field(
+        &mut self,
+        window_open: bool,
+        occluded: bool,
+        minimized: bool,
+        focused: bool,
+        epoch: u64,
+    ) {
+        self.observe_ui(window_open, occluded, minimized, focused, epoch);
         if !window_open || occluded || minimized {
             self.occluded_fields += 1;
+        }
+        if !window_open || !focused {
+            self.unfocused_fields += 1;
         }
     }
 
@@ -987,8 +1140,11 @@ impl VisibilityTracker {
         self.ever_opened
             && self.submitted_presents > 0
             && self.occluded_fields == 0
+            && self.unfocused_fields == 0
             && !self.any_occluded_observation
+            && !self.any_unfocused_observation
             && self.occlusion_transitions == 0
+            && self.focus_loss_transitions == 0
     }
 
     pub fn occluded_fields(&self) -> u64 {
@@ -999,6 +1155,14 @@ impl VisibilityTracker {
         self.occlusion_transitions
     }
 
+    pub fn unfocused_fields(&self) -> u64 {
+        self.unfocused_fields
+    }
+
+    pub fn focus_loss_transitions(&self) -> u64 {
+        self.focus_loss_transitions
+    }
+
     pub fn submitted_presents(&self) -> u64 {
         self.submitted_presents
     }
@@ -1007,8 +1171,13 @@ impl VisibilityTracker {
 /// Native instruction share breakdown emitted in the play-script report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeShareSummary {
+    pub play_start_field: u64,
+    pub play_end_field: u64,
     pub canonical_instructions: u64,
+    pub batched_idle_instructions: u64,
     pub native_instructions: u64,
+    pub play_native_instructions: u64,
+    pub play_non_idle_instructions: u64,
     pub dynamic_instructions: u64,
     pub idle_instructions: u64,
     pub non_idle_instructions: u64,
@@ -1017,123 +1186,143 @@ pub struct NativeShareSummary {
     pub native_by_origin: BTreeMap<String, u64>,
 }
 
-/// Compute exact `play_native_share` and `non_idle_native_share` from
-/// canonical, native, dynamic-total, and dynamic-idle-loop instruction totals.
-pub fn compute_native_shares(
-    canonical_instructions: u64,
-    native_instructions: u64,
-    dynamic_total_instructions: u64,
-    dynamic_idle_loop_instructions: u64,
+/// Compute exact full-run `non_idle_native_share` and play-window
+/// `play_native_share` using the authoritative `batched_idle_instructions`
+/// counter (so individually stepped dynamic words are never misclassified as
+/// idle) and exact `[play_start_field ..= play_end_field]` boundary snapshots
+/// (excluding pre-window boot work from `play_native_share`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_windowed_native_shares(
+    play_start_field: u64,
+    play_end_field: u64,
+    total_canonical: u64,
+    total_batched_idle: u64,
+    start_canonical: u64,
+    start_batched_idle: u64,
+    total_native: u64,
+    play_native: u64,
     native_by_origin: BTreeMap<String, u64>,
 ) -> NativeShareSummary {
-    let dynamic_idle = dynamic_idle_loop_instructions.min(dynamic_total_instructions);
-    let dynamic_non_idle = dynamic_total_instructions.saturating_sub(dynamic_idle);
-    let canonical = canonical_instructions.max(native_instructions.saturating_add(dynamic_total_instructions));
-    let batched_inert_idle =
-        canonical.saturating_sub(native_instructions.saturating_add(dynamic_total_instructions));
-    let idle_instructions = batched_inert_idle.saturating_add(dynamic_idle);
-    let non_idle_instructions = native_instructions.saturating_add(dynamic_non_idle);
-    let play_native_share = if canonical > 0 {
-        round6((native_instructions as f64 / canonical as f64).clamp(0.0, 1.0))
+    let clamped_total_idle = total_batched_idle.min(total_canonical);
+    let total_active = total_canonical
+        .saturating_sub(clamped_total_idle)
+        .max(total_native);
+    let canonical_instructions = total_active.saturating_add(clamped_total_idle);
+    let dynamic_instructions = total_active.saturating_sub(total_native);
+
+    let clamped_start_idle = start_batched_idle.min(start_canonical);
+    let start_active = start_canonical.saturating_sub(clamped_start_idle);
+    let (play_native_instructions, play_non_idle_instructions) = if play_end_field < play_start_field
+    {
+        (0, 0)
+    } else {
+        (
+            play_native,
+            total_active.saturating_sub(start_active).max(play_native),
+        )
+    };
+
+    let non_idle_native_share = if total_active > 0 {
+        round6((total_native as f64 / total_active as f64).clamp(0.0, 1.0))
     } else {
         0.0
     };
-    let non_idle_native_share = if non_idle_instructions > 0 {
-        round6((native_instructions as f64 / non_idle_instructions as f64).clamp(0.0, 1.0))
+    let play_native_share = if play_non_idle_instructions > 0 {
+        round6((play_native_instructions as f64 / play_non_idle_instructions as f64).clamp(0.0, 1.0))
     } else {
         0.0
     };
     NativeShareSummary {
-        canonical_instructions: canonical,
-        native_instructions,
-        dynamic_instructions: dynamic_non_idle,
-        idle_instructions,
-        non_idle_instructions,
+        play_start_field,
+        play_end_field,
+        canonical_instructions,
+        batched_idle_instructions: clamped_total_idle,
+        native_instructions: total_native,
+        play_native_instructions,
+        play_non_idle_instructions,
+        dynamic_instructions,
+        idle_instructions: clamped_total_idle,
+        non_idle_instructions: total_active,
         play_native_share,
         non_idle_native_share,
         native_by_origin,
     }
 }
 
-/// Classify total dynamic instructions and self-pause idle-loop instructions
-/// from `fn64_abi::recompiled::DynamicMappedExecutionTelemetryV1` and guest RDRAM.
+/// Build `NativeShareSummary` from pre-window and play-window `CpuRunReceipt`s
+/// plus authoritative `canonical` and `batched_idle_instructions` snapshots.
 #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
-pub fn classify_dynamic_telemetry(
-    telemetry: &fn64_abi::recompiled::DynamicMappedExecutionTelemetryV1,
-    rdram: &[u8],
-) -> (u64, u64) {
-    use fn64_cpu_runtime::idle_spin::{is_self_pause, CounterIncrement};
-    use fn64_cpu_runtime::{decode, BlockExit, Instruction};
-
-    let read_word = |phys: u32| -> Option<u32> {
-        let off = usize::try_from(phys).ok()?;
-        if off % 4 != 0 || off + 4 > rdram.len() {
-            return None;
-        }
-        Some(u32::from_be_bytes([
-            rdram[off],
-            rdram[off + 1],
-            rdram[off + 2],
-            rdram[off + 3],
-        ]))
-    };
-
-    let mut total = telemetry.dropped_identity_charged_instructions;
-    let mut idle_loop = 0u64;
-    for agg in &telemetry.aggregates {
-        total = total.saturating_add(agg.charged_instructions);
-        let is_idle_pair = if agg.instructions.len() == 2 {
-            match (
-                read_word(agg.instructions[0].physical_address),
-                read_word(agg.instructions[1].physical_address),
-            ) {
-                (Some(w0), Some(w1)) => {
-                    let branch = decode(w0);
-                    let delay = decode(w1);
-                    let self_pause = is_self_pause(&branch, agg.admitted_entry.pc.get());
-                    let idle_delay = delay == Instruction::Nop
-                        || CounterIncrement::from_instruction(&delay).is_some();
-                    self_pause && idle_delay
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        let yield_self = agg.instructions.len() == 2
-            && matches!(agg.last_exit, BlockExit::Yield(key) if key == agg.admitted_entry);
-        if is_idle_pair || yield_self {
-            idle_loop = idle_loop.saturating_add(agg.charged_instructions);
-        }
-    }
-    (total, idle_loop)
-}
-
-/// Build `NativeShareSummary` from a `CpuRunReceipt` and optional dynamic
-/// execution telemetry.
-#[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
-pub fn native_share_from_cpu_receipt(
-    canonical_instructions: u64,
-    receipt: &fn64_cpu_runtime::CpuRunReceipt,
-    telemetry: Option<(&fn64_abi::recompiled::DynamicMappedExecutionTelemetryV1, &[u8])>,
+#[allow(clippy::too_many_arguments)]
+pub fn native_share_from_window_receipts(
+    play_start_field: u64,
+    play_end_field: u64,
+    total_canonical: u64,
+    total_batched_idle: u64,
+    start_canonical: u64,
+    start_batched_idle: u64,
+    pre_receipt: Option<&fn64_cpu_runtime::CpuRunReceipt>,
+    play_receipt: Option<&fn64_cpu_runtime::CpuRunReceipt>,
 ) -> NativeShareSummary {
-    let native = &receipt.counts().native;
-    let native_instructions = native.total_instructions();
+    let pre_native = pre_receipt.map_or(0, |r| r.counts().native.total_instructions());
+    let play_native = play_receipt.map_or(0, |r| r.counts().native.total_instructions());
+    let total_native = pre_native.saturating_add(play_native);
     let mut native_by_origin = BTreeMap::new();
     for origin in fn64_cpu_runtime::CodeOrigin::ALL {
-        native_by_origin.insert(origin.as_str().to_owned(), native.origin(origin).instructions);
+        let count = pre_receipt.map_or(0, |r| r.counts().native.origin(origin).instructions)
+            .saturating_add(
+                play_receipt.map_or(0, |r| r.counts().native.origin(origin).instructions),
+            );
+        native_by_origin.insert(origin.as_str().to_owned(), count);
     }
-    let (dynamic_total, dynamic_idle) = match telemetry {
-        Some((telem, rdram)) => classify_dynamic_telemetry(telem, rdram),
-        None => (canonical_instructions.saturating_sub(native_instructions), 0),
-    };
-    compute_native_shares(
-        canonical_instructions,
-        native_instructions,
-        dynamic_total,
-        dynamic_idle,
+    compute_windowed_native_shares(
+        play_start_field,
+        play_end_field,
+        total_canonical,
+        total_batched_idle,
+        start_canonical,
+        start_batched_idle,
+        total_native,
+        play_native,
         native_by_origin,
     )
+}
+
+/// Deterministic picture digests (1x native + optional 4x/HD enhanced)
+/// captured for one requested pin field after `GeometryPlayback::select`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPictureHash {
+    pub field_number: u64,
+    pub native_hash: Option<String>,
+    pub hd_hash: Option<String>,
+}
+
+/// Per-frame picture metadata attached to `PreparedRecord` on `fn64-emu` and
+/// counted strictly on `Shell::on_present_report` when the frame is actually
+/// submitted to the visible game surface.
+#[derive(Debug, Clone)]
+pub struct PreparedPlayPicture {
+    pub native_signature: Option<((u32, u32), u64)>,
+    pub resident_signature: Option<(u32, u32, u32, u64)>,
+    pub is_hd: bool,
+    pub is_widescreen: bool,
+    pub pins: Vec<PinnedPictureHash>,
+}
+
+impl PreparedPlayPicture {
+    /// Carry the staged picture identity and any pending pin digests when a
+    /// `Stage::Keep` frame replaces an unpresented `older` frame in the mailbox
+    /// or window pending slot and adopts `older`'s exact stage.
+    pub fn carry_stage_from(&mut self, older: &Self) {
+        self.native_signature = older.native_signature;
+        self.resident_signature = older.resident_signature;
+        self.is_hd = older.is_hd;
+        self.is_widescreen = older.is_widescreen;
+        if !older.pins.is_empty() {
+            let mut merged = older.pins.clone();
+            merged.extend(self.pins.iter().cloned());
+            self.pins = merged;
+        }
+    }
 }
 
 /// Complete real-play JSON scorecard emitted by `--play-report <PATH>`.
@@ -1158,18 +1347,25 @@ pub struct PlayReport {
     pub scale: u32,
     pub widescreen: String,
     pub target_fields: u64,
+    pub play_start_field: u64,
+    pub play_end_field: u64,
     pub fields_run: u64,
     pub unique_presents: u64,
     pub submitted_presents: u64,
     pub window_visible_all_seconds: bool,
     pub occluded_fields: u64,
     pub occlusion_transitions: u64,
+    pub unfocused_fields: u64,
+    pub focus_loss_transitions: u64,
     pub emulation_ms: EmulationTimingStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emulation_cpu_ms: Option<EmulationTimingStats>,
     pub wall_ms: WallTimingStats,
     pub canonical_instructions: u64,
+    pub batched_idle_instructions: u64,
     pub native_instructions: u64,
+    pub play_native_instructions: u64,
+    pub play_non_idle_instructions: u64,
     pub dynamic_instructions: u64,
     pub idle_instructions: u64,
     pub non_idle_instructions: u64,
@@ -1190,7 +1386,10 @@ pub struct PlayReport {
     pub audio_idle_underrun_slots: u64,
     pub audio_contention_slots: u64,
     pub audio_dropped_slots: u64,
+    pub audio_unobserved_underrun_slots: u64,
+    pub audio_observation_drops: u64,
     pub pin_hashes: BTreeMap<String, Option<String>>,
+    pub hd_pin_hashes: BTreeMap<String, Option<String>>,
 }
 
 impl PlayReport {
@@ -1264,6 +1463,11 @@ pub struct PlayScriptSession {
     script: PlayScript,
     report_path: Option<PathBuf>,
     target_fields: u64,
+    play_start_field: u64,
+    play_window_started: bool,
+    paused_at_play_window_start: bool,
+    play_window_start_canonical: u64,
+    play_window_start_batched_idle: u64,
     pin_fields: BTreeSet<u64>,
     pad: Rc<Cell<ContInput>>,
     _override_guard: fn64_abi::ControllerReadOverride,
@@ -1277,9 +1481,12 @@ pub struct PlayScriptSession {
     unique_presents: u64,
     last_pixel_signature: Option<((u32, u32), u64)>,
     last_resident_signature: Option<(u32, u32, u32, u64)>,
-    pin_hashes: BTreeMap<u64, Option<String>>,
+    hd_fields: u64,
+    last_submitted_hd: Option<bool>,
+    hd_sd_switches: u64,
     ws_fields: u64,
-    last_ws_field: Option<u64>,
+    pin_hashes: BTreeMap<u64, Option<String>>,
+    hd_pin_hashes: BTreeMap<u64, Option<String>>,
     gpu_backend: Option<String>,
     gpu_adapter: Option<String>,
 }
@@ -1289,11 +1496,13 @@ impl PlayScriptSession {
         script: PlayScript,
         report_path: Option<PathBuf>,
         requested_fields: Option<u64>,
+        requested_window_start: Option<u64>,
         extra_pin_fields: &[u64],
         audio_enabled: bool,
         audio_metrics: Option<Arc<AudioPlayMetrics>>,
     ) -> io::Result<Self> {
-        let (target_fields, pin_fields) = script.resolve_run_plan(requested_fields, extra_pin_fields)?;
+        let (target_fields, play_start_field, pin_fields) =
+            script.resolve_run_plan(requested_fields, requested_window_start, extra_pin_fields)?;
         let initial_pad = script.input(0);
         let pad = Rc::new(Cell::new(initial_pad));
         let held = Rc::clone(&pad);
@@ -1309,6 +1518,11 @@ impl PlayScriptSession {
             script,
             report_path,
             target_fields,
+            play_start_field,
+            play_window_started: play_start_field <= 1,
+            paused_at_play_window_start: false,
+            play_window_start_canonical: 0,
+            play_window_start_batched_idle: 0,
             pin_fields,
             pad,
             _override_guard: guard,
@@ -1322,9 +1536,12 @@ impl PlayScriptSession {
             unique_presents: 0,
             last_pixel_signature: None,
             last_resident_signature: None,
-            pin_hashes: BTreeMap::new(),
+            hd_fields: 0,
+            last_submitted_hd: None,
+            hd_sd_switches: 0,
             ws_fields: 0,
-            last_ws_field: None,
+            pin_hashes: BTreeMap::new(),
+            hd_pin_hashes: BTreeMap::new(),
             gpu_backend: None,
             gpu_adapter: None,
         })
@@ -1334,12 +1551,44 @@ impl PlayScriptSession {
         self.target_fields
     }
 
+    pub fn play_start_field(&self) -> u64 {
+        self.play_start_field
+    }
+
     pub fn fields_run(&self) -> u64 {
         self.fields_run
     }
 
     pub fn is_complete(&self) -> bool {
         self.fields_run >= self.target_fields
+    }
+
+    /// True right after field `play_start_field - 1` completes, so the outer
+    /// `emulation_thread` can split `measure_cpu_run` at the exact play-window
+    /// start boundary without per-field measurement overhead.
+    pub fn should_pause_for_play_window_start(&self) -> bool {
+        !self.play_window_started && self.fields_run + 1 == self.play_start_field
+    }
+
+    pub fn mark_play_window_pause(&mut self) {
+        self.paused_at_play_window_start = true;
+    }
+
+    pub fn take_play_window_pause(&mut self) -> bool {
+        std::mem::take(&mut self.paused_at_play_window_start)
+    }
+
+    pub fn begin_play_window(&mut self, canonical: u64, batched_idle: u64) {
+        self.play_window_started = true;
+        self.play_window_start_canonical = canonical;
+        self.play_window_start_batched_idle = batched_idle;
+    }
+
+    pub fn play_window_start_counters(&self) -> (u64, u64) {
+        (
+            self.play_window_start_canonical,
+            self.play_window_start_batched_idle,
+        )
     }
 
     pub fn report_path(&self) -> Option<&Path> {
@@ -1356,13 +1605,64 @@ impl PlayScriptSession {
         self.gpu_adapter = adapter;
     }
 
-    pub fn observe_ui(&mut self, window_open: bool, occluded: bool, minimized: bool, epoch: u64) {
+    pub fn observe_ui(
+        &mut self,
+        window_open: bool,
+        occluded: bool,
+        minimized: bool,
+        focused: bool,
+        epoch: u64,
+    ) {
         self.visibility
-            .observe_ui(window_open, occluded, minimized, epoch);
+            .observe_ui(window_open, occluded, minimized, focused, epoch);
     }
 
-    pub fn note_submitted_present(&mut self) {
+    /// Account for one game-surface presentation actually acknowledged by the
+    /// window (`PresentResult::Submitted` with no covering overlay).
+    pub fn note_submitted_present(&mut self, picture: Option<&PreparedPlayPicture>) {
         self.visibility.note_submitted_present();
+        let Some(pic) = picture else {
+            return;
+        };
+        let is_new_picture = if let Some(sig) = pic.native_signature {
+            if self.last_pixel_signature != Some(sig) {
+                self.last_pixel_signature = Some(sig);
+                true
+            } else {
+                false
+            }
+        } else if let Some(sig) = pic.resident_signature {
+            if self.last_resident_signature != Some(sig) {
+                self.last_resident_signature = Some(sig);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_new_picture {
+            self.unique_presents += 1;
+        }
+        if pic.is_hd {
+            self.hd_fields += 1;
+        }
+        if self
+            .last_submitted_hd
+            .replace(pic.is_hd)
+            .is_some_and(|was| was != pic.is_hd)
+        {
+            self.hd_sd_switches += 1;
+        }
+        if pic.is_widescreen {
+            self.ws_fields += 1;
+        }
+        for pin in &pic.pins {
+            self.pin_hashes
+                .insert(pin.field_number, pin.native_hash.clone());
+            self.hd_pin_hashes
+                .insert(pin.field_number, pin.hd_hash.clone());
+        }
     }
 
     /// 1-based field number of the field that just completed (`fields_run`).
@@ -1375,6 +1675,7 @@ impl PlayScriptSession {
     }
 
     /// Record completion of one VI field pump.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_field(
         &mut self,
         emulation_dur: Duration,
@@ -1383,9 +1684,12 @@ impl PlayScriptSession {
         window_open: bool,
         occluded: bool,
         minimized: bool,
+        focused: bool,
         occlusion_epoch: u64,
         audio_health: Option<fn64_audio::AudioStreamHealth>,
+        audio_stream_hz: Option<u32>,
         audio_observations: &[fn64_audio::AudioUnderrunObservation],
+        audio_dropped_observations: u64,
         ai_busy: bool,
     ) {
         self.fields_run += 1;
@@ -1399,57 +1703,16 @@ impl PlayScriptSession {
             .unwrap_or(u64::MAX);
         self.completed_at_ns.push(rel_ns);
         self.visibility
-            .observe_field(window_open, occluded, minimized, occlusion_epoch);
-        self.audio_tracker
-            .observe_field(audio_health, audio_observations, ai_busy);
-    }
-
-    /// Observe materialized host RGBA8 pixels for the current completed field.
-    pub fn observe_materialized_picture(
-        &mut self,
-        field_number: u64,
-        width: u32,
-        height: u32,
-        rgba8: &[u8],
-    ) {
-        if width == 0 || height == 0 || rgba8.is_empty() {
-            return;
-        }
-        let hash = fnv1a_64(rgba8);
-        let sig = ((width, height), hash);
-        if self.last_pixel_signature != Some(sig) {
-            self.last_pixel_signature = Some(sig);
-            self.unique_presents += 1;
-        }
-        if self.pin_fields.contains(&field_number) {
-            self.pin_hashes
-                .insert(field_number, Some(format!("{hash:016x}")));
-        }
-    }
-
-    /// Observe a GPU-resident post-VI field without forcing CPU readback on
-    /// non-pin fields.
-    pub fn observe_resident_picture(
-        &mut self,
-        origin: u32,
-        width: u32,
-        height: u32,
-        swap_count: u64,
-    ) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let sig = (origin, width, height, swap_count);
-        if self.last_resident_signature != Some(sig) {
-            self.last_resident_signature = Some(sig);
-            self.unique_presents += 1;
-        }
-    }
-
-    pub fn note_widescreen_field(&mut self, field_number: u64) {
-        if field_number > 0 && self.last_ws_field != Some(field_number) {
-            self.last_ws_field = Some(field_number);
-            self.ws_fields += 1;
+            .observe_field(window_open, occluded, minimized, focused, occlusion_epoch);
+        self.audio_tracker.observe_field(
+            audio_health,
+            audio_observations,
+            audio_dropped_observations,
+            ai_busy,
+        );
+        if self.fields_run >= self.target_fields {
+            self.audio_tracker
+                .seal_at_final_field(audio_health, audio_stream_hz);
         }
     }
 
@@ -1464,8 +1727,6 @@ impl PlayScriptSession {
         scale: u32,
         widescreen: &str,
         native_share: NativeShareSummary,
-        hd_fields: u64,
-        hd_sd_switches: u64,
         refusal_reasons: BTreeMap<String, u64>,
         final_audio_health: Option<fn64_audio::AudioStreamHealth>,
         audio_stream_hz: Option<u32>,
@@ -1479,9 +1740,11 @@ impl PlayScriptSession {
             .audio_tracker
             .finalize(final_audio_health, audio_stream_hz);
         let mut pin_hashes = BTreeMap::new();
+        let mut hd_pin_hashes = BTreeMap::new();
         for &field in &self.pin_fields {
-            let value = self.pin_hashes.get(&field).cloned().flatten();
-            pin_hashes.insert(field.to_string(), value);
+            let key = field.to_string();
+            pin_hashes.insert(key.clone(), self.pin_hashes.get(&field).cloned().flatten());
+            hd_pin_hashes.insert(key, self.hd_pin_hashes.get(&field).cloned().flatten());
         }
         PlayReport {
             schema: PLAY_REPORT_SCHEMA_V1.to_owned(),
@@ -1505,25 +1768,32 @@ impl PlayScriptSession {
             scale,
             widescreen: widescreen.to_owned(),
             target_fields: self.target_fields,
+            play_start_field: native_share.play_start_field,
+            play_end_field: native_share.play_end_field,
             fields_run: self.fields_run,
             unique_presents: self.unique_presents,
             submitted_presents: self.visibility.submitted_presents(),
             window_visible_all_seconds: self.visibility.window_visible_all_seconds(),
             occluded_fields: self.visibility.occluded_fields(),
             occlusion_transitions: self.visibility.occlusion_transitions(),
+            unfocused_fields: self.visibility.unfocused_fields(),
+            focus_loss_transitions: self.visibility.focus_loss_transitions(),
             emulation_ms,
             emulation_cpu_ms,
             wall_ms,
             canonical_instructions: native_share.canonical_instructions,
+            batched_idle_instructions: native_share.batched_idle_instructions,
             native_instructions: native_share.native_instructions,
+            play_native_instructions: native_share.play_native_instructions,
+            play_non_idle_instructions: native_share.play_non_idle_instructions,
             dynamic_instructions: native_share.dynamic_instructions,
             idle_instructions: native_share.idle_instructions,
             non_idle_instructions: native_share.non_idle_instructions,
             play_native_share: native_share.play_native_share,
             non_idle_native_share: native_share.non_idle_native_share,
             native_by_origin: native_share.native_by_origin,
-            hd_fields,
-            hd_sd_switches,
+            hd_fields: self.hd_fields,
+            hd_sd_switches: self.hd_sd_switches,
             ws_fields: self.ws_fields,
             refusal_reasons,
             audio_enabled: audio.audio_enabled,
@@ -1536,7 +1806,10 @@ impl PlayScriptSession {
             audio_idle_underrun_slots: audio.audio_idle_underrun_slots,
             audio_contention_slots: audio.audio_contention_slots,
             audio_dropped_slots: audio.audio_dropped_slots,
+            audio_unobserved_underrun_slots: audio.audio_unobserved_underrun_slots,
+            audio_observation_drops: audio.audio_observation_drops,
             pin_hashes,
+            hd_pin_hashes,
         }
     }
 }
@@ -1659,13 +1932,20 @@ mod tests {
         }
 
         let script = PlayScript::parse_bytes(b"[[0,0,0],[1,0,0]]", None).unwrap();
-        assert!(script.resolve_run_plan(Some(0), &[]).is_err());
-        assert!(script.resolve_run_plan(Some(3), &[]).is_err());
-        assert!(script.resolve_run_plan(Some(2), &[0]).is_err());
-        assert!(script.resolve_run_plan(Some(2), &[3]).is_err());
-        let (fields, pins) = script.resolve_run_plan(Some(2), &[2, 1, 2]).unwrap();
+        assert!(script.resolve_run_plan(Some(0), None, &[]).is_err());
+        assert!(script.resolve_run_plan(Some(3), None, &[]).is_err());
+        assert!(script.resolve_run_plan(Some(2), Some(0), &[]).is_err());
+        assert!(script.resolve_run_plan(Some(2), Some(3), &[]).is_err());
+        assert!(script.resolve_run_plan(Some(2), None, &[0]).is_err());
+        assert!(script.resolve_run_plan(Some(2), None, &[3]).is_err());
+        let (fields, play_start, pins) = script.resolve_run_plan(Some(2), None, &[2, 1, 2]).unwrap();
         assert_eq!(fields, 2);
+        assert_eq!(play_start, 1);
         assert_eq!(pins, BTreeSet::from([1, 2]));
+        let (fields_w, play_start_w, _) =
+            script.resolve_run_plan(Some(2), Some(2), &[1, 2]).unwrap();
+        assert_eq!(fields_w, 2);
+        assert_eq!(play_start_w, 2);
     }
 
     #[test]
@@ -1721,7 +2001,7 @@ mod tests {
             underrun_sample_slots: HostSampleSlotCount::new(64),
             ..Default::default()
         };
-        tracker.observe_field(Some(h1), &[obs(AudioUnderrunReason::RingEmpty, 64)], false);
+        tracker.observe_field(Some(h1), &[obs(AudioUnderrunReason::RingEmpty, 64)], 0, false);
 
         // 2. Guest activates AI DMA and streams active audio, then suffers a
         //    real 128-slot RingShort glitch and a 32-slot ProducerContention glitch.
@@ -1738,6 +2018,7 @@ mod tests {
                 obs(AudioUnderrunReason::RingShort, 128),
                 obs(AudioUnderrunReason::ProducerContention, 32),
             ],
+            0,
             true,
         );
 
@@ -1750,7 +2031,7 @@ mod tests {
             contention_sample_slots: HostSampleSlotCount::new(32),
             ..Default::default()
         };
-        tracker.observe_field(Some(h3), &[], false);
+        tracker.observe_field(Some(h3), &[], 0, false);
 
         // 4. Even during an idle field, ProducerContention is ALWAYS an active glitch!
         let h4 = AudioStreamHealth {
@@ -1762,6 +2043,7 @@ mod tests {
         tracker.observe_field(
             Some(h4),
             &[obs(AudioUnderrunReason::ProducerContention, 16)],
+            0,
             false,
         );
 
@@ -1777,54 +2059,199 @@ mod tests {
         // 240 interleaved stereo slots at 48 kHz = 120 frames = 2.5 ms.
         assert!((summary.audio_underrun_ms - 2.5).abs() < 0.01);
         assert_eq!(summary.audio_contention_slots, 48);
+        assert_eq!(summary.audio_unobserved_underrun_slots, 0);
+        assert_eq!(summary.audio_observation_drops, 0);
     }
 
     #[test]
-    fn visibility_tracker_flags_occluded_minimized_and_headless_runs() {
-        // Healthy visible run
+    fn audio_tracker_reconciles_unobserved_contention_and_isolates_post_run_drain() {
+        let metrics = Arc::new(AudioPlayMetrics::default());
+        metrics.on_create(32_000, 2);
+        let mut tracker = AudioUnderrunTracker::new(
+            true,
+            Some(Arc::clone(&metrics)),
+            Some(AudioStreamHealth::default()),
+        );
+
+        // During a pure-idle AI field, 40 slots of underrun occur with NO
+        // observation records delivered (2 dropped): 24 are cumulative
+        // contention slots and 16 are unexplained unobserved slots. NEITHER
+        // may be hidden inside idle_underrun_slots!
+        metrics.on_idle_silence(3_200);
+        let h1 = AudioStreamHealth {
+            callbacks: 12,
+            underrun_sample_slots: HostSampleSlotCount::new(40),
+            contention_sample_slots: HostSampleSlotCount::new(24),
+            ..Default::default()
+        };
+        tracker.observe_field(Some(h1), &[], 2, false);
+
+        // Seal strictly at the final completed field BEFORE the 250 ms
+        // presentation drain window begins.
+        tracker.seal_at_final_field(Some(h1), Some(48_000));
+
+        // Simulate 512 slots of shutdown-drain underrun occurring AFTER seal.
+        let post_drain_health = AudioStreamHealth {
+            callbacks: 30,
+            underrun_sample_slots: HostSampleSlotCount::new(40 + 512),
+            contention_sample_slots: HostSampleSlotCount::new(24),
+            ..Default::default()
+        };
+        // Late observe_field calls after seal are ignored too.
+        tracker.observe_field(Some(post_drain_health), &[], 0, false);
+
+        let summary = tracker.finalize(Some(post_drain_health), Some(48_000));
+        assert_eq!(summary.audio_callbacks, 12);
+        assert_eq!(summary.audio_underrun_slots, 40);
+        assert_eq!(summary.audio_active_underrun_slots, 40);
+        assert_eq!(summary.audio_idle_underrun_slots, 0);
+        assert_eq!(summary.audio_contention_slots, 24);
+        assert_eq!(summary.audio_unobserved_underrun_slots, 16);
+        assert_eq!(summary.audio_observation_drops, 2);
+    }
+
+    #[test]
+    fn visibility_tracker_flags_occluded_minimized_unfocused_and_headless_runs() {
+        // Healthy visible & focused run
         let mut ok = VisibilityTracker::default();
-        ok.observe_ui(true, false, false, 0);
-        ok.observe_field(true, false, false, 0);
-        ok.observe_field(true, false, false, 0);
+        ok.observe_ui(true, false, false, true, 0);
+        ok.observe_field(true, false, false, true, 0);
+        ok.observe_field(true, false, false, true, 0);
         ok.note_submitted_present();
         assert!(ok.window_visible_all_seconds());
         assert_eq!(ok.occluded_fields(), 0);
+        assert_eq!(ok.unfocused_fields(), 0);
+        assert_eq!(ok.focus_loss_transitions(), 0);
+
+        // Background focus loss without occlusion or resize -> permanently latched false!
+        let mut unfocused = ok.clone();
+        unfocused.observe_ui(true, false, false, false, 0);
+        unfocused.observe_ui(true, false, false, true, 0);
+        assert!(!unfocused.window_visible_all_seconds());
+        assert_eq!(unfocused.occluded_fields(), 0);
+        assert_eq!(unfocused.occlusion_transitions(), 0);
+        assert_eq!(unfocused.focus_loss_transitions(), 1);
+
+        // Field pumped while unfocused -> increments unfocused_fields too.
+        let mut unfocused_field = ok.clone();
+        unfocused_field.observe_field(true, false, false, false, 0);
+        assert!(!unfocused_field.window_visible_all_seconds());
+        assert_eq!(unfocused_field.unfocused_fields(), 1);
+        assert_eq!(unfocused_field.focus_loss_transitions(), 1);
 
         // Occluded mid-run even briefly -> permanently flagged false
         let mut mid = ok.clone();
-        mid.observe_ui(true, true, false, 1);
-        mid.observe_ui(true, false, false, 2);
+        mid.observe_ui(true, true, false, true, 1);
+        mid.observe_ui(true, false, false, true, 2);
         assert!(!mid.window_visible_all_seconds());
         assert_eq!(mid.occlusion_transitions(), 2);
 
         // Minimized on Windows (`minimized = true`) -> flagged false
         let mut min = VisibilityTracker::default();
-        min.observe_ui(true, false, false, 0);
+        min.observe_ui(true, false, false, true, 0);
         min.note_submitted_present();
-        min.observe_field(true, false, true, 0);
+        min.observe_field(true, false, true, true, 0);
         assert!(!min.window_visible_all_seconds());
         assert_eq!(min.occluded_fields(), 1);
 
         // Headless / zero submitted presents -> flagged false
         let mut headless = VisibilityTracker::default();
-        headless.observe_ui(false, false, false, 0);
-        headless.observe_field(false, false, false, 0);
+        headless.observe_ui(false, false, false, false, 0);
+        headless.observe_field(false, false, false, false, 0);
         assert!(!headless.window_visible_all_seconds());
     }
 
     #[test]
-    fn native_share_separates_play_and_non_idle_shares() {
+    fn native_share_never_classifies_stepped_words_as_idle_and_isolates_play_window() {
+        // B2 proof 1: 800 native + 100 dynamic block + 100 individually stepped words
+        // with 0 batched idle = 1000 canonical, 0 idle -> exact 80.0% (NOT 88.89%!).
         let mut by_origin = BTreeMap::new();
-        by_origin.insert("proven_resident".to_owned(), 700);
-        by_origin.insert("proven_overlay".to_owned(), 200);
-        // canonical = 1200: 900 native + 100 dynamic non-idle + 50 dynamic idle loop + 150 batched inert idle
-        let share = compute_native_shares(1200, 900, 150, 50, by_origin);
-        assert_eq!(share.native_instructions, 900);
-        assert_eq!(share.dynamic_instructions, 100);
-        assert_eq!(share.idle_instructions, 200);
-        assert_eq!(share.non_idle_instructions, 1000);
-        assert!((share.play_native_share - 0.75).abs() < 1e-6);
-        assert!((share.non_idle_native_share - 0.90).abs() < 1e-6);
+        by_origin.insert("proven_resident".to_owned(), 800);
+        let stepped = compute_windowed_native_shares(1, 60, 1000, 0, 0, 0, 800, 800, by_origin);
+        assert_eq!(stepped.canonical_instructions, 1000);
+        assert_eq!(stepped.batched_idle_instructions, 0);
+        assert_eq!(stepped.non_idle_instructions, 1000);
+        assert_eq!(stepped.dynamic_instructions, 200);
+        assert!((stepped.non_idle_native_share - 0.80).abs() < 1e-6);
+        assert!((stepped.play_native_share - 0.80).abs() < 1e-6);
+
+        // B2 proof 2: Pre-window boot (fields 1..59) runs mostly dynamic/idle:
+        //   pre-window: 500 canonical, 100 batched idle => 400 non-idle, 100 native (25%)
+        //   play window (60..180): +1200 canonical, +200 batched idle => +1000 non-idle, +900 native (90%)
+        //   full run: 1700 canonical, 300 batched idle => 1400 non-idle, 1000 native (71.4286%)
+        let windowed = compute_windowed_native_shares(
+            60,
+            180,
+            1700,
+            300,
+            500,
+            100,
+            1000,
+            900,
+            BTreeMap::new(),
+        );
+        assert_eq!(windowed.play_start_field, 60);
+        assert_eq!(windowed.play_end_field, 180);
+        assert_eq!(windowed.play_native_instructions, 900);
+        assert_eq!(windowed.play_non_idle_instructions, 1000);
+        assert!((windowed.play_native_share - 0.90).abs() < 1e-6);
+        assert!((windowed.non_idle_native_share - (1000.0 / 1400.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn post_submit_picture_accounting_bounds_unique_presents_and_captures_hd_pins() {
+        let script = PlayScript::parse_bytes(b"[[0,0,0],[1,0,0],[2,0,0]]", None).unwrap();
+        let mut session =
+            PlayScriptSession::install(script, None, Some(3), Some(1), &[1, 3], false, None)
+                .unwrap();
+
+        let pic_a = PreparedPlayPicture {
+            native_signature: Some(((320, 240), 0xaaaa)),
+            resident_signature: None,
+            is_hd: true,
+            is_widescreen: true,
+            pins: vec![PinnedPictureHash {
+                field_number: 1,
+                native_hash: Some("000000000000aaaa".to_owned()),
+                hd_hash: Some("444444444444aaaa".to_owned()),
+            }],
+        };
+        // Field 2 is dropped before submit (never reaches note_submitted_present).
+        // Field 3 adopts pic_a via Stage::Keep carry, adding field 3's pin on the
+        // same visual pixels, so unique_presents must stay 1 while both pins land!
+        let mut pic_keep = PreparedPlayPicture {
+            native_signature: None,
+            resident_signature: None,
+            is_hd: false,
+            is_widescreen: false,
+            pins: vec![PinnedPictureHash {
+                field_number: 3,
+                native_hash: Some("000000000000aaaa".to_owned()),
+                hd_hash: Some("444444444444aaaa".to_owned()),
+            }],
+        };
+        pic_keep.carry_stage_from(&pic_a);
+
+        // Submit only once (simulating field 1 replaced by Stage::Keep field 3).
+        session.note_submitted_present(Some(&pic_keep));
+        assert_eq!(session.visibility.submitted_presents(), 1);
+        assert_eq!(session.unique_presents, 1);
+        assert!(session.unique_presents <= session.visibility.submitted_presents());
+        assert_eq!(session.hd_fields, 1);
+        assert_eq!(session.ws_fields, 1);
+        assert_eq!(session.hd_sd_switches, 0);
+        assert_eq!(
+            session.pin_hashes.get(&1).and_then(|v| v.as_deref()),
+            Some("000000000000aaaa")
+        );
+        assert_eq!(
+            session.hd_pin_hashes.get(&1).and_then(|v| v.as_deref()),
+            Some("444444444444aaaa")
+        );
+        assert_eq!(
+            session.hd_pin_hashes.get(&3).and_then(|v| v.as_deref()),
+            Some("444444444444aaaa")
+        );
     }
 
     #[test]
@@ -1835,6 +2262,8 @@ mod tests {
         refusal_reasons.insert("timed-out".to_owned(), 2);
         let mut pin_hashes = BTreeMap::new();
         pin_hashes.insert("60".to_owned(), Some("0123456789abcdef".to_owned()));
+        let mut hd_pin_hashes = BTreeMap::new();
+        hd_pin_hashes.insert("60".to_owned(), Some("fedcba9876543210".to_owned()));
         let report = PlayReport {
             schema: PLAY_REPORT_SCHEMA_V1.to_owned(),
             outcome: "completed".to_owned(),
@@ -1854,19 +2283,28 @@ mod tests {
             scale: 4,
             widescreen: "16:9".to_owned(),
             target_fields: 120,
+            play_start_field: 60,
+            play_end_field: 120,
             fields_run: 120,
             unique_presents: 60,
             submitted_presents: 120,
             window_visible_all_seconds: true,
             occluded_fields: 0,
             occlusion_transitions: 0,
+            unfocused_fields: 0,
+            focus_loss_transitions: 0,
             emulation_ms: EmulationTimingStats {
                 p50: 3.1,
                 p95: 4.5,
                 max: 6.2,
                 mean: 3.3,
             },
-            emulation_cpu_ms: None,
+            emulation_cpu_ms: Some(EmulationTimingStats {
+                p50: 2.9,
+                p95: 4.1,
+                max: 5.5,
+                mean: 3.0,
+            }),
             wall_ms: WallTimingStats {
                 p50: 16.67,
                 p95: 16.9,
@@ -1874,11 +2312,14 @@ mod tests {
                 worst_second_fps: 59.9,
             },
             canonical_instructions: 1000,
+            batched_idle_instructions: 50,
             native_instructions: 900,
+            play_native_instructions: 540,
+            play_non_idle_instructions: 560,
             dynamic_instructions: 50,
             idle_instructions: 50,
             non_idle_instructions: 950,
-            play_native_share: 0.9,
+            play_native_share: 0.964286,
             non_idle_native_share: 0.947368,
             native_by_origin: BTreeMap::new(),
             hd_fields: 118,
@@ -1895,7 +2336,10 @@ mod tests {
             audio_idle_underrun_slots: 0,
             audio_contention_slots: 0,
             audio_dropped_slots: 0,
+            audio_unobserved_underrun_slots: 0,
+            audio_observation_drops: 0,
             pin_hashes,
+            hd_pin_hashes,
         };
         report.write_json(&path).unwrap();
         let raw: serde_json::Value =
@@ -1908,12 +2352,21 @@ mod tests {
             "engine_mode",
             "scale",
             "widescreen",
+            "play_start_field",
+            "play_end_field",
             "fields_run",
             "unique_presents",
+            "submitted_presents",
             "window_visible_all_seconds",
+            "unfocused_fields",
+            "focus_loss_transitions",
             "emulation_ms",
+            "emulation_cpu_ms",
             "wall_ms",
+            "batched_idle_instructions",
             "native_instructions",
+            "play_native_instructions",
+            "play_non_idle_instructions",
             "play_native_share",
             "non_idle_native_share",
             "hd_fields",
@@ -1924,7 +2377,10 @@ mod tests {
             "audio_underrun_ms",
             "audio_idle_silence_ms",
             "audio_active_underrun_slots",
+            "audio_unobserved_underrun_slots",
+            "audio_observation_drops",
             "pin_hashes",
+            "hd_pin_hashes",
         ] {
             assert!(raw.get(key).is_some(), "missing required JSON key {key}");
         }

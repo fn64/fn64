@@ -641,6 +641,11 @@ pub struct Cli {
     #[arg(long, value_name = "N", requires = "play_script")]
     pub fields: Option<u64>,
 
+    /// 1-based VI field where the measured play window begins for
+    /// `play_native_share` (defaults to the first pin field, or 1 if none).
+    #[arg(long, value_name = "N", requires = "play_script")]
+    pub play_window_start: Option<u64>,
+
     /// Comma-separated 1-based VI field numbers at which to compute
     /// deterministic picture hashes for `--play-report` (e.g. `60,180,300`).
     #[arg(
@@ -3036,6 +3041,7 @@ impl Knobs {
                     script,
                     report: cli.play_report,
                     fields: cli.fields,
+                    play_window_start: cli.play_window_start,
                     pin_fields: cli.play_pin_fields.map_or_else(Vec::new, |list| list.0),
                 }),
             netplay,
@@ -7548,6 +7554,7 @@ future-game = "extra"
         // Companion flags require --play-script.
         assert!(Cli::try_parse_from(["fn64", "--play-report", "out.json"]).is_err());
         assert!(Cli::try_parse_from(["fn64", "--fields", "60"]).is_err());
+        assert!(Cli::try_parse_from(["fn64", "--play-window-start", "60"]).is_err());
         assert!(Cli::try_parse_from(["fn64", "--play-pin-fields", "60,120"]).is_err());
         // Invalid pin fields rejected at parse time.
         assert!(
@@ -7586,6 +7593,8 @@ future-game = "extra"
                 "report.json",
                 "--fields",
                 "300",
+                "--play-window-start",
+                "60",
                 "--play-pin-fields",
                 "60,180,300",
                 "--render-scale",
@@ -7606,6 +7615,7 @@ future-game = "extra"
         assert_eq!(ps.script, PathBuf::from("play.json"));
         assert_eq!(ps.report.as_deref(), Some(Path::new("report.json")));
         assert_eq!(ps.fields, Some(300));
+        assert_eq!(ps.play_window_start, Some(60));
         assert_eq!(ps.pin_fields, vec![60, 180, 300]);
         assert!(knobs.diagnostics.input_probe.is_none());
         assert!(knobs.is_scripted());
