@@ -711,7 +711,12 @@ def _classify_failure_kind(msg: str) -> str:
         return "submission_coverage_low"
     if "worst_second_fps" in low:
         return "worst_second_fps_below_target"
-    if "cpu lane mismatch" in low or "inconsistent execution_lane" in low:
+    if (
+        "cpu lane mismatch" in low
+        or "inconsistent execution_lane" in low
+        or "engine_mode mismatch" in low
+        or "dynamic mode reported non-zero native instructions" in low
+    ):
         return "cpu_lane_mismatch"
     if "audio_active_underrun" in low:
         return "active_audio_underrun"
@@ -1545,15 +1550,16 @@ def format_summary_markdown(result: Mapping[str, Any]) -> str:
     if games:
         lines.extend([
             "",
-            "| Scene | Play | Lane | Submits % | HD/field (HD/sub) | Wide/field (Wide/sub) | Worst FPS | Active Audio Underruns | Emu p50 / p95 (ms) | Budget Verdict |",
-            "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+            "| Scene | Play | Lane | Native % (diag) | Submits % | HD/field (HD/sub) | Wide/field (Wide/sub) | Worst FPS | Active Audio Underruns | Emu p50 / p95 (ms) | Budget Verdict |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ])
         for sid, g in sorted(games.items()):
             if "emulation_ms_p50" not in g:
-                lines.append(f"| `{sid}` | FAIL ({g.get('outcome', 'invalid')}) | - | - | - | - | - | - | - | FAIL |")
+                lines.append(f"| `{sid}` | FAIL ({g.get('outcome', 'invalid')}) | - | - | - | - | - | - | - | - | FAIL |")
             else:
                 play = "PASS" if g.get("play_ok") else "FAIL"
                 lane = str(g.get("effective_cpu_lane") or g.get("engine_mode") or "unknown")
+                nat_pct = 100.0 * float(g.get("play_native_share", 0.0))
                 sub_pct = float(g.get("submission_coverage_pct", 100.0))
                 hd_pf = float(g.get("hd_per_field_pct", g["hd_pct"]))
                 hd_ps = float(g.get("hd_per_submission_pct", g["hd_pct"]))
@@ -1563,7 +1569,7 @@ def format_summary_markdown(result: Mapping[str, Any]) -> str:
                 budget_ms = float(g.get("field_budget_ms", APM.PRODUCT_BUDGET_60HZ_MS))
                 verdict = str(g.get("product_verdict", "pass")).upper()
                 lines.append(
-                    f"| `{sid}` | {play} | `{lane}` | {sub_pct:.1f}% | "
+                    f"| `{sid}` | {play} | `{lane}` | {nat_pct:.1f}% | {sub_pct:.1f}% | "
                     f"{hd_pf:.1f}% ({hd_ps:.1f}%) | {ws_pf:.1f}% ({ws_ps:.1f}%) | "
                     f"{wfps:.2f} | {int(g['audio_active_underrun_slots'])} | "
                     f"{float(g['emulation_ms_p50']):.2f} / {float(g['emulation_ms_p95']):.2f} | "
@@ -1608,6 +1614,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--alert-out", type=Path, help="optional path to write structured alert JSON")
     p.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p.add_argument("--expected-count", type=int, help="minimum expected scene count in the panel (e.g. 20)")
+    p.add_argument(
+        "--expected-engine-mode",
+        choices=CAP.VALID_ENGINE_MODES,
+        default=None,
+        help="override expected engine_mode for all scenes ('dynamic' or 'native'); omitted scenes default to 'dynamic' (Decision #30)",
+    )
     p.add_argument("--expected-engine-sha", type=str, help="exact 40-hex engine commit SHA required on reports")
     p.add_argument("--run-id", type=str, help="explicit run identifier (useful for idempotent replay)")
     p.add_argument("--now-utc", type=str, help="explicit UTC ISO-8601 timestamp for deterministic freshness checks")
@@ -1651,7 +1663,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("nightly-20: specify exactly one of --bin, --summary, or --reports-dir", file=sys.stderr)
             return 2
         _validate_positive_finite("timeout_secs", args.timeout_secs)
-        scenes = CAP.load_scenes(args.scenes, rom_dir=args.rom_dir, script_dir=args.script_dir)
+        scenes = CAP.load_scenes(
+            args.scenes,
+            rom_dir=args.rom_dir,
+            script_dir=args.script_dir,
+            expected_engine_mode=args.expected_engine_mode,
+        )
         thresholds = AlertThresholds(
             max_native_share_drop=args.max_native_drop,
             max_hd_pct_drop=args.max_hd_drop_pct,

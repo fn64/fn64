@@ -49,6 +49,9 @@ REGIONAL_TARGETS: dict[int, dict[str, float]] = {
     },
 }
 
+DEFAULT_ENGINE_MODE = "dynamic"
+VALID_ENGINE_MODES = ("dynamic", "native")
+
 NATIVE_EXECUTION_LANES = (
     "native-resident",
     "native-overlays",
@@ -178,6 +181,12 @@ def resolve_effective_cpu_lane(report: Mapping[str, Any]) -> tuple[str, list[str
                 "cpu lane mismatch: engine_mode='dynamic' recorded non-zero native instructions "
                 f"(native_instructions={native_ins}, play_native_instructions={play_native})"
             )
+        for share_key in ("play_native_share", "non_idle_native_share"):
+            share_val = report.get(share_key)
+            if is_finite_number(share_val) and float(share_val) != 0.0:
+                errors.append(
+                    f"cpu lane mismatch: engine_mode='dynamic' recorded non-zero {share_key}={share_val!r}"
+                )
         if errors:
             return "invalid", errors
         return "dynamic", []
@@ -732,39 +741,40 @@ def evaluate_relative_gates(
             )
         )
 
-    # 4. Native share drops (play window + full non-idle).
-    a_play_nat = float(actual["play_native_share"])
-    b_play_nat = float(base["play_native_share"])
-    if a_play_nat + thresholds.max_native_share_drop < b_play_nat:
-        findings.append(
-            MetricFinding(
-                kind="native_share_drop",
-                severity="high",
-                message=(
-                    f"play_native_share dropped: {b_play_nat:.4f} -> {a_play_nat:.4f} "
-                    f"(drop {b_play_nat - a_play_nat:.4f} > {thresholds.max_native_share_drop:.4f})"
-                ),
-                measured=a_play_nat,
-                baseline=b_play_nat,
-                limit=b_play_nat - thresholds.max_native_share_drop,
+    # 4. Native share drops (enforced on native lane; dynamic-primary runs record 0.0 diagnostically).
+    if a_lane == "native" and b_lane == "native":
+        a_play_nat = float(actual["play_native_share"])
+        b_play_nat = float(base["play_native_share"])
+        if a_play_nat + thresholds.max_native_share_drop < b_play_nat:
+            findings.append(
+                MetricFinding(
+                    kind="native_share_drop",
+                    severity="high",
+                    message=(
+                        f"play_native_share dropped: {b_play_nat:.4f} -> {a_play_nat:.4f} "
+                        f"(drop {b_play_nat - a_play_nat:.4f} > {thresholds.max_native_share_drop:.4f})"
+                    ),
+                    measured=a_play_nat,
+                    baseline=b_play_nat,
+                    limit=b_play_nat - thresholds.max_native_share_drop,
+                )
             )
-        )
-    a_non_idle_nat = float(actual["non_idle_native_share"])
-    b_non_idle_nat = float(base["non_idle_native_share"])
-    if a_non_idle_nat + thresholds.max_non_idle_native_share_drop < b_non_idle_nat:
-        findings.append(
-            MetricFinding(
-                kind="non_idle_native_share_drop",
-                severity="high",
-                message=(
-                    f"non_idle_native_share dropped: {b_non_idle_nat:.4f} -> {a_non_idle_nat:.4f} "
-                    f"(drop {b_non_idle_nat - a_non_idle_nat:.4f} > {thresholds.max_non_idle_native_share_drop:.4f})"
-                ),
-                measured=a_non_idle_nat,
-                baseline=b_non_idle_nat,
-                limit=b_non_idle_nat - thresholds.max_non_idle_native_share_drop,
+        a_non_idle_nat = float(actual["non_idle_native_share"])
+        b_non_idle_nat = float(base["non_idle_native_share"])
+        if a_non_idle_nat + thresholds.max_non_idle_native_share_drop < b_non_idle_nat:
+            findings.append(
+                MetricFinding(
+                    kind="non_idle_native_share_drop",
+                    severity="high",
+                    message=(
+                        f"non_idle_native_share dropped: {b_non_idle_nat:.4f} -> {a_non_idle_nat:.4f} "
+                        f"(drop {b_non_idle_nat - a_non_idle_nat:.4f} > {thresholds.max_non_idle_native_share_drop:.4f})"
+                    ),
+                    measured=a_non_idle_nat,
+                    baseline=b_non_idle_nat,
+                    limit=b_non_idle_nat - thresholds.max_non_idle_native_share_drop,
+                )
             )
-        )
 
     # 5. HD share (primary: per-field; secondary: per-submission) + switches.
     a_hd_pf = float(actual["hd_per_field"])

@@ -65,6 +65,8 @@ SCALE_TO_FLAG = {
     8: "8x",
 }
 
+DEFAULT_ENGINE_MODE = APM.DEFAULT_ENGINE_MODE
+VALID_ENGINE_MODES = APM.VALID_ENGINE_MODES
 NATIVE_EXECUTION_LANES = APM.NATIVE_EXECUTION_LANES
 
 SAFE_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -286,7 +288,7 @@ class SceneSpec:
     fields: int | None = None
     play_window_start: int | None = None
     pin_fields: tuple[int, ...] = ()
-    engine_mode: str = "native"
+    engine_mode: str = DEFAULT_ENGINE_MODE
     scale: int | None = None
     msaa: str | None = None
     widescreen: str | None = None
@@ -408,7 +410,13 @@ def _load_flagship_panel(
     raw: Mapping[str, Any],
     rom_dir: Path | None,
     script_dir: Path | None,
+    *,
+    expected_engine_mode: str | None = None,
 ) -> list[SceneSpec]:
+    if expected_engine_mode is not None and expected_engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(
+            f"{path}: expected_engine_mode must be 'dynamic' or 'native', got {expected_engine_mode!r}"
+        )
     entries = raw.get("scenes")
     if not isinstance(entries, dict) or not entries:
         raise ValueError(f"{path}: `scenes` must be a non-empty object for {FLAGSHIP_PANEL_SCHEMA_V1}")
@@ -437,6 +445,16 @@ def _load_flagship_panel(
             raise ValueError(
                 f"{path}: flagship scene {rom_sha!r} `pins` must be strictly increasing positive integers"
             )
+        raw_engine_mode = item.get("engine_mode")
+        if raw_engine_mode is not None and raw_engine_mode not in VALID_ENGINE_MODES:
+            raise ValueError(
+                f"{path}: flagship scene {rom_sha!r} `engine_mode` must be 'dynamic' or 'native'"
+            )
+        scene_engine_mode = (
+            expected_engine_mode
+            if expected_engine_mode is not None
+            else (raw_engine_mode if raw_engine_mode is not None else DEFAULT_ENGINE_MODE)
+        )
         rom_path = _resolve_scene_path(rom_raw, base_dir, rom_dir)
         script_path = _resolve_scene_path(script_raw, base_dir, script_dir)
         if rom_path.is_file():
@@ -462,7 +480,7 @@ def _load_flagship_panel(
             fields=pins_raw[-1],
             play_window_start=pins_raw[0],
             pin_fields=tuple(pins_raw),
-            engine_mode="native",
+            engine_mode=scene_engine_mode,
             scale=4,
             msaa="4x",
             widescreen="16:9",
@@ -489,7 +507,7 @@ def _load_flagship_panel(
                     fields=pins_raw[-1],
                     play_window_start=pins_raw[0],
                     pin_fields=tuple(pins_raw),
-                    engine_mode="native",
+                    engine_mode=scene_engine_mode,
                     scale=4,
                     msaa="4x",
                     widescreen="16:9",
@@ -508,13 +526,21 @@ def load_scenes(
     path: Path,
     rom_dir: Path | None = None,
     script_dir: Path | None = None,
+    *,
+    expected_engine_mode: str | None = None,
 ) -> list[SceneSpec]:
+    if expected_engine_mode is not None and expected_engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(
+            f"{path}: expected_engine_mode must be 'dynamic' or 'native', got {expected_engine_mode!r}"
+        )
     raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object_pairs)
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: expected top-level JSON object")
     schema = raw.get("schema")
     if schema == FLAGSHIP_PANEL_SCHEMA_V1:
-        return _load_flagship_panel(path, raw, rom_dir, script_dir)
+        return _load_flagship_panel(
+            path, raw, rom_dir, script_dir, expected_engine_mode=expected_engine_mode
+        )
     if schema != SCENES_SCHEMA_V1:
         raise ValueError(
             f"{path}: expected schema {SCENES_SCHEMA_V1!r} or {FLAGSHIP_PANEL_SCHEMA_V1!r}, "
@@ -562,11 +588,16 @@ def load_scenes(
         if not isinstance(pin_raw, list) or any(not _is_strict_int(f) or f < 1 for f in pin_raw):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `pin_fields`: {pin_raw!r}")
 
-        engine_mode = item.get("engine_mode", "native")
-        if engine_mode not in ("native", "dynamic"):
+        raw_engine_mode = item.get("engine_mode")
+        if raw_engine_mode is not None and raw_engine_mode not in VALID_ENGINE_MODES:
             raise ValueError(
-                f"{path}: scene {scene_id!r} `engine_mode` must be 'native' or 'dynamic'"
+                f"{path}: scene {scene_id!r} `engine_mode` must be 'dynamic' or 'native'"
             )
+        engine_mode = (
+            expected_engine_mode
+            if expected_engine_mode is not None
+            else (raw_engine_mode if raw_engine_mode is not None else DEFAULT_ENGINE_MODE)
+        )
 
         scale = item.get("scale")
         if scale is not None and (not _is_strict_int(scale) or scale not in SCALE_TO_FLAG):
@@ -678,7 +709,7 @@ def build_app_command(
         cmd.extend(["--msaa", scene.msaa])
     if scene.widescreen is not None:
         cmd.extend(["--widescreen-mode", scene.widescreen])
-    if scene.engine_mode == "dynamic":
+    if scene.engine_mode == "dynamic" and "--no-native" not in scene.extra_args:
         cmd.append("--no-native")
     if profile_dir is not None:
         cmd.extend(["--profile-dir", str(profile_dir)])
@@ -1736,8 +1767,34 @@ def _synthetic_report(
     rom_sha256: str = "b" * 64,
     script_sha256: str = "c" * 64,
     engine_sha: str = "a" * 40,
+    engine_mode: str = DEFAULT_ENGINE_MODE,
     **overrides: Any,
 ) -> dict[str, Any]:
+    if engine_mode == "native":
+        lane_fields: dict[str, Any] = {
+            "engine_mode": "native",
+            "execution_lane": "native-overlays",
+            "native_instructions": 912_000,
+            "play_native_instructions": 760_000,
+            "dynamic_instructions": 38_000,
+            "play_native_share": round(760_000 / 790_000, 6),
+            "non_idle_native_share": round(912_000 / 950_000, 6),
+            "native_by_origin": {"proven_resident": 700_000, "proven_overlay": 212_000},
+        }
+    elif engine_mode == "dynamic":
+        lane_fields = {
+            "engine_mode": "dynamic",
+            "execution_lane": "dynamic",
+            "native_instructions": 0,
+            "play_native_instructions": 0,
+            "dynamic_instructions": 950_000,
+            "play_native_share": 0.0,
+            "non_idle_native_share": 0.0,
+            "native_by_origin": {},
+        }
+    else:
+        raise ValueError(f"unsupported synthetic engine_mode {engine_mode!r}")
+
     base: dict[str, Any] = {
         "schema": REPORT_SCHEMA_V1,
         "outcome": "completed",
@@ -1749,8 +1806,7 @@ def _synthetic_report(
         "gpu_backend": "metal",
         "gpu_adapter": "Synthetic GPU",
         "active_renderer": "wgpu",
-        "engine_mode": "native",
-        "execution_lane": "native-overlays",
+        **lane_fields,
         "rom_sha256": rom_sha256,
         "play_script_sha256": script_sha256,
         "input_provenance": "stamped script",
@@ -1775,15 +1831,9 @@ def _synthetic_report(
         "wall_ms": {"p50": 16.67, "p95": 17.2, "max": 18.5, "worst_second_fps": 59.8},
         "canonical_instructions": 1_000_000,
         "batched_idle_instructions": 50_000,
-        "native_instructions": 912_000,
-        "play_native_instructions": 760_000,
         "play_non_idle_instructions": 790_000,
-        "dynamic_instructions": 38_000,
         "idle_instructions": 50_000,
         "non_idle_instructions": 950_000,
-        "play_native_share": round(760_000 / 790_000, 6),
-        "non_idle_native_share": round(912_000 / 950_000, 6),
-        "native_by_origin": {"proven_resident": 700_000, "proven_overlay": 212_000},
         "hd_fields": 292,
         "hd_sd_switches": 1,
         "ws_fields": 292,
@@ -1835,7 +1885,6 @@ def run_self_test() -> int:
                             "fields": 300,
                             "play_window_start": 60,
                             "pin_fields": [60, 180],
-                            "engine_mode": "native",
                             "scale": 4,
                             "widescreen": "16:9",
                             "expected_gpu_backend": "metal",
@@ -1847,10 +1896,39 @@ def run_self_test() -> int:
         )
         scenes = load_scenes(scenes_path)
         assert len(scenes) == 1
+        assert scenes[0].engine_mode == "dynamic", "Decision #30: omitted engine_mode must default to 'dynamic'"
         assert scenes[0].expected_rom_sha256 == rom_sha
         assert scenes[0].expected_script_sha256 == script_sha
+        # Explicit --expected-engine-mode overrides manifest default/value cleanly.
+        native_override_scenes = load_scenes(scenes_path, expected_engine_mode="native")
+        assert native_override_scenes[0].engine_mode == "native"
+        native_manifest_path = root / "scenes-native.json"
+        native_manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema": SCENES_SCHEMA_V1,
+                    "scenes": [
+                        {
+                            "id": "synthetic_hd_ws",
+                            "rom": "synthetic.z64",
+                            "play_script": "synthetic.play.json",
+                            "fields": 300,
+                            "play_window_start": 60,
+                            "pin_fields": [60, 180],
+                            "engine_mode": "native",
+                            "scale": 4,
+                            "widescreen": "16:9",
+                            "expected_gpu_backend": "metal",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert load_scenes(native_manifest_path)[0].engine_mode == "native"
+        assert load_scenes(native_manifest_path, expected_engine_mode="dynamic")[0].engine_mode == "dynamic"
 
-        # C1: Verify fn64.flagship.v1 panel loading (both base + optional pack).
+        # C1: Verify fn64.flagship.v1 panel loading (both base + optional pack, default dynamic + opt-in native).
         pack_dir = root / "pack_dir"
         pack_dir.mkdir()
         flagship_path = root / "flagship.json"
@@ -1873,12 +1951,22 @@ def run_self_test() -> int:
         flagship_scenes = load_scenes(flagship_path)
         assert len(flagship_scenes) == 2
         assert flagship_scenes[0].scene_id == rom_sha
+        assert flagship_scenes[0].engine_mode == "dynamic"
+        assert flagship_scenes[1].engine_mode == "dynamic"
         assert flagship_scenes[0].play_window_start == 60
         assert flagship_scenes[0].fields == 300
         assert flagship_scenes[0].pin_fields == (60, 120, 180, 240, 300)
-        assert "--hd-textures" in build_app_command(["fn64"], flagship_scenes[0], root / "r.json", None)
+        fl_cmd0 = build_app_command(["fn64"], flagship_scenes[0], root / "r.json", None)
+        assert "--hd-textures" in fl_cmd0 and "--no-native" in fl_cmd0
         assert flagship_scenes[1].scene_id == f"{rom_sha}_pack"
-        assert "--hd-texture-pack" in build_app_command(["fn64"], flagship_scenes[1], root / "r2.json", None)
+        fl_cmd1 = build_app_command(["fn64"], flagship_scenes[1], root / "r2.json", None)
+        assert "--hd-texture-pack" in fl_cmd1 and "--no-native" in fl_cmd1
+        flagship_native = load_scenes(flagship_path, expected_engine_mode="native")
+        assert all(s.engine_mode == "native" for s in flagship_native)
+        assert "--no-native" not in build_app_command(["fn64"], flagship_native[0], root / "r3.json", None)
+        # Never duplicate --no-native when already supplied in extra_args.
+        dedup_scene = dataclasses.replace(scenes[0], extra_args=("--no-native",))
+        assert build_app_command(["fn64"], dedup_scene, root / "r4.json", None).count("--no-native") == 1
 
         # C2: Unsafe scene IDs (path traversal / separators) must be rejected loudly.
         for bad_id in ("../escape", "a/b", "a\\b", ".", "..", "scene..bad", " bad"):
@@ -1944,9 +2032,9 @@ def run_self_test() -> int:
             "4x",
             "--widescreen-mode",
             "16:9",
+            "--no-native",
         ):
             assert expected_flag in recorded_argv, f"missing CLI flag {expected_flag}: {recorded_argv}"
-        assert "--no-native" not in recorded_argv
 
         baseline_path = root / "baseline.json"
         write_baseline_file(baseline_path, summary["_raw_reports"])
@@ -2041,7 +2129,7 @@ def run_self_test() -> int:
             (
                 "planted_nan_share",
                 json.dumps(make_report()).replace(
-                    f'"play_native_share": {round(760_000 / 790_000, 6)}',
+                    '"play_native_share": 0.0',
                     '"play_native_share": NaN',
                 ),
                 quiet_sampler,
@@ -2141,16 +2229,6 @@ def run_self_test() -> int:
                 "ws_share dropped",
             ),
             (
-                "planted_native_share_drop",
-                make_report(
-                    native_instructions=836_000,
-                    dynamic_instructions=114_000,
-                    non_idle_native_share=round(836_000 / 950_000, 6),
-                ),
-                quiet_sampler,
-                "non_idle_native_share dropped",
-            ),
-            (
                 "planted_occluded_window",
                 make_report(
                     window_visible_all_seconds=False,
@@ -2208,37 +2286,29 @@ def run_self_test() -> int:
             ),
             (
                 "planted_engine_mode_mismatch",
-                make_report(
-                    engine_mode="dynamic",
-                    execution_lane="dynamic",
-                    native_instructions=0,
-                    play_native_instructions=0,
-                    dynamic_instructions=950_000,
-                    play_native_share=0.0,
-                    non_idle_native_share=0.0,
-                ),
+                make_report(engine_mode="native"),
                 quiet_sampler,
                 "engine_mode mismatch",
             ),
             (
-                "planted_native_mode_zero_native_instructions",
+                "planted_dynamic_mode_nonzero_native_instructions",
                 make_report(
-                    engine_mode="native",
-                    execution_lane="native-resident",
-                    native_instructions=0,
-                    play_native_instructions=0,
-                    dynamic_instructions=950_000,
-                    play_native_share=0.0,
-                    non_idle_native_share=0.0,
+                    engine_mode="dynamic",
+                    execution_lane="dynamic",
+                    native_instructions=1_000,
+                    play_native_instructions=500,
+                    dynamic_instructions=949_000,
+                    play_native_share=round(500 / 790_000, 6),
+                    non_idle_native_share=round(1_000 / 950_000, 6),
                 ),
                 quiet_sampler,
-                "native mode reported zero native instructions",
+                "dynamic mode reported non-zero native instructions",
             ),
             (
-                "planted_native_mode_dynamic_lane",
-                make_report(engine_mode="native", execution_lane="dynamic"),
+                "planted_dynamic_mode_native_lane",
+                make_report(engine_mode="dynamic", execution_lane="native-overlays"),
                 quiet_sampler,
-                "inconsistent execution_lane 'dynamic'",
+                "inconsistent execution_lane 'native-overlays'",
             ),
             (
                 "planted_wrong_engine_sha",
@@ -2263,19 +2333,6 @@ def run_self_test() -> int:
                 make_report(play_end_field=60),
                 quiet_sampler,
                 "truncated play window: play_end_field=60 != fields_run=300",
-            ),
-            (
-                "planted_impossible_play_dynamic_conservation",
-                make_report(
-                    native_instructions=920_000,
-                    dynamic_instructions=30_000,
-                    non_idle_native_share=round(920_000 / 950_000, 6),
-                    play_native_instructions=760_000,
-                    play_non_idle_instructions=800_000,
-                    play_native_share=0.95,
-                ),
-                quiet_sampler,
-                "play-window dynamic conservation mismatch",
             ),
             (
                 "planted_dirty_build",
@@ -2327,9 +2384,19 @@ def run_self_test() -> int:
         )
         assert not win_rec_ok and any("baseline play_start_field mismatch" in m for m in win_rec_failures)
 
-        # 3. Impossible play-window dynamic count conservation in verify_receipt (R2-1).
+        # 3. Impossible play-window dynamic count conservation in verify_receipt (R2-1, native mode).
+        native_clean = make_report(engine_mode="native")
+        native_baseline_path = root / "native-baseline.json"
+        write_baseline_file(
+            native_baseline_path,
+            {native_override_scenes[0].scene_id: native_clean},
+            scenes=native_override_scenes,
+            thresholds=thresholds,
+        )
+        native_baseline = load_baseline(native_baseline_path)
         bad_cons_receipt = json.loads(json.dumps(clean_receipt))
-        bad_cons_receipt["scenes"][0]["report"].update(
+        bad_cons_receipt["scenes"][0]["report"] = make_report(
+            engine_mode="native",
             native_instructions=920_000,
             dynamic_instructions=30_000,
             non_idle_native_share=round(920_000 / 950_000, 6),
@@ -2339,9 +2406,9 @@ def run_self_test() -> int:
         )
         cons_ok, cons_failures = verify_receipt(
             bad_cons_receipt,
-            scenes,
+            native_override_scenes,
             thresholds,
-            baseline_data=baseline,
+            baseline_data=native_baseline,
             expected_engine_sha=expected_sha,
             require_clean=True,
         )
@@ -2750,7 +2817,8 @@ def run_self_test() -> int:
                 m = APM.compute_metrics(payload)
                 assert m["product_verdict"] == "pass"
                 assert m["emulation_within_16_67ms"] is True
-                assert m["effective_cpu_lane"] == "native"
+                assert m["effective_cpu_lane"] == "dynamic"
+                assert m["play_native_share"] == 0.0
                 assert m["hd_per_field"] == 292 / 300
                 assert m["hd_per_submission"] == 292 / 300
                 assert m["submission_coverage"] == 1.0
@@ -2797,18 +2865,16 @@ def run_self_test() -> int:
             f"50Hz PAL slow run should fail regional target: {pal_slow_summary['failures']}"
         )
 
-        # Effective CPU lane identity: dynamic never mislabeled as native, native with 0 native ins rejected.
-        dyn_report = make_report(
-            engine_mode="dynamic",
-            execution_lane="dynamic",
-            native_instructions=0,
-            play_native_instructions=0,
-            dynamic_instructions=950_000,
-            play_native_share=0.0,
-            non_idle_native_share=0.0,
-        )
-        dyn_metrics = APM.compute_metrics(dyn_report)
+        # Effective CPU lane identity + Decision #30 opt-in --expected-engine-mode native enforcement:
+        # dynamic never mislabeled as native; dynamic-primary passes with play_native_share == 0;
+        # explicit native-expected runs strictly enforce native lane + native_share drops!
+        dyn_metrics = APM.compute_metrics(clean)
         assert dyn_metrics["effective_cpu_lane"] == "dynamic" and dyn_metrics["cpu_lane_consistent"] is True
+        dyn_nonzero_share = make_report(play_native_share=0.25)
+        dyn_nz_metrics = APM.compute_metrics(dyn_nonzero_share)
+        assert dyn_nz_metrics["effective_cpu_lane"] == "invalid"
+        assert dyn_nz_metrics["cpu_lane_consistent"] is False
+        assert dyn_nz_metrics["product_verdict"] == "fail"
         mislabeled = make_report(
             engine_mode="native",
             execution_lane="native-overlays",
@@ -2822,6 +2888,107 @@ def run_self_test() -> int:
         assert mislabeled_metrics["effective_cpu_lane"] != "native"
         assert mislabeled_metrics["cpu_lane_consistent"] is False
         assert mislabeled_metrics["product_verdict"] == "fail"
+
+        # Opt-in --expected-engine-mode native suite: clean passes (omits --no-native),
+        # receipt verifies with --expected-engine-mode native, and dynamic/zero-native/share-drop ALL fail!
+        mock_payload_file.write_text(json.dumps(native_clean), encoding="utf-8")
+        nat_ok, nat_summary = run_suite(
+            app_cmd,
+            native_override_scenes,
+            thresholds,
+            baseline_data=native_baseline,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert nat_ok, f"explicit native-expected run failed: {nat_summary['failures']}"
+        nat_argv = json.loads(mock_argv_log.read_text(encoding="utf-8"))
+        assert "--no-native" not in nat_argv
+        assert APM.compute_metrics(native_clean)["effective_cpu_lane"] == "native"
+
+        nat_receipt = {k: v for k, v in nat_summary.items() if k != "_raw_reports"}
+        nat_receipt_path = root / "native.receipt.json"
+        nat_receipt_path.write_text(json.dumps(nat_receipt), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "--verify-receipt",
+                    str(nat_receipt_path),
+                    "--scenes",
+                    str(scenes_path),
+                    "--baseline",
+                    str(native_baseline_path),
+                    "--expected-engine-mode",
+                    "native",
+                    "--expected-engine-sha",
+                    expected_sha,
+                ]
+            )
+            == 0
+        ), "CLI --verify-receipt --expected-engine-mode native failed on valid native receipt"
+        # Verifying a native receipt without --expected-engine-mode (defaults to dynamic) MUST fail!
+        with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+            rc_mode_mismatch = main(
+                [
+                    "--verify-receipt",
+                    str(nat_receipt_path),
+                    "--scenes",
+                    str(scenes_path),
+                    "--expected-engine-sha",
+                    expected_sha,
+                ]
+            )
+        assert rc_mode_mismatch == 1 and "engine_mode mismatch" in err_buf.getvalue()
+
+        for nat_case, nat_payload, expected_sub in (
+            ("native_rejects_dynamic", clean, "engine_mode mismatch"),
+            ("native_rejects_zero_native", mislabeled, "native mode reported zero native instructions"),
+            (
+                "native_rejects_dynamic_lane",
+                make_report(engine_mode="native", execution_lane="dynamic"),
+                "inconsistent execution_lane 'dynamic'",
+            ),
+            (
+                "native_rejects_play_native_share_drop",
+                make_report(
+                    engine_mode="native",
+                    native_instructions=852_000,
+                    dynamic_instructions=98_000,
+                    play_native_instructions=700_000,
+                    play_native_share=round(700_000 / 790_000, 6),
+                    non_idle_native_share=round(852_000 / 950_000, 6),
+                ),
+                "play_native_share dropped",
+            ),
+            (
+                "native_rejects_non_idle_native_share_drop",
+                make_report(
+                    engine_mode="native",
+                    native_instructions=836_000,
+                    dynamic_instructions=114_000,
+                    non_idle_native_share=round(836_000 / 950_000, 6),
+                ),
+                "non_idle_native_share dropped",
+            ),
+        ):
+            total_cases += 1
+            mock_payload_file.write_text(json.dumps(nat_payload), encoding="utf-8")
+            nok, nsum = run_suite(
+                app_cmd,
+                native_override_scenes,
+                thresholds,
+                baseline_data=native_baseline,
+                require_clean=True,
+                expected_engine_sha=expected_sha,
+                host_sampler=quiet_sampler,
+            )
+            joined_n = " ; ".join(nsum["failures"])
+            assert not nok and expected_sub in joined_n, (nat_case, joined_n)
+
+        # Cross-mode baseline comparison (dynamic actual vs native baseline) MUST fail loudly!
+        cross_errs = compare_against_baseline(clean, native_baseline["scenes"]["synthetic_hd_ws"], thresholds)
+        assert any("baseline config mismatch on engine_mode" in e for e in cross_errs), cross_errs
+        assert any("effective_cpu_lane changed" in e for e in cross_errs), cross_errs
 
         # R2-B1: Exact unrounded boundary tests (59.496 fps, 49.496 fps, 16.6704 ms MUST FAIL).
         for label, scene_list, rep_patch, needle in (
@@ -3071,6 +3238,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional path to write the machine-readable check summary JSON.",
     )
     parser.add_argument(
+        "--expected-engine-mode",
+        choices=VALID_ENGINE_MODES,
+        default=None,
+        help=(
+            "Override expected engine_mode for all loaded scenes ('dynamic' or 'native'). "
+            "Scenes omitting engine_mode default to 'dynamic' (Decision #30); pass "
+            "'--expected-engine-mode native' for opt-in AOT diagnostics."
+        ),
+    )
+    parser.add_argument(
         "--expected-engine-sha",
         type=str,
         default=None,
@@ -3140,7 +3317,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parent.parent
-    scenes = load_scenes(args.scenes, rom_dir=args.rom_dir, script_dir=args.script_dir)
+    scenes = load_scenes(
+        args.scenes,
+        rom_dir=args.rom_dir,
+        script_dir=args.script_dir,
+        expected_engine_mode=args.expected_engine_mode,
+    )
     baseline_data = load_baseline(args.baseline) if args.baseline is not None else None
     thresholds = Thresholds(
         max_emulation_slowdown_pct=args.max_slowdown_pct,

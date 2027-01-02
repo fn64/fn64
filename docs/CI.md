@@ -895,7 +895,15 @@ Open issues are the `cross-platform` label: `scripts/ci-main-status.sh --issues`
 
 Generated K10 drivers accept `--flagship ROM SCRIPT PINS REPORT [PACK]` on macOS.
 Use the release artifacts from `scripts/build-aot-gate.sh` and its `--k10` mode
-with native overlays. SCRIPT contains one `[buttons, stick_x, stick_y]` row per VI.
+with native overlays (`--engine-mode native`, currently the default until
+`tools/k10-probe/src/lib.rs` wires `--flagship` onto standalone `fn64-k10-probe`
+and the canonical baseline advances). `scripts/flagship-card.py` also supports
+`--engine-mode dynamic`, which builds only `fn64-k10-probe` (`build-aot-gate.sh --k10`)
+and invokes it directly with `--flagship` across all scenes without per-ROM C builds
+or driver caches, stamping `engine_mode` on the card, baseline, audit log, and
+signed receipt while keeping all 1×/4× picture pins, pack effect checks, HD/wide/refusal
+gates, host-cost checks, and cross-mode baseline rejection intact. SCRIPT contains one
+`[buttons, stick_x, stick_y]` row per VI.
 PINS is a JSON array of five increasing one-based fields ending at the last row.
 The presentation and cost window runs from the first to the last pin inclusive.
 
@@ -1010,6 +1018,22 @@ simulation picture-change grant expires.
 
 ## Nightly 20-game alerting card
 
+`scripts/check-app-play.py` and `scripts/nightly-20-card.py` default expected
+`engine_mode` to `dynamic` (telemetry-free chained dynamic, Decision #30) whenever a
+manifest omits `engine_mode` or loads a `fn64.flagship.v1` panel, passing `--no-native`
+on live `fn64` runs and recording `play_native_share` / `non_idle_native_share`
+diagnostically (`0.0` in dynamic mode without failing). Pass
+`--expected-engine-mode native` on either script for opt-in AOT diagnostics that
+strictly enforce `engine_mode == "native"`, native execution lanes, non-zero native
+instruction counts, and native share drop thresholds (or pass
+`--expected-engine-mode dynamic` to override manifests declaring `"engine_mode": "native"`).
+Both scripts share `scripts/app_play_metrics.py` so effective CPU lane stamping
+(`native` vs `dynamic`, never mislabeled), both HD/widescreen denominators
+(`hd_per_field` and `hd_per_submission`), `submission_coverage`, regional worst-second
+cadence floors (`>= 59.5` fps at 60 Hz / `>= 49.5` fps at 50 Hz), absolute real-time
+field budgets (`<= 16.67 ms` at 60 Hz / `<= 20.00 ms` at 50 Hz), `0` active audio
+underruns, window visibility/focus, and deterministic 1×/4× pin hashes stay identical.
+
 `scripts/nightly-20-card.py` evaluates a private real-app panel manifest
 (`fn64.app-play-scenes.v1` or `fn64.flagship.v1`) either live via
 `scripts/check-app-play.py` (`--bin`) or from saved `check-app-play.py` summary /
@@ -1018,17 +1042,20 @@ git under `--state-dir` (or `FN64_NIGHTLY_20_STATE_DIR`, defaulting under
 `$XDG_STATE_HOME` / `~/.local/state`).
 
 * **Append-only history (`history.jsonl`):** records per-game Play outcome,
-  `play_native_share` / `non_idle_native_share`, HD % (of presented fields,
-  excluding blank screens), Widescreen %, `audio_active_underrun_slots` (with
-  idle AI silence excluded), and `emulation_ms` / `emulation_cpu_ms` p50/p95.
+  `effective_cpu_lane`, diagnostic `play_native_share` / `non_idle_native_share`,
+  `submission_coverage`, HD % (`hd_per_field` and `hd_per_submission`), Widescreen %,
+  `wall_ms_worst_second_fps`, `audio_active_underrun_slots` (with idle AI silence
+  excluded), `emulation_ms` / `emulation_cpu_ms` p50/p95, and `product_verdict`.
 * **Loud alerting ("unknown is never a pass"):** compares each game against the
   known-good `baseline.json` (written via `--write-baseline` on a clean verified
   run, archiving prior copies to `baseline-archive/` with `baseline-updates.jsonl`
   audit entries). Exits `1` and emits a structured `fn64.nightly-20-alert.v1` JSON
   plus concise markdown summary on any drop (play failure, 1×/4× pin mismatch,
-  native share drop, HD/widescreen % drop, HD/SD switch increase, new refusal
-  reason, `> 0` active audio underruns, emulation ms regression) or on any stale
-  (`> --max-age-hours`), missing, incomplete, or corrupt report/baseline.
+  CPU lane or `engine_mode` mismatch, native share drop on `native`-expected runs,
+  submission coverage drop, regional worst-second cadence breach, `> 16.67 ms` /
+  `> 20.00 ms` budget breach, HD/widescreen % drop, HD/SD switch increase, new
+  refusal reason, `> 0` active audio underruns, emulation ms regression) or on any
+  stale (`> --max-age-hours`), missing, incomplete, or corrupt report/baseline.
 * **Idempotent alert persistence (`alerts.jsonl`):** alerts are keyed by
   `(run_id, engine_sha, scene_id, kind)` so replaying saved failing results still
   exits `1` and returns the full alert JSON without appending duplicate lines to

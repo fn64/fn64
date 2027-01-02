@@ -68,7 +68,6 @@ class Nightly20CardTests(unittest.TestCase):
                 "fields": 300,
                 "play_window_start": 60,
                 "pin_fields": [60, 180],
-                "engine_mode": "native",
                 "scale": 4,
                 "widescreen": "16:9",
                 "expected_gpu_backend": "metal",
@@ -83,12 +82,13 @@ class Nightly20CardTests(unittest.TestCase):
         self.baseline_path = self.state_dir / "baseline.json"
         self.thresholds = N20.AlertThresholds()
 
-    def make_report(self, sid: str, **overrides) -> dict:
+    def make_report(self, sid: str, *, engine_mode: str = CAP.DEFAULT_ENGINE_MODE, **overrides) -> dict:
         rom_sha, script_sha = self.scene_meta[sid]
         rep = CAP._synthetic_report(
             rom_sha256=rom_sha,
             script_sha256=script_sha,
             engine_sha=self.engine_sha,
+            engine_mode=engine_mode,
         )
         rep.update(overrides)
         return rep
@@ -210,20 +210,22 @@ class Nightly20CardTests(unittest.TestCase):
             ("play_window_unfocused", {"unfocused_fields": 2, "focus_loss_transitions": 1}, "disturbed_host"),
             ("play_1x_pin_mismatch", {"pin_hashes": {"60": "0000222233334444", "180": "5555666677778888"}}, "pin_hash_mismatch"),
             ("play_4x_hd_pin_mismatch", {"hd_pin_hashes": {"60": "ffff222233334444", "180": "bbbb666677778888"}}, "hd_pin_hash_mismatch"),
-            ("native_share_drop", {
-                "native_instructions": 852_000,
-                "dynamic_instructions": 98_000,
-                "play_native_instructions": 700_000,
-                "play_native_share": round(700_000 / 790_000, 6),
-                "non_idle_native_share": round(852_000 / 950_000, 6),
-            }, "native_share_drop"),
-            ("native_zero_instructions", {
-                "native_instructions": 0,
-                "play_native_instructions": 0,
-                "dynamic_instructions": 950_000,
-                "play_native_share": 0.0,
-                "non_idle_native_share": 0.0,
-            }, "native_share_drop"),
+            ("dynamic_receives_native_mode", {
+                "engine_mode": "native",
+                "execution_lane": "native-overlays",
+                "native_instructions": 912_000,
+                "play_native_instructions": 760_000,
+                "dynamic_instructions": 38_000,
+                "play_native_share": round(760_000 / 790_000, 6),
+                "non_idle_native_share": round(912_000 / 950_000, 6),
+            }, "cpu_lane_mismatch"),
+            ("dynamic_nonzero_native_instructions", {
+                "native_instructions": 1_000,
+                "play_native_instructions": 500,
+                "dynamic_instructions": 949_000,
+                "play_native_share": round(500 / 790_000, 6),
+                "non_idle_native_share": round(1_000 / 950_000, 6),
+            }, "cpu_lane_mismatch"),
             ("hd_pct_drop", {"hd_fields": 280}, "hd_pct_drop"),
             ("hd_sd_switches_increase", {"hd_sd_switches": 3}, "hd_sd_switches_increase"),
             ("new_refusal_reason", {"refusal_reasons": {"depth_alias": 2}}, "new_refusal_reason"),
@@ -389,11 +391,7 @@ class Nightly20CardTests(unittest.TestCase):
                 "panel_game_03": {"audio_underrun_slots": 1, "audio_active_underrun_slots": 1},
                 "panel_game_04": {"emulation_ms": {"p50": 4.0, "p95": 7.0, "max": 8.0, "mean": 4.5}},
                 "panel_game_05": {
-                    "native_instructions": 802_000,
-                    "dynamic_instructions": 148_000,
-                    "play_native_instructions": 650_000,
-                    "play_native_share": round(650_000 / 790_000, 6),
-                    "non_idle_native_share": round(802_000 / 950_000, 6),
+                    "hd_sd_switches": 4,
                 },
             }
         )
@@ -1022,7 +1020,8 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(g1["hd_per_field"], 292 / 300)
         self.assertEqual(g1["hd_per_submission"], 292 / 300)
         self.assertEqual(g1["submission_coverage"], 1.0)
-        self.assertEqual(g1["effective_cpu_lane"], "native")
+        self.assertEqual(g1["effective_cpu_lane"], "dynamic")
+        self.assertEqual(g1["play_native_share"], 0.0)
         self.assertTrue(g1["emulation_within_16_67ms"])
         self.assertEqual(g1["product_verdict"], "pass")
 
@@ -1329,6 +1328,182 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(rc_bv, 1)
         self.assertIn("corrupt_report", {a["kind"] for a in res_bv["alerts"] if a["scene_id"] == "panel_game_01"})
         self.assertTrue((bad_ver_state / "history.jsonl").is_file())
+
+    def test_decision_30_dynamic_primary_and_explicit_native_mode_override(self):
+        """Decision #30: default engine_mode is dynamic (play_native_share=0 passes cleanly),
+        while explicit --expected-engine-mode native enforces native lane & share drops strictly."""
+        # 1. Default scenes omit engine_mode -> dynamic-primary.
+        self.assertTrue(all(s.engine_mode == "dynamic" for s in self.scenes))
+        self.bootstrap_baseline()
+        base_doc = N20.load_baseline(self.baseline_path)
+        self.assertEqual(base_doc["games"]["panel_game_01"]["effective_cpu_lane"], "dynamic")
+        self.assertEqual(base_doc["games"]["panel_game_01"]["play_native_share"], 0.0)
+
+        # 2. Opt-in native mode via expected_engine_mode='native' enforces native lane + share drops.
+        native_scenes = CAP.load_scenes(self.scenes_path, expected_engine_mode="native")
+        self.assertTrue(all(s.engine_mode == "native" for s in native_scenes))
+        native_state = self.root / "native-state"
+        native_baseline = native_state / "baseline.json"
+
+        def write_native_summary(overrides_by_scene: dict[str, dict] | None = None) -> Path:
+            overrides_by_scene = overrides_by_scene or {}
+            entries = [
+                {
+                    "id": entry["id"],
+                    "status": "pass",
+                    "elapsed_secs": 1.2,
+                    "report": self.make_report(
+                        entry["id"],
+                        **{"engine_mode": "native", **overrides_by_scene.get(entry["id"], {})},
+                    ),
+                    "failures": [],
+                }
+                for entry in self.scene_entries
+            ]
+            payload = {
+                "schema": CAP.SUMMARY_SCHEMA_V1,
+                "status": "pass",
+                "generated_at": N20.format_utc(self.now),
+                "host_check": "loadavg1=1.20 cpus=16 ratio=0.08",
+                "platform": "darwin",
+                "expected_engine_sha": self.engine_sha,
+                "scenes": entries,
+                "failures": [],
+            }
+            p = Path(tempfile.mkdtemp(prefix="nsum-", dir=self.root)) / "summary.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            return p
+
+        rc_nb, res_nb = N20.evaluate_panel(
+            scenes=native_scenes,
+            state_dir=native_state,
+            baseline_path=native_baseline,
+            thresholds=self.thresholds,
+            summary_path=write_native_summary(),
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            write_baseline_mode=True,
+            run_id="native-baseline",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_nb, 0, res_nb["alerts"])
+        self.assertEqual(res_nb["games"]["panel_game_01"]["effective_cpu_lane"], "native")
+        self.assertIn("Native % (diag)", N20.format_summary_markdown(res_nb))
+
+        # Native-expected run MUST reject: dynamic report, zero native instructions, native share drops.
+        for label, mut, expected_kind in (
+            (
+                "native_rejects_dynamic_report",
+                {
+                    "engine_mode": "dynamic",
+                    "execution_lane": "dynamic",
+                    "native_instructions": 0,
+                    "play_native_instructions": 0,
+                    "dynamic_instructions": 950_000,
+                    "play_native_share": 0.0,
+                    "non_idle_native_share": 0.0,
+                },
+                "cpu_lane_mismatch",
+            ),
+            (
+                "native_rejects_zero_native",
+                {
+                    "native_instructions": 0,
+                    "play_native_instructions": 0,
+                    "dynamic_instructions": 950_000,
+                    "play_native_share": 0.0,
+                    "non_idle_native_share": 0.0,
+                },
+                "native_share_drop",
+            ),
+            (
+                "native_rejects_share_drop",
+                {
+                    "native_instructions": 852_000,
+                    "dynamic_instructions": 98_000,
+                    "play_native_instructions": 700_000,
+                    "play_native_share": round(700_000 / 790_000, 6),
+                    "non_idle_native_share": round(852_000 / 950_000, 6),
+                },
+                "native_share_drop",
+            ),
+        ):
+            with self.subTest(native_case=label):
+                rc_n, res_n = N20.evaluate_panel(
+                    scenes=native_scenes,
+                    state_dir=native_state,
+                    baseline_path=native_baseline,
+                    thresholds=self.thresholds,
+                    summary_path=write_native_summary({"panel_game_07": mut}),
+                    expected_count=self.PANEL_SIZE,
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"native-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc_n, 1)
+                kinds = {a["kind"] for a in res_n["alerts"] if a["scene_id"] == "panel_game_07"}
+                self.assertIn(expected_kind, kinds, res_n["alerts"])
+
+        # Cross-mode baseline mismatch (dynamic run compared against native baseline) MUST alert!
+        rc_cross, res_cross = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=native_state,
+            baseline_path=native_baseline,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(),
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="cross-mode-dyn-vs-nat",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_cross, 1)
+        self.assertIn("baseline_mismatch", {a["kind"] for a in res_cross["alerts"]})
+
+        # 3. CLI `--expected-engine-mode native` and `--expected-engine-mode dynamic` end-to-end.
+        cli_native_sum = write_native_summary()
+        cli_state = self.root / "cli-native-state"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_cli_nat = N20.main([
+                "--scenes", str(self.scenes_path),
+                "--summary", str(cli_native_sum),
+                "--state-dir", str(cli_state),
+                "--expected-engine-mode", "native",
+                "--expected-engine-sha", self.engine_sha,
+                "--write-baseline",
+                "--now-utc", N20.format_utc(self.now),
+            ])
+        self.assertEqual(rc_cli_nat, 0)
+        # Same native summary evaluated WITHOUT --expected-engine-mode (defaults to dynamic) MUST fail!
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_cli_def = N20.main([
+                "--scenes", str(self.scenes_path),
+                "--summary", str(cli_native_sum),
+                "--state-dir", str(self.root / "cli-default-fail"),
+                "--expected-engine-sha", self.engine_sha,
+                "--write-baseline",
+                "--now-utc", N20.format_utc(self.now),
+            ])
+        self.assertEqual(rc_cli_def, 1)
+        # Manifest explicitly specifying engine_mode="native" can be overridden to dynamic via CLI.
+        native_manifest = self.root / "panel-explicit-native.json"
+        native_manifest.write_text(
+            json.dumps({
+                "schema": CAP.SCENES_SCHEMA_V1,
+                "scenes": [dict(e, engine_mode="native") for e in self.scene_entries],
+            }),
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_cli_dyn_override = N20.main([
+                "--scenes", str(native_manifest),
+                "--summary", str(self.write_summary()),
+                "--state-dir", str(self.root / "cli-dyn-override"),
+                "--expected-engine-mode", "dynamic",
+                "--expected-engine-sha", self.engine_sha,
+                "--write-baseline",
+                "--now-utc", N20.format_utc(self.now),
+            ])
+        self.assertEqual(rc_cli_dyn_override, 0)
 
     def test_no_private_literals(self):
         forbidden = re.compile(

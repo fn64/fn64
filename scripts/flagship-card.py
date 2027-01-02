@@ -20,6 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "pm/fn64-corpus-audit/flagship"
 CANONICAL = Path.home() / ".local/state/pm/fn64-corpus-audit/flagship/panel.json"
+VALID_ENGINE_MODES = ("native", "dynamic")
 
 
 class Invalid(Exception):
@@ -78,11 +79,15 @@ def read_panel(path):
     return scenes, hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
-def validate(r, head, sha, scene, packed):
+def validate(r, head, sha, scene, packed, engine_mode="native"):
+    if engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(f"unsupported engine_mode: {engine_mode!r}")
     if (not isinstance(r, dict) or not hex_id(head, 40) or r.get("engine_sha") != head
             or r.get("dirty") != "false" or r.get("rom_sha256") != sha
             or r.get("pins") != scene["pins"] or r.get("script_sha256") != scene["script_sha256"]):
         raise Invalid("missing or mismatched engine, input or window stamp")
+    if "engine_mode" in r and r["engine_mode"] != engine_mode:
+        raise Invalid("mismatched engine_mode")
     for k in ("hd_fields", "ws_fields", "hd_sd_switches", "native_instructions", "play_native_instructions", "pack_overrides"):
         if type(r.get(k)) is not int or r[k] < 0:
             raise Invalid(k)
@@ -105,19 +110,31 @@ def validate(r, head, sha, scene, packed):
         raise Invalid("invalid refusal reasons")
     if r["play_native_instructions"] > r["native_instructions"] and r["native_instructions"]:
         raise Invalid("impossible native counts")
+    if engine_mode == "dynamic" and (
+        r["native_instructions"] != 0
+        or r["play_native_instructions"] != 0
+        or r["non_idle_native_share"] != 0
+        or r["play_native_share"] != 0
+    ):
+        raise Invalid("unexpected native execution in dynamic mode")
     if not packed and r["pack_overrides"]:
         raise Invalid("unexpected texture pack")
 
 
-def regressions(now, base):
+def regressions(now, base, engine_mode="native"):
+    if engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(f"unsupported engine_mode: {engine_mode!r}")
     failures = []
-    if not now["native_instructions"] or (base["play_native_instructions"] and not now["play_native_instructions"]):
-        failures.append("zero native instructions")
+    if engine_mode == "native":
+        if not now["native_instructions"] or (base["play_native_instructions"] and not now["play_native_instructions"]):
+            failures.append("zero native instructions")
+    elif now["native_instructions"] or now["play_native_instructions"]:
+        failures.append("unexpected native instructions")
     if now["pictures"] != base["pictures"]:
         failures.append("picture mismatch")
     if now["hd_picture_hashes"] != base["hd_picture_hashes"]:
         failures.append("HD picture mismatch")
-    if any(now[k] + 0.01 < base[k] for k in ("non_idle_native_share", "play_native_share")):
+    if engine_mode == "native" and any(now[k] + 0.01 < base[k] for k in ("non_idle_native_share", "play_native_share")):
         failures.append("native share")
     for key in ("hd_fields", "ws_fields"):
         if now[key] < base[key]:
@@ -131,10 +148,18 @@ def regressions(now, base):
     return failures
 
 
-def build(scratch):
-    for name, flags in (("discover", []), ("host", ["--k10"])):
+def build(scratch, engine_mode="native"):
+    if engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(f"unsupported engine_mode: {engine_mode!r}")
+    steps = (("host", ["--k10"]),) if engine_mode == "dynamic" else (("discover", []), ("host", ["--k10"]))
+    for name, flags in steps:
         with (scratch / f"{name}.jsonl").open("wb") as out, (scratch.parent / "build.log").open("ab") as log:
             subprocess.run([ROOT / "scripts/build-aot-gate.sh", *flags], cwd=ROOT, stdout=out, stderr=log, check=True)
+    if engine_mode == "dynamic":
+        messages = map(json.loads, (scratch / "host.jsonl").read_bytes().splitlines())
+        binary, = [m["executable"] for m in messages if m.get("reason") == "compiler-artifact"
+                   and m["target"]["name"] == "fn64-k10-probe" and m.get("executable")]
+        return binary
     messages = map(json.loads, (scratch / "discover.jsonl").read_bytes().splitlines())
     binary, = [m["executable"] for m in messages if m.get("reason") == "compiler-artifact"
                and m["target"]["name"] == "fn64-discover" and m.get("executable")]
@@ -210,7 +235,7 @@ def publish_driver(entry, driver, inputs, policy):
         staged.with_suffix(".json").replace(entry.with_suffix(".json"))
 
 
-def measure(index, sha, scene, driver, out, head, env, started, packed):
+def measure(index, sha, scene, driver, out, head, env, started, packed, engine_mode="native"):
     label = str(index) + ("-pack" if packed else "")
     path = out / (label + ".json")
     cmd = [driver, "--flagship", scene["rom"], scene["script"], json.dumps(scene["pins"]), path]
@@ -229,51 +254,54 @@ def measure(index, sha, scene, driver, out, head, env, started, packed):
             raise Invalid("empty contact sheet")
     except (OSError, ValueError) as exc:
         raise Invalid("missing or unreadable report") from exc
-    validate(report, head, sha, scene, packed)
+    validate(report, head, sha, scene, packed, engine_mode=engine_mode)
     failures = ["no pack overrides loaded"] if packed and not report["pack_overrides"] else []
     report["seconds"] = round(time.monotonic() - started, 3)
     print(f"scene {index}{' + pack' if packed else ''} {report['seconds']}s", flush=True)
     return report, failures
 
 
-def play(index, sha, scene, binary, scratch, out, head, jobs, identity, policy):
+def play(index, sha, scene, binary, scratch, out, head, jobs, identity, policy, engine_mode="native"):
     started = time.monotonic()
-    driver = scratch / f"driver-{index}"
     cache = out.parent / "cache"
     cache.mkdir(mode=0o700, exist_ok=True)
     env = dict(os.environ, TMPDIR=str(cache), FN64_ABSENT_N64DD="1", FN64_RECOMPILE_JOBS=str(jobs))
     env.pop("FN64_BOOT_CAPTURE_RECEIPT", None)
-    entry = cache / f"flagship-{index}"
-    inputs = dict(schema="flagship-driver-v1", fn64_sha=head, dirty="false", rom_sha256=sha,
-                  raw_sha256=digest(scene["rom"]), build=identity)
-    with (out / f"{index}.log").open("wb") as log:
-        if identity and restore_driver(entry, driver, inputs, policy):
-            print(f"scene {index} verified driver cache hit", flush=True)
-            log.write(json.dumps(inputs).encode() + b"\n")
-        else:
-            result = subprocess.run([binary, "build-aot-probe", "--rom", scene["rom"], *PROBE_FLAGS,
-                                     "--probe-artifacts", scratch / "host.jsonl", "--out", driver],
-                                    env=env, stdout=subprocess.PIPE, stderr=log, timeout=600)
-            log.write(result.stdout)
-            try:
-                record = json.loads(result.stdout)
-            except ValueError as exc:
-                raise Invalid("missing native build record") from exc
-            if not isinstance(record, dict) or record.get("fn64_sha") != head or record.get("dirty") != "false":
-                raise Invalid("unstamped or stale native build")
-            if result.returncode:
-                if record.get("status") == "refused":
-                    return {}, ["native build refused"]
-                raise ValueError("native build failed")
-            if record.get("rom_sha256") != sha:
-                raise ValueError("panel ROM digest mismatch")
-            if identity and record.get("status") == "built" and record.get("shard_backend") == "c":
-                publish_driver(entry, driver, inputs, policy)
+    if engine_mode == "dynamic":
+        driver = binary
+    else:
+        driver = scratch / f"driver-{index}"
+        entry = cache / f"flagship-{index}"
+        inputs = dict(schema="flagship-driver-v1", fn64_sha=head, dirty="false", rom_sha256=sha,
+                      raw_sha256=digest(scene["rom"]), build=identity)
+        with (out / f"{index}.log").open("wb") as log:
+            if identity and restore_driver(entry, driver, inputs, policy):
+                print(f"scene {index} verified driver cache hit", flush=True)
+                log.write(json.dumps(inputs).encode() + b"\n")
+            else:
+                result = subprocess.run([binary, "build-aot-probe", "--rom", scene["rom"], *PROBE_FLAGS,
+                                         "--probe-artifacts", scratch / "host.jsonl", "--out", driver],
+                                        env=env, stdout=subprocess.PIPE, stderr=log, timeout=600)
+                log.write(result.stdout)
+                try:
+                    record = json.loads(result.stdout)
+                except ValueError as exc:
+                    raise Invalid("missing native build record") from exc
+                if not isinstance(record, dict) or record.get("fn64_sha") != head or record.get("dirty") != "false":
+                    raise Invalid("unstamped or stale native build")
+                if result.returncode:
+                    if record.get("status") == "refused":
+                        return {}, ["native build refused"]
+                    raise ValueError("native build failed")
+                if record.get("rom_sha256") != sha:
+                    raise ValueError("panel ROM digest mismatch")
+                if identity and record.get("status") == "built" and record.get("shard_backend") == "c":
+                    publish_driver(entry, driver, inputs, policy)
     args = (index, sha, scene, driver, out, head, env, started)
     reports = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        pack = pool.submit(measure, *args, True) if "pack" in scene else None
-        stock, failures = measure(*args, False)
+        pack = pool.submit(measure, *args, True, engine_mode) if "pack" in scene else None
+        stock, failures = measure(*args, False, engine_mode)
         if stock:
             reports[sha] = stock
         if pack:
@@ -353,6 +381,9 @@ def archive_baseline(root, baseline):
 
 def run(args):
     started = time.monotonic()
+    engine_mode = getattr(args, "engine_mode", "native")
+    if engine_mode not in VALID_ENGINE_MODES:
+        raise ValueError(f"unsupported engine_mode: {engine_mode!r}")
     root = args.panel.resolve().parent
     scenes, stamp = read_panel(args.panel)
     canonical = args.panel.resolve() == CANONICAL.resolve()
@@ -413,10 +444,20 @@ def run(args):
         if (not isinstance(base, dict) or base.get("panel_sha256") != stamp
                 or not isinstance(base.get("reports"), dict) or set(base["reports"]) != keys):
             raise ValueError("baseline and panel differ")
+        base_engine_mode = base.get("engine_mode", "native")
+        if base_engine_mode not in VALID_ENGINE_MODES:
+            raise Invalid("bad baseline engine_mode")
+        if base_engine_mode != engine_mode:
+            raise Invalid(f"baseline engine_mode {base_engine_mode!r} != {engine_mode!r}")
         for key, report in base["reports"].items():
             sha = key.split("+")[0]
-            validate(report, base["engine_sha"], sha, scenes[sha], key != sha)
-            if (not report["native_instructions"] or None in report["hd_picture_hashes"]
+            validate(report, base["engine_sha"], sha, scenes[sha], key != sha, engine_mode=engine_mode)
+            bad_native = (
+                (not report["native_instructions"])
+                if engine_mode == "native"
+                else (report["native_instructions"] != 0 or report["play_native_instructions"] != 0)
+            )
+            if (bad_native or None in report["hd_picture_hashes"]
                     or (key != sha and not report["pack_overrides"])):
                 raise Invalid("bad baseline")
     if sys.platform != "darwin":
@@ -442,13 +483,13 @@ def run(args):
     reports = {}
     with tempfile.TemporaryDirectory(dir=out) as temp:
         scratch = Path(temp)
-        binary = build(scratch)
-        identity = build_identity(binary, scratch / "host.jsonl") if policy else None
+        binary = build(scratch, engine_mode=engine_mode)
+        identity = build_identity(binary, scratch / "host.jsonl") if (policy and engine_mode == "native") else None
         cores = os.cpu_count() or 1
         workers = min(cores, len(scenes))
         per_scene = max(1, cores // workers)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            jobs = [pool.submit(play, i, sha, s, binary, scratch, out, head, per_scene, identity, policy)
+            jobs = [pool.submit(play, i, sha, s, binary, scratch, out, head, per_scene, identity, policy, engine_mode)
                     for i, (sha, s) in enumerate(scenes.items(), 1)]
             for i, job in enumerate(jobs, 1):
                 result, errors = job.result()
@@ -462,7 +503,7 @@ def run(args):
                     if key.endswith("+pack") and report["hd_picture_hashes"] == result[key.split("+")[0]]["hd_picture_hashes"]:
                         failures.append(f"{label} no visible pack change")
                     scene_pic_changed = False
-                    for kind in regressions(report, previous):
+                    for kind in regressions(report, previous, engine_mode=engine_mode):
                         failure = f"{label} {kind}"
                         failures.append(failure)
                         delta = severity(kind, report, previous)
@@ -497,8 +538,8 @@ def run(args):
     receipt_written = False
 
     def build_card(w_grants, h_grants, s_grants):
-        doc = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
-                   failures=failures, waivers=w_grants, limits=limits)
+        doc = dict(engine_sha=head, engine_mode=engine_mode, panel_sha256=stamp, reports=reports,
+                   seconds=round(time.monotonic()-started, 3), failures=failures, waivers=w_grants, limits=limits)
         if h_grants:
             doc["hd_picture_changes"] = h_grants
             doc["hd_picture_hashes"] = used_hd_hashes
@@ -511,8 +552,8 @@ def run(args):
         nonlocal card, receipt_written
         card = build_card(w_grants, h_grants, s_grants)
         path.write_text(json.dumps(card, indent=2))
-        receipt = dict(engine_sha=head, panel_sha256=stamp, card_sha256=digest(path), baseline_sha256=baseline_sha,
-                       run_id=run_id, failures=failures, exit=0, scenes=len(scenes),
+        receipt = dict(engine_sha=head, engine_mode=engine_mode, panel_sha256=stamp, card_sha256=digest(path),
+                       baseline_sha256=baseline_sha, run_id=run_id, failures=failures, exit=0, scenes=len(scenes),
                        packs=packs, waivers=w_grants, limits=limits)
         if h_grants:
             receipt["hd_picture_changes"] = h_grants
@@ -625,6 +666,7 @@ def run(args):
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "action": audit_meta["action"],
             "engine_sha": head,
+            "engine_mode": engine_mode,
             "on_origin_main": bool(on_origin_main),
             "bootstrap_override": bool(args.bootstrap),
             "previous_engine_sha": audit_meta["prev_engine_sha"],
@@ -648,6 +690,16 @@ def run(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--panel", type=Path, default=os.getenv("FN64_FLAGSHIP_PANEL", STATE / "panel.json"))
+    p.add_argument(
+        "--engine-mode",
+        choices=VALID_ENGINE_MODES,
+        default="native",
+        help=(
+            "execution mode ('native' builds per-ROM C drivers via fn64-discover; "
+            "'dynamic' runs standalone stamped fn64-k10-probe --flagship directly with zero per-ROM C builds "
+            "once tools/k10-probe exposes --flagship on run())"
+        ),
+    )
     p.add_argument("--write-baseline", action="store_true")
     p.add_argument("--advance", metavar="REASON",
                    help="advance an existing baseline from a clean commit already on origin/main (archives prior baseline)")

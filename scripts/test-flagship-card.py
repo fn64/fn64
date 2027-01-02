@@ -1217,6 +1217,146 @@ class Gate(unittest.TestCase):
         self.assertEqual([r["action"] for r in policy_audit], ["bootstrap", "advance"])
         self.assertTrue(all(self.policy.authentic(r) for r in policy_audit))
 
+    def test_build_dynamic_only_builds_k10_probe(self):
+        scratch = self.root / "build-dyn"
+        scratch.mkdir()
+        seen_cmds = []
+
+        def fake_run(cmd, stdout=None, **kwargs):
+            seen_cmds.append(cmd)
+            if "--k10" in cmd:
+                stdout.write((json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"name": "fn64-k10-probe"},
+                    "executable": "/tmp/fake-k10-probe",
+                }) + "\n").encode())
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(subprocess, "run", side_effect=fake_run):
+            binary = gate.build(scratch, engine_mode="dynamic")
+        self.assertEqual(binary, "/tmp/fake-k10-probe")
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--k10", seen_cmds[0])
+        self.assertFalse((scratch / "discover.jsonl").exists())
+
+    def test_dynamic_mode_runs_single_probe_without_aot_build_and_enforces_pins_and_receipts(self):
+        # Cross-mode check first: running --engine-mode dynamic against the existing native baseline
+        # MUST fail with exit 3 (Invalid).
+        self.assertEqual(self.invoke("--engine-mode", "dynamic"), 3)
+
+        # Fresh dynamic-mode panel + policy + dynamic baseline bootstrap.
+        dyn_dir = self.root / "dyn-panel"
+        dyn_dir.mkdir()
+        (dyn_dir / "private-input").write_bytes(b"fixture")
+        (dyn_dir / "pads").write_text(json.dumps([[1, 0, 0]] * 5))
+        s = dict(rom="private-input", script="pads", pins=[1, 2, 3, 4, 5])
+        scenes = {self.rom: dict(s, pack="private-input")}
+        for i in range(5):
+            path = dyn_dir / f"fixture-{i}"
+            path.write_text(str(i))
+            scenes[gate.digest(path)] = dict(s, rom=path.name)
+        dyn_panel = dyn_dir / "panel.json"
+        dyn_panel.write_text(json.dumps(dict(schema="fn64.flagship.v1", scenes=scenes)))
+        dyn_policy_dir = dyn_dir / "policy"
+        dyn_policy_dir.mkdir()
+        dyn_policy = train.FlagshipPolicy(dyn_policy_dir, dyn_dir, b"fixture")
+        dyn_receipt = dyn_dir / "receipt.json"
+        dyn_record = dict(
+            self.record,
+            engine_mode="dynamic",
+            native_instructions=0,
+            non_idle_native_share=0.0,
+            play_native_instructions=0,
+            play_native_share=0.0,
+        )
+        seen_cmds = []
+
+        def dyn_sim(cmd, **kwargs):
+            if cmd[0] == "git":
+                return REAL_SUBPROCESS_RUN(cmd, **kwargs)
+            seen_cmds.append(cmd)
+            self.assertNotEqual(cmd[1], "build-aot-probe", "dynamic mode must never run per-ROM AOT builds")
+            self.assertEqual(cmd[0], "k10-probe-bin")
+            self.assertEqual(cmd[1], "--flagship")
+            rec = dict(dyn_record, rom_sha256=gate.digest(cmd[2]))
+            if len(cmd) == 7:
+                rec.update(pack_overrides=1, hd_picture_hashes=["b" * 64] * 5)
+            cmd[5].write_text(json.dumps(rec))
+            cmd[5].with_suffix(".png").write_bytes(b"fixture")
+            return subprocess.CompletedProcess(cmd, self.status)
+
+        def invoke_dyn(*args):
+            with (patch.object(gate, "policy_for_checkout", side_effect=lambda: dyn_policy),
+                  patch.object(gate, "CANONICAL", dyn_panel),
+                  patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID="run", FN64_FLAGSHIP_PANEL=""),
+                  patch.object(sys, "platform", "darwin"),
+                  patch.object(gate, "build", return_value="k10-probe-bin") as build_mock,
+                  patch.object(gate, "build_identity", side_effect=AssertionError("dynamic mode should not hash native build_identity")),
+                  patch.object(subprocess, "check_output", side_effect=[self.head, b""]),
+                  patch.object(subprocess, "run", side_effect=dyn_sim),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                rc = gate.main(["--panel", str(dyn_panel), *args])
+            return rc, build_mock
+
+        rc_boot, build_mock = invoke_dyn("--engine-mode", "dynamic", "--write-baseline", "--bootstrap")
+        self.assertEqual(rc_boot, 0)
+        build_mock.assert_called_once()
+        self.assertEqual(build_mock.call_args.kwargs.get("engine_mode"), "dynamic")
+        self.assertEqual(len(seen_cmds), 7)  # 6 stock scenes + 1 pack scene, zero build-aot-probe
+        base_doc = json.loads((dyn_dir / "baseline.json").read_bytes())
+        self.assertEqual(base_doc["engine_mode"], "dynamic")
+
+        # Clean dynamic receipt passes valid_flagship with native_instructions == 0 / play_native_share == 0.
+        rc_ok, _ = invoke_dyn("--engine-mode", "dynamic", "--receipt", str(dyn_receipt))
+        self.assertEqual(rc_ok, 0)
+        card = json.loads(dyn_receipt.read_bytes())
+        self.assertEqual(card["engine_mode"], "dynamic")
+        self.assertTrue(train.valid_flagship(card, self.head, "run", dyn_policy))
+
+        # Running --engine-mode native against the dynamic baseline MUST fail with exit 3.
+        with (patch.object(gate, "policy_for_checkout", side_effect=lambda: dyn_policy),
+              patch.object(gate, "CANONICAL", dyn_panel),
+              patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID="run", FN64_FLAGSHIP_PANEL=""),
+              patch.object(sys, "platform", "darwin"),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(gate.main(["--panel", str(dyn_panel), "--engine-mode", "native"]), 3)
+
+        # Dynamic mode STILL fails loudly on every 1x/4x pin, HD/WS, switch, refusal, and host-cost regression.
+        for change in (
+            dict(pictures=["c" * 64] + dyn_record["pictures"][1:]),
+            dict(hd_picture_hashes=["d" * 64] * 5),
+            dict(hd_picture_hashes=[None] * 5),
+            dict(ws_fields=0),
+            dict(hd_fields=4),
+            dict(refusal_reasons={"draw": 1}),
+            dict(hd_sd_switches=1),
+            dict(instructions_per_field=102.01),
+        ):
+            with self.subTest(dyn_regression=change), patch.dict(dyn_record, change):
+                rc_reg, _ = invoke_dyn("--engine-mode", "dynamic")
+                self.assertEqual(rc_reg, 1)
+
+        # Non-zero native execution or wrong engine_mode in dynamic mode fails as Invalid (exit 3, unwaivable).
+        for bad in (
+            dict(native_instructions=10),
+            dict(play_native_instructions=5),
+            dict(play_native_share=0.1),
+            dict(engine_mode="native"),
+        ):
+            with self.subTest(dyn_invalid=bad), patch.dict(dyn_record, bad):
+                rc_inv, _ = invoke_dyn("--engine-mode", "dynamic", "--receipt", str(dyn_receipt), "--allow-regression", "999", "no")
+                self.assertEqual(rc_inv, 3)
+
+        # Signed --allow-simulation-picture-change works cleanly in dynamic mode too.
+        with patch.dict(dyn_record, pictures=["c" * 64] * 5, hd_picture_hashes=["d" * 64] * 5):
+            rc_sim, _ = invoke_dyn(
+                "--engine-mode", "dynamic", "--receipt", str(dyn_receipt),
+                "--allow-simulation-picture-change", "1526", "dynamic timing",
+            )
+            self.assertEqual(rc_sim, 0)
+            sim_card = json.loads(dyn_receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(sim_card, self.head, "run", dyn_policy))
+
 
 if __name__ == "__main__":
     unittest.main()
