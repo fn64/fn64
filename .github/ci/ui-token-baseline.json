@@ -7,7 +7,7 @@
       "raw_colors": 22
     },
     "crates/fn64-ui/src/controls/panel.rs": {
-      "sub_12pt_fonts": 6,
+      "sub_12pt_fonts": 4,
       "raw_colors": 9
     },
     "crates/fn64-ui/src/couch/controller_panel.rs": {
@@ -31,8 +31,8 @@
       "raw_colors": 16
     },
     "crates/fn64-ui/src/couch/home.rs": {
-      "sub_12pt_fonts": 81,
-      "raw_colors": 56
+      "sub_12pt_fonts": 71,
+      "raw_colors": 46
     },
     "crates/fn64-ui/src/couch/join_modal.rs": {
       "sub_12pt_fonts": 6,
@@ -51,8 +51,8 @@
       "raw_colors": 1
     },
     "crates/fn64-ui/src/couch/room.rs": {
-      "sub_12pt_fonts": 63,
-      "raw_colors": 56
+      "sub_12pt_fonts": 50,
+      "raw_colors": 49
     },
     "crates/fn64-ui/src/couch/save_cards.rs": {
       "sub_12pt_fonts": 38,

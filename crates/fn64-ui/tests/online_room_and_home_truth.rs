@@ -1006,7 +1006,7 @@ fn visit_rect_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::ep
 }
 
 fn has_focus_ring_enclosing(frame: &CouchFrame, pos: Pos2) -> bool {
-    const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
+    const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
     let mut found = false;
     for clipped in &frame.full_output.shapes {
         visit_rect_shapes(&clipped.shape, &mut |r| {
@@ -1022,7 +1022,7 @@ fn has_focus_ring_enclosing(frame: &CouchFrame, pos: Pos2) -> bool {
 }
 
 fn focus_ring_rects(frame: &CouchFrame) -> Vec<Rect> {
-    const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
+    const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
     let mut rects = Vec::new();
     for clipped in &frame.full_output.shapes {
         visit_rect_shapes(&clipped.shape, &mut |r| {
