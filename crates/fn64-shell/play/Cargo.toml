@@ -31,7 +31,7 @@ play-recording = ["runtime-rom"]
 field-costs = ["fn64-abi/field-costs", "fn64-render-wgpu/field-costs", "fn64-runtime/field-costs"]
 default = ["runtime-rom", "play-recording"]
 # Required: this library exists to boot a runtime ROM with native code.
-runtime-rom = []
+runtime-rom = ["dep:fn64-save-format"]
 motion-qualification = ["runtime-rom"]
 
 [build-dependencies]
@@ -45,6 +45,7 @@ fn64-timing-trace = { path = "../../fn64-timing-trace" }
 fn64-abi = { path = "../../fn64-abi" }
 fn64-boot-harness = { path = "../../fn64-boot-harness", default-features = false }
 fn64-rom-intake = { path = "../../fn64-rom-intake" }
+fn64-save-format = { path = "../../fn64-save-format", optional = true }
 fn64-session = { path = "../../fn64-session" }
 fn64-cpu-runtime = { path = "../../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
 fn64-app = { path = "../../fn64-app" }
