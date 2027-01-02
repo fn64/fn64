@@ -2350,13 +2350,13 @@ mod simulation_digest {
         use SimulationStateDigestError::*;
 
         let mut state = Encoding::default();
-        crate::si::with_committed_poll_gate(|gate| {
+        crate::si::with_committed_poll_gate(|gate, progress| {
             state.field(gate.session().as_bytes());
             state.field(&gate.ports());
             state.field(&gate.next_ordinal());
-            state.field(&ControllerPort::ALL.map(|port| gate.port_read_ordinal(port)));
-            state.field(&gate.last_committed());
-            state.field(&gate.committed_polls());
+            state.field(&progress.reads);
+            state.field(&progress.last);
+            state.field(&progress.count);
         })?;
         if ACTIVE_YIELDER.with(|active| active.get().is_some()) {
             return Err(UncommittedBoundary);

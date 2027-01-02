@@ -546,14 +546,18 @@ fn resume_key(ctx: &RecompContext, exit: BlockExit) -> Option<ExecutionKey> {
 ///
 /// Call between scheduling steps, on the emulation thread.
 pub fn blocker() -> Option<SaveBlocker> {
-    if let Some(blocker) = with_executor(|executor| executor.save_blocker()) {
-        return Some(blocker);
-    }
     if si::authoritative_controller_input_installed() {
         return Some(SaveBlocker::Unsupported("a netplay session is running"));
     }
     if si::held_controller_time_target().is_some() {
         return Some(SaveBlocker::Busy("the last step waited for controller input"));
+    }
+    parked_blocker()
+}
+
+fn parked_blocker() -> Option<SaveBlocker> {
+    if let Some(blocker) = with_executor(|executor| executor.save_blocker()) {
+        return Some(blocker);
     }
     if let Some(reason) = crate::extension::save_blocker_reason() {
         return Some(SaveBlocker::Busy(reason));
@@ -766,7 +770,7 @@ impl LoadableState {
             return Err(blocker.into());
         }
         self.check_session()?;
-        check_state(&self.0)
+        check_state(&self.0, &self.0.rdram.0)
     }
 
     /// The controllers must hold the accessories the state was made with, and
@@ -833,17 +837,21 @@ impl LoadableState {
         }
         self.check_session()?;
         apply(self.0)?;
-        #[cfg(feature = "dynamic-mapped-runtime")]
-        crate::recompiled::invalidate_observed_code_active_cache();
-        task_dispatch::rdp_cost_shadow::save_state_loaded();
-        drop(vi::take_presented_source_field());
-        drop(vi::take_presented_post_vi_field());
+        invalidate_presentation();
         if let Some(prep) = prepared {
             crate::extension::publish_prepared_restore(prep);
         }
         restart_audio();
         Ok(())
     }
+}
+
+fn invalidate_presentation() {
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    crate::recompiled::invalidate_observed_code_active_cache();
+    task_dispatch::rdp_cost_shadow::save_state_loaded();
+    drop(vi::take_presented_source_field());
+    drop(vi::take_presented_post_vi_field());
 }
 
 /// The cartridge save and the port 1 Controller Pak image as the session holds
@@ -898,25 +906,38 @@ fn live_clock() -> StateBytes {
 }
 
 fn read_session(detached: bool) -> Result<SessionState, SaveStateError> {
-    if let Some(blocker) = blocker() {
+    // A direct capture reports an unfinished CPU turn first, even when the
+    // manual save UI is disabled for the entire netplay session.
+    if let Some(blocker) = with_executor(|executor| executor.save_blocker()).or_else(blocker) {
         return Err(blocker.into());
     }
+    let mut copy = detached.then(|| vec![0; DEFAULT_RDRAM_SIZE]);
+    let mut state = read_parked(copy.as_deref_mut())?;
+    if let Some(copy) = copy {
+        state.rdram = StateBytes(copy);
+    }
+    Ok(state)
+}
+
+// With a detached destination the large image stays in the caller's allocation.
+fn read_parked(copy: Option<&mut [u8]>) -> Result<SessionState, SaveStateError> {
     let host = with_host(|host| SavedHost::capture(host))?;
     let rsp_phase =
         save_lle_poll().map_err(|()| SaveStateError::Busy("the RSP holds an RDP submission"))?;
     // SAFETY: no guest runs until this returns; see `live_rdram`.
     let live = unsafe { live_rdram() };
-    // Detached readback relies on clean_frame_blocker rejecting unresolved GPU
-    // targets. Resolving them only into the copy would leave live RDRAM stale.
-    let mut copy = detached.then(|| live.to_vec());
+    // Both detached callers reject unresolved targets before this copy.
+    let detached = copy.is_some();
     let renderer = task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| {
-        let Some(backend) = backend else { return Ok(None) };
-        if let Some(image) = &mut copy {
+        if let Some(image) = copy {
+            image.copy_from_slice(live);
+            let Some(backend) = backend else { return Ok(None) };
             return backend
                 .backend_mut("save state")
                 .save_renderer_state(image)
                 .map(|state| Some(StateBytes(state)));
         }
+        let Some(backend) = backend else { return Ok(None) };
         recompiled::track_rdp_renderer_mutation(live, |rdram| {
             backend.backend_mut("save state").save_renderer_state(rdram)
         })
@@ -948,15 +969,15 @@ fn read_session(detached: bool) -> Result<SessionState, SaveStateError> {
         },
         mmio: ai::MMIO.with_borrow(Clone::clone),
         renderer,
-        rdram: StateBytes(copy.unwrap_or_else(|| live.to_vec())),
+        rdram: StateBytes(if detached { Vec::new() } else { live.to_vec() }),
     })
 }
 
 /// Whether `state` can belong to this session. Reads only. The renderer may
 /// still be at work, so this compares the format of its part and leaves the
 /// contents to [`apply`].
-fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
-    let SessionState { runner, executor, fabric, renderer, rdram, .. } = state;
+fn check_state(state: &SessionState, rdram: &[u8]) -> Result<(), SaveStateError> {
+    let SessionState { runner, executor, fabric, renderer, .. } = state;
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
     if runner.clock != live_clock() {
         return refuse("another CPU clock made it");
@@ -979,7 +1000,7 @@ fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
     if !RecompContext::accepts_evidence_snapshot_v1(&runner.cpu.0) {
         return refuse("the CPU registers are impossible");
     }
-    if rdram.0.len() != DEFAULT_RDRAM_SIZE {
+    if rdram.len() != DEFAULT_RDRAM_SIZE {
         return refuse("RDRAM has another size");
     }
     if !executor.is_possible() {
@@ -1001,8 +1022,13 @@ fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
 }
 
 /// Every check that can fail runs before the first owner changes.
-fn apply(state: SessionState) -> Result<(), SaveStateError> {
-    check_state(&state)?;
+fn apply(mut state: SessionState) -> Result<(), SaveStateError> {
+    let rdram = StateBytes(std::mem::take(&mut state.rdram.0));
+    apply_parked(state, &rdram)
+}
+
+fn apply_parked(state: SessionState, rdram: &StateBytes) -> Result<(), SaveStateError> {
+    check_state(&state, &rdram.0)?;
     let SessionState {
         runner,
         executor,
@@ -1012,7 +1038,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
         rdp_work,
         mmio,
         renderer,
-        rdram,
+        rdram: _,
     } = state;
     let icache_tags = runner.icache_tags.try_into().expect("counted by check_state");
     task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| match (backend, &renderer) {
@@ -1109,5 +1135,264 @@ mod tests {
             "the encoding of a saved type changed. Raise FORMAT_VERSION and append the new pair. \
              The encoding is now:\n{shape}"
         );
+    }
+}
+
+/// In-process only. The session adapter owns the concrete renderer and
+/// supplies its actual readback policy before erasing the backend type.
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[doc(hidden)]
+pub mod rollback {
+    use super::*;
+    use fn64_runtime::{
+        ControllerInputSource, ControllerPollOrdinal, ControllerPortSet, InputBundle,
+        InputPollRequest, InputSourceError, NetplaySessionId,
+    };
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy)]
+    pub enum Readback {
+        MaterializeHostDigest,
+        DeferredGpuResident,
+    }
+
+    impl Readback {
+        pub fn blocker(self) -> Option<SaveBlocker> {
+            match self {
+                Self::MaterializeHostDigest => None,
+                Self::DeferredGpuResident => Some(SaveBlocker::Unsupported(
+                    "rollback requires MaterializeHostDigest",
+                )),
+            }
+        }
+    }
+
+    fn catalog_blocker() -> Option<SaveBlocker> {
+        let catalog = with_host(|host| {
+            host.canonical_recompiled_program.is_some() && host.owned_runtime_rdram.is_some()
+        });
+        if !catalog
+            || !with_executor(|exec| exec.quiet_snapshot().guest_kernel)
+            || primary_cache::exact()
+        {
+            return Some(SaveBlocker::Unsupported(
+                "rollback requires a dynamic GuestKernel catalog",
+            ));
+        }
+        None
+    }
+
+    // Admission can consume exactly one logged bundle. A second poll must
+    // stop in SI even when both transactions occur within a single field.
+    #[derive(Clone)]
+    struct Feed(Rc<Cell<Option<InputBundle>>>);
+
+    impl ControllerInputSource for Feed {
+        fn take_for_poll(
+            &mut self,
+            request: InputPollRequest,
+        ) -> Result<InputBundle, InputSourceError> {
+            self.0.take().ok_or(InputSourceError::Missing {
+                ordinal: request.poll_ordinal,
+            })
+        }
+    }
+
+    /// Installed only by the dynamic boot adapter, which owns an in-memory
+    /// save device and the unpublished AI journal throughout this guard.
+    pub struct Machine {
+        input: AuthoritativeControllerInput,
+        feed: Feed,
+        session: NetplaySessionId,
+        ports: ControllerPortSet,
+        scratch: Vec<u8>,
+    }
+
+    /// Opaque allocation identity for measuring ring reuse independently of
+    /// transient storage returned by the runtime and renderer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Storage {
+        ram: *const u8,
+        owners: *const u8,
+        scratch: *const u8,
+        reserved: usize,
+    }
+
+    struct Saved {
+        feed: Feed,
+        poll: si::PollCheckpoint,
+        exit: BlockExit,
+        len: usize,
+    }
+
+    pub struct Checkpoint {
+        rdram: StateBytes,
+        owners: Box<[u8]>,
+        saved: Option<Saved>,
+    }
+
+    impl Checkpoint {
+        pub fn new(owner_bytes: usize) -> Self {
+            Self {
+                rdram: StateBytes(vec![0; DEFAULT_RDRAM_SIZE]),
+                owners: vec![0; owner_bytes].into_boxed_slice(),
+                saved: None,
+            }
+        }
+
+        pub fn payload_bytes(&self) -> Option<usize> {
+            self.saved.as_ref().map(|saved| {
+                DEFAULT_RDRAM_SIZE
+                    + saved.len
+                    + size_of::<si::PollCheckpoint>()
+                    + size_of::<BlockExit>()
+            })
+        }
+
+        pub fn reserved_bytes(&self) -> usize {
+            size_of::<Self>() + self.rdram.0.capacity() + self.owners.len()
+        }
+    }
+
+    impl Machine {
+        pub fn install(
+            readback: Readback,
+            session: NetplaySessionId,
+            ports: ControllerPortSet,
+            first: ControllerPollOrdinal,
+            owner_bytes: usize,
+        ) -> Result<Self, SaveStateError> {
+            if let Some(reason) = readback.blocker().or_else(catalog_blocker) {
+                return Err(reason.into());
+            }
+            let feed = Feed(Rc::new(Cell::new(None)));
+            let input = AuthoritativeControllerInput::install(
+                Box::new(feed.clone()),
+                session,
+                ports,
+                first,
+            )
+            .map_err(|_| SaveStateError::Incompatible("cannot install rollback input"))?;
+            Ok(Self {
+                input,
+                feed,
+                session,
+                ports,
+                scratch: Vec::with_capacity(owner_bytes),
+            })
+        }
+
+        pub fn storage(&self, slot: &Checkpoint) -> Storage {
+            Storage {
+                ram: slot.rdram.0.as_ptr(),
+                owners: slot.owners.as_ptr(),
+                scratch: self.scratch.as_ptr(),
+                reserved: slot.reserved_bytes() + self.scratch.capacity(),
+            }
+        }
+
+        fn blocker(&self) -> Option<SaveBlocker> {
+            if self.feed.0.get().is_some() || open_step().is_some() {
+                return Some(SaveBlocker::Busy("a rollback step is open"));
+            }
+            if crate::extension::has_installed_extension()
+                || crate::memory_rules::has_active_rules()
+            {
+                return Some(SaveBlocker::Unsupported(
+                    "rollback cannot rewind extensions or memory rules",
+                ));
+            }
+            if let Some(reason) = diagnostics_blocker().or_else(parked_blocker) {
+                return Some(reason);
+            }
+            task_dispatch::RENDER_BACKEND.with_borrow(|slot| {
+                let Some(backend) = slot.as_ref() else {
+                    return Some(SaveBlocker::Unsupported("no rollback renderer"));
+                };
+                if backend.state_format().is_none() {
+                    return Some(SaveBlocker::Unsupported(
+                        "renderer cannot checkpoint RDP state",
+                    ));
+                }
+                if !backend
+                    .try_save_coherence_snapshot()
+                    .is_some_and(|s| s.is_strictly_coherent())
+                    || task_dispatch::has_gpu_resident_ranges()
+                {
+                    return Some(SaveBlocker::Busy(
+                        "the renderer has unresolved targets or publications",
+                    ));
+                }
+                None
+            })
+        }
+
+        fn eligible(&self) -> Result<si::PollCheckpoint, SaveStateError> {
+            let poll = self.input.checkpoint()?;
+            if let Some(reason) = self.blocker() {
+                return Err(reason.into());
+            }
+            Ok(poll)
+        }
+
+        pub fn capture(&mut self, slot: &mut Checkpoint) -> Result<(), SaveStateError> {
+            let poll = self.eligible()?;
+            slot.saved = None;
+            let state = read_parked(Some(&mut slot.rdram.0))?;
+            if state
+                .renderer
+                .as_ref()
+                .is_some_and(|gpu| gpu.0.len() > self.scratch.capacity())
+            {
+                return Err(SaveStateError::Busy(
+                    "the renderer exceeds the checkpoint budget",
+                ));
+            }
+            self.scratch.clear();
+            state.encode(&mut self.scratch);
+            let len = self.scratch.len();
+            let out = slot.owners.get_mut(..len).ok_or(SaveStateError::Busy(
+                "the checkpoint exceeds the owner budget",
+            ))?;
+            out.copy_from_slice(&self.scratch);
+            let exit = with_parked(|_, exit| *exit).expect("checked parked runner");
+            slot.saved = Some(Saved {
+                feed: self.feed.clone(),
+                poll,
+                exit,
+                len,
+            });
+            Ok(())
+        }
+
+        pub fn restore(&self, slot: &Checkpoint) -> Result<ControllerPollOrdinal, SaveStateError> {
+            let Some(saved) = &slot.saved else {
+                return Err(SaveStateError::Incompatible("empty rollback checkpoint"));
+            };
+            if !Rc::ptr_eq(&saved.feed.0, &self.feed.0) {
+                return Err(SaveStateError::Incompatible("another rollback session"));
+            }
+            self.eligible()?;
+            let state = LoadableState(decode_state(&slot.owners[..saved.len])?);
+            state.check_session()?;
+            apply_parked(state.0, &slot.rdram)?;
+            // Unlike a file load this is the very same catalog and bank.
+            with_parked(|_, exit| *exit = saved.exit).expect("checked parked runner");
+            self.input.rewind(saved.poll, Box::new(self.feed.clone()));
+            invalidate_presentation();
+            Ok(saved.poll.next)
+        }
+
+        pub fn supply(&self, bundle: InputBundle) -> Result<(), SaveStateError> {
+            if bundle.session() != self.session
+                || bundle.ports() != self.ports
+                || bundle.poll_ordinal() != self.input.checkpoint()?.next
+                || self.feed.0.get().is_some()
+            {
+                return Err(SaveStateError::Incompatible("unexpected rollback input"));
+            }
+            self.feed.0.set(Some(bundle));
+            Ok(())
+        }
     }
 }

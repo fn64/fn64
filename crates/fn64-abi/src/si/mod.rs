@@ -1504,12 +1504,11 @@ impl Drop for ControllerReadOverride {
 }
 
 struct AuthoritativePollState {
+    prefix: PollProgress,
     polls: fn64_runtime::AuthoritativeControllerPolls,
-    /// Typed reason the last device advance stopped at a poll, until a later
-    /// admission of that poll succeeds.
+    /// Why the last advance stopped, until the same poll succeeds.
     wait: Option<fn64_runtime::ControllerInputWait>,
-    /// Set by the SI-turn gate for the device advance in progress and consumed
-    /// by the central time commit.
+    /// Set by SI for the current advance and consumed by the central time commit.
     gate_hold: Option<fn64_runtime::ControllerInputWait>,
     /// True after `advance_virtual_time` stepped one HLE render chunk and then
     /// stopped on a controller input wait; consumed on the succeeding retry so
@@ -1582,6 +1581,7 @@ impl AuthoritativeControllerInput {
                 return Err(AuthoritativeInputInstallError::AlreadyInstalled);
             }
             *state = Some(AuthoritativePollState {
+                prefix: PollProgress::default(),
                 polls,
                 wait: None,
                 gate_hold: None,
@@ -1659,7 +1659,7 @@ pub fn authoritative_controller_poll_ordinal() -> Option<fn64_runtime::Controlle
 
 /// Evidence for the most recently committed authoritative poll.
 pub fn last_committed_controller_poll() -> Option<fn64_runtime::CommittedControllerPoll> {
-    with_authoritative_polls(|state| state.polls.last_committed()).flatten()
+    with_authoritative_polls(|state| state.progress().last).flatten()
 }
 
 /// The terminal protocol error that poisoned the authoritative source, if any.
@@ -2561,32 +2561,117 @@ pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompCont
     })
 }
 
+// A restored runtime gate starts an empty suffix at the saved global ordinal.
+// Keep the prefix so per-port counts and digest evidence stay absolute.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PollProgress {
+    pub reads: [fn64_runtime::ControllerReadOrdinal; 4],
+    pub last: Option<fn64_runtime::CommittedControllerPoll>,
+    pub count: u64,
+}
+
+impl AuthoritativePollState {
+    fn progress(&self) -> PollProgress {
+        use fn64_runtime::{ControllerPort, ControllerReadOrdinal};
+        let absolute = |port: ControllerPort, ordinal: ControllerReadOrdinal| {
+            ControllerReadOrdinal::new(self.prefix.reads[port.index()].get() + ordinal.get())
+        };
+        let last = self.polls.last_committed().map(|mut poll| {
+            poll.port_read_ordinals = ControllerPort::ALL
+                .map(|port| absolute(port, poll.port_read_ordinals[port.index()]));
+            poll
+        });
+        PollProgress {
+            reads: ControllerPort::ALL
+                .map(|port| absolute(port, self.polls.port_read_ordinal(port))),
+            last: last.or(self.prefix.last),
+            count: self.prefix.count + self.polls.committed_polls(),
+        }
+    }
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[derive(Clone, Copy)]
+pub(crate) struct PollCheckpoint {
+    pub next: fn64_runtime::ControllerPollOrdinal,
+    progress: PollProgress,
+    wait: Option<fn64_runtime::ControllerInputWait>,
+    target: Option<u64>,
+    hle_stepped_before_wait: bool,
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+impl AuthoritativeControllerInput {
+    pub(crate) fn checkpoint(&self) -> Result<PollCheckpoint, save_state::SaveStateError> {
+        use save_state::SaveStateError;
+        if SESSION_EPOCH.get() != self.session_epoch {
+            return Err(SaveStateError::Incompatible("the rollback session ended"));
+        }
+        with_authoritative_polls(|state| {
+            if state.polls.failure().is_some() {
+                return Err(SaveStateError::Incompatible("the input source failed"));
+            }
+            if state.polls.is_latched() || state.gate_hold.is_some() {
+                return Err(SaveStateError::Busy("an SI poll is being committed"));
+            }
+            Ok(PollCheckpoint {
+                next: state.polls.next_ordinal(),
+                progress: state.progress(),
+                wait: state.wait,
+                target: held_controller_time_target(),
+                hle_stepped_before_wait: state.hle_stepped_before_wait,
+            })
+        })
+        .ok_or(SaveStateError::Incompatible("no authoritative input gate"))?
+    }
+
+    pub(crate) fn rewind(
+        &self,
+        saved: PollCheckpoint,
+        source: Box<dyn fn64_runtime::ControllerInputSource>,
+    ) {
+        AUTHORITATIVE_POLLS.with_borrow_mut(|slot| {
+            // host-invariant: the live input guard preflighted this same gate without yielding.
+            let state = slot.as_mut().expect("checked authoritative input gate");
+            state.polls = fn64_runtime::AuthoritativeControllerPolls::new(
+                source,
+                state.polls.session(),
+                state.polls.ports(),
+                saved.next,
+            )
+            // host-invariant: the installed gate already validated its fixed port set.
+            .expect("installed gate has at least one seat");
+            state.prefix = saved.progress;
+            state.wait = saved.wait;
+            state.gate_hold = None;
+            state.hle_stepped_before_wait = saved.hle_stepped_before_wait;
+            HELD_TIME_TARGET.set(saved.target);
+        });
+    }
+}
+
 pub(crate) fn with_committed_poll_gate<R>(
-    read: impl FnOnce(&fn64_runtime::AuthoritativeControllerPolls) -> R,
+    read: impl FnOnce(&fn64_runtime::AuthoritativeControllerPolls, PollProgress) -> R,
 ) -> Result<R, crate::SimulationStateDigestError> {
     use crate::SimulationStateDigestError::*;
     AUTHORITATIVE_POLLS.with(|cell| {
         let state = cell.try_borrow().map_err(|_| UncommittedBoundary)?;
-        let AuthoritativePollState {
-            polls,
-            wait,
-            gate_hold,
-            hle_stepped_before_wait,
-        } = state.as_ref().ok_or(NoAuthoritativeInput)?;
+        let state = state.as_ref().ok_or(NoAuthoritativeInput)?;
+        let polls = &state.polls;
         if let Some(error) = polls.failure() {
             return Err(InputFailed(error));
         }
-        if let Some(wait) = wait {
-            return Err(Waiting(*wait));
+        if let Some(wait) = state.wait {
+            return Err(Waiting(wait));
         }
         if polls.is_latched()
             || held_controller_time_target().is_some()
-            || gate_hold.is_some()
-            || *hle_stepped_before_wait
+            || state.gate_hold.is_some()
+            || state.hle_stepped_before_wait
         {
             return Err(UncommittedBoundary);
         }
-        Ok(read(polls))
+        Ok(read(polls, state.progress()))
     })
 }
 

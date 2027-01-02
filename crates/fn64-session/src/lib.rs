@@ -23,6 +23,7 @@ mod context;
 mod discover;
 mod elf_boot;
 pub mod headless;
+pub mod rollback;
 mod observed;
 pub mod save_convert;
 pub mod save_states;

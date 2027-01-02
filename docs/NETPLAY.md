@@ -1156,16 +1156,76 @@ The recording retains authoritative complete bundles. UDP captures retain
 peer contributions and transport events such as retries. The host can compare
 successful polls against a recording independently of packet arrival order.
 
-## Why this is not rollback
+## Live lockstep and experimental rollback
 
-Delayed lockstep waits for authoritative future inputs. It does not rewind.
-As described in the [design](DESIGN.md), a saved program counter can lie
-inside a recompiled function. Whole-function execution exposes only entry
-points, so it cannot resume an arbitrary native coroutine at that instruction.
+**Online rooms still use delayed lockstep.** PR 1 of #1502 adds the socket-free
+`fn64_session::rollback` engine. PR 2 owns the wire protocol and live prediction.
+The shell, delay negotiation and packet format are unchanged.
 
-Rollback would require resuming at arbitrary instructions and restoring
-every runnable or suspended thread and every device that affects future
-state. The input queue provides neither prediction nor resynchronization.
+### Checkpoint boundary
+
+As described in the [design](DESIGN.md), the GuestKernel catalog can park
+at a resumable block boundary. A whole-function native coroutine cannot
+resume from an arbitrary instruction. `Rollback::start` boots the dynamic
+GuestKernel catalog with in-memory media and checks the concrete wgpu
+backend for `MaterializeHostDigest` before installing it. It refuses
+`DeferredGpuResident`. Manual saves still report
+`Unsupported("a netplay session is running")` throughout authoritative play.
+
+The internal ABI guard reuses the parked machine owners behind the
+[v26 save format](SAVE-FORMAT.md). No save file is written or loaded.
+Each slot holds a detached 8 MiB RDRAM copy, up to 4 MiB of encoded owners
+(CPU, executor, devices, DMA, RSP, RDP and media), the exact catalog exit,
+SI poll and port ordinals, last commit, wait and held time target. The
+coordinator records the input cursor, VI age and pending audio cut. Restore
+invalidates abandoned renderer contents and both pending VI deliveries.
+An open step, unresolved GPU work or a checkpoint over budget prevents
+prediction. The caller can submit authority at the same held poll and retry.
+
+### Prediction and publication
+
+The ring retains four poll positions. Each missing seat repeats its previous
+pad. An unseeded seat waits. The oldest outstanding prediction stops the pump
+after two guest VI fields even when no new poll occurs. A stale correction
+returns `Horizon`. A disagreement rewinds the earliest affected poll, drops
+the unpublished suffix and replays the seat log to the prior boundary.
+Transport acknowledgments only increase and stay outside checkpoints.
+Replay has no input sampler, socket, file store or audio device.
+
+`drain_confirmed` releases each contiguous confirmed poll once, including
+its digest, guest AI events and PCM, motor transitions and changed cartridge
+and port-one Pak images. Each pending audio batch holds at most 1,024 events
+and 131,072 signed 16-bit samples. Overflow stops the pump. Device padding,
+playback scheduling and the live audio reserve remain outside this proof.
+
+### Synthetic evidence
+
+`rollback_determinism_matrix` runs a synthetic GuestKernel program whose
+Joybus response affects AI, RDP, rumble and EEPROM. Capture alone, a failed
+capture, and one- and two-field corrections each matched the uncaptured
+baseline across nine ordered poll digests, 12,288 PCM samples, six post-VI
+images, eight motor changes and eight save changes. An uncorrected wrong
+pad changed all five outputs.
+
+Run the release measurement with
+`FN64_ROLLBACK_TIMINGS=1 scripts/pipeline-slot.sh cargo test --release --locked -p fn64-session --lib rollback_ring_reuses_storage_and_measures_replay -- --nocapture`.
+After four warmup polls on Studio (Apple M5 Max, macOS 27.2.1), 128 of 128
+synthetic SI waits qualified.
+Each payload measured 8,726,518 bytes with 12,583,272 bytes reserved per
+checkpoint. The four slots and shared 4 MiB encoding scratch retained their
+addresses and capacities. The runtime and renderer still allocate temporary
+snapshots and decoded state. This test measures ring reuse only.
+
+| Release time in ms | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| Capture | 0.188 | 0.215 | 0.223 | 0.227 |
+| Restore | 0.383 | 0.405 | 0.447 | 0.489 |
+| Replay from one SI wait to the next, including digest | 6.674 | 6.707 | 6.767 | 6.863 |
+| Digest alone | 0.209 | 0.218 | 0.225 | 0.227 |
+
+Two replay fields plus a live field in 16.67 ms with 2 ms overhead allow
+4.89 ms per field on average. Even the synthetic median exceeded that budget.
+This run establishes neither deadline recovery nor live checkpoint availability.
 
 ## Staged path
 
