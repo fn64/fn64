@@ -40,6 +40,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -61,6 +62,7 @@ LAND_TIMEOUT_S = 6 * 3600
 FETCH_TIMEOUT_S = 300
 KILL_GRACE_S = 30
 NOSTEP_LIMIT = 3  # consecutive no-step gates on one head before the loud "cannot start" notice
+ALERT_COMMITS = 3
 TIMED_OUT = 124
 HERE = Path(__file__).resolve().parent
 SELF = "scripts/main-watch.py"
@@ -151,6 +153,10 @@ class GateKilled(Exception):
     """The gate was stopped by a signal from outside: not a verdict on the head."""
 
 
+class BuildPreflight(Exception):
+    """The watcher cannot safely prepare its own checkout or Cargo target."""
+
+
 class GateNoStep(Exception):
     """The gate failed before it ran any step (a checkout, PATH or disk that was not ready):
     nothing was tested, so it is not a verdict on the head either."""
@@ -161,6 +167,8 @@ class Watch:
         self.cwd = Path(cwd)
         self.common = (self.cwd / git("rev-parse", "--git-common-dir", cwd=cwd)).resolve()
         self.root = self.common / "fn64-main-watch"
+        if self.root.is_symlink():
+            raise RuntimeError(f"refusing redirected watcher state: {self.root}")
         self.root.mkdir(parents=True, exist_ok=True)
         # Its own basename: pipeline-build-root.sh keys the cargo target dir by it, and the train
         # worktree is already ".../worktree".
@@ -254,6 +262,37 @@ class Watch:
         log(f"{kind.upper()}: {summary}")
         return rec
 
+    def alert(self, step: str, commits: list[str]):
+        head = commits[-1]
+        key = f"{step}:{head}"
+        alerts = self.root / "alerts.jsonl"
+        if any(r.get("alert_key") == key for r in read_jsonl(alerts)):
+            return
+        rec = self.notify("alert", f"{step} failed on {ALERT_COMMITS} consecutive main heads through {head[:12]}",
+                          head=head, step=step, commits=commits, alert_key=key)
+        append_jsonl(alerts, rec)
+        hook = os.environ.get("FN64_MAIN_WATCH_ALERT_CMD", "").strip()
+        if hook:
+            try:
+                subprocess.run(shlex.split(hook), input=json.dumps(rec) + "\n", text=True,
+                               cwd=self.root, timeout=15, check=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as err:
+                self.notify("alert-hook-failed", f"alert delivery failed ({type(err).__name__})", head=head, step=step)
+
+    def record_failures(self, st: dict, head: str, steps: list[str]):
+        """Count failed full gates, never individual replay or bisection probes."""
+        previous = st.get("failures", {})
+        current = {}
+        for step in sorted(set(steps)):
+            commits = previous.get(step, [])[:]
+            if head not in commits:
+                commits.append(head)
+                if len(commits) == ALERT_COMMITS:
+                    self.alert(step, commits)
+            current[step] = commits
+        st["failures"] = current
+        self.save(st)
+
     # -- git and processes ------------------------------------------------------------
 
     def fetch_main(self):
@@ -264,11 +303,28 @@ class Watch:
         left = self.squatters()
         if left:  # a timed-out step's descendant that outlived its group kill
             raise RuntimeError(f"processes {left} still run in {self.wt}; not resetting it under them")
+        if self.root.is_symlink() or self.wt.is_symlink() or (self.wt / ".git").is_symlink():
+            raise BuildPreflight(f"refusing redirected checkout {self.wt}")
         if not (self.wt / ".git").exists():
             git("worktree", "add", "-q", "--force", "--detach", str(self.wt), rev, cwd=self.cwd)
+        self.verify_checkout()
         git("checkout", "-q", "--detach", "--force", rev, cwd=self.wt)
         git("reset", "-q", "--hard", rev, cwd=self.wt)
-        git("clean", "-q", "-fd", cwd=self.wt)
+        keep = ["-e", "/target"]
+        target = self.target()
+        if target.parent == self.wt and target.name != "target":
+            keep += ["-e", "/" + target.name]
+        git("clean", "-q", "-fd", *keep, cwd=self.wt)
+
+    def verify_checkout(self):
+        # A copied .git file can point at another checkout's index. Check the backlink
+        # before any destructive git command, including during bisection.
+        admin = Path(git("rev-parse", "--absolute-git-dir", cwd=self.wt)).resolve()
+        if admin.parent != self.common / "worktrees" or self.wt.resolve() != self.wt:
+            raise BuildPreflight(f"not the watcher's linked worktree: {self.wt}")
+        backlink = Path((admin / "gitdir").read_text().strip())
+        if (admin / backlink).resolve() != self.wt / ".git":
+            raise BuildPreflight(f"not the watcher's linked worktree: {self.wt}")
 
     def run(self, cmd, timeout, **kw):
         """Run CMD in its own process group holding the watcher lock; on timeout kill the
@@ -295,14 +351,78 @@ class Watch:
 
     # -- gate and bisect --------------------------------------------------------------
 
+    def target(self) -> Path:
+        return self.wt / (os.getenv("CARGO_TARGET_DIR") or os.getenv("CARGO_BUILD_TARGET_DIR") or "target")
+
+    def check_dirs(self):
+        for path in (self.wt, self.target()):
+            if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+                raise BuildPreflight(f"missing or unwritable directory: {path}")
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".main-watch-"):
+                pass
+
+    def repair_target(self):
+        target = self.target()
+        if target.exists():
+            return  # never chmod, replace or remove existing contents
+        local = self.wt / "target"
+        if target.parent == self.wt:
+            if git("ls-files", "--", target.name, cwd=self.wt):
+                raise BuildPreflight("refusing to repair a tracked target")
+            if target != local:
+                target.mkdir()
+                return
+        root = self.wt / (os.getenv("FN64_BUILD_ROOT") or "/Volumes/External/fn64-builds")
+        if root.is_dir():
+            # Use the slot wrapper's physical-path key, never mkdir at readlink()'s destination.
+            helper = HERE / "pipeline-build-root.sh"
+            key = subprocess.check_output(["bash", "-c", 'source "$1" && fn64_build_root_key "$2"',
+                                           "_", str(helper), str(self.wt)], text=True).strip()
+            owned = root.resolve() / "targets" / key / "target"
+            if target not in (local, owned):
+                return
+            if any(p.is_symlink() for p in (owned.parent.parent, owned.parent, owned)):
+                raise BuildPreflight(f"redirected build root: {owned}")
+            owned.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                return
+            if target.is_symlink():
+                target.unlink()  # only the dangling link in our verified checkout
+            target.symlink_to(owned)
+        elif target == local and not target.is_symlink():
+            target.mkdir()
+
     def run_gate(self, head):
-        """(passed, failing step records in order, log path)."""
-        self.checkout(head)
+        """Retry this exact head once if the checkout or build directory needs repair."""
+        try:
+            for attempt in range(2):
+                missing = not (self.wt / ".git").exists()
+                self.checkout(head)
+                try:
+                    if missing:
+                        raise BuildPreflight("recreated missing watcher checkout")
+                    self.check_dirs()
+                    return self.gate_attempt(head, attempt)
+                except BuildPreflight as err:
+                    if attempt or self.squatters():
+                        raise
+                    if not (self.wt / ".git").exists():
+                        self.checkout(head)
+                    self.verify_checkout()
+                    self.repair_target()
+                    self.check_dirs()
+                    self.notify("repair", f"{err}; repaired, retrying {head[:12]} once", head=head)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+            raise BuildPreflight(str(err)) from err
+
+    def gate_attempt(self, head, attempt):
         if self.timings is None:
             self.timings = gate_timings_file(self.common)
         self.timings.parent.mkdir(parents=True, exist_ok=True)
         self.timings.write_text("")
         out = self.root / f"gate-{head[:12]}.log"
+        if attempt and out.exists():
+            out.replace(out.with_suffix(".first.log"))
         env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings), FN64_GATE_CLASS="watch",
                    FN64_MAIN_WATCH="1", PM_SLOT_CLASS="ci")
         env.pop("FN64_FLAGSHIP_PANEL", None)
@@ -316,6 +436,8 @@ class Watch:
         # direct kill) with no step recording a failure: an outside stop, not a red head.
         if rc < 0 or (rc > 128 and not failed):
             raise GateKilled(f"the gate on {head[:12]} was stopped by a signal (exit {rc}); see {out}")
+        if rc != 0:
+            self.check_dirs()  # a vanished build directory is never a reason to revert
         if rc != 0 and not steps:
             raise GateNoStep(f"the gate on {head[:12]} exited {rc} before running any step; see {out}")
         return rc == 0, failed, str(out)
@@ -409,6 +531,12 @@ class Watch:
         else:
             try:
                 ok, failed, out = self.run_gate(head)
+            except BuildPreflight as err:
+                previous = st.get("failures", {}).get("build-preflight", [])
+                self.record_failures(st, head, ["build-preflight"])
+                if head not in previous:
+                    self.notify("preflight-failed", f"{head[:12]} cannot build: {err}", head=head)
+                return "preflight"
             except GateKilled as err:
                 # Not checked, not a pass: the next pass gates this head again.
                 self.notify("inconclusive", f"{err}; no verdict, gating {head[:12]} again", head=head)
@@ -421,13 +549,15 @@ class Watch:
                 prev = st.get("nostep") or {}
                 count = prev.get("count", 0) + 1 if prev.get("head") == head else 1
                 st["nostep"] = {"head": head, "count": count}
-                self.save(st)
+                self.record_failures(st, head, ["gate-start"])
                 if count < NOSTEP_LIMIT:
                     self.notify("inconclusive", f"{err}; no verdict, gating {head[:12]} again", head=head)
                 elif count == NOSTEP_LIMIT:
                     self.notify("cannot-start", f"{err}; {count} gates running could not start: the watcher "
                                 f"cannot test main until this is fixed", head=head)
                 return "nostep"
+        failed_names = [str(f.get("step") or "gate-infra") for f in failed]
+        self.record_failures(st, head, [] if ok else failed_names or ["gate-infra"])
         if ok:
             if self.red.exists():
                 self.red.unlink()
@@ -654,7 +784,12 @@ class Watch:
 
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+        tmp = Path(tmp).resolve()
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "FN64_")) or key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+                os.environ.pop(key)
+        os.environ["FN64_BUILD_ROOT"] = str(tmp / "builds")
+        (tmp / "builds").mkdir()
         for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                          GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
             os.environ[k] = v
@@ -663,7 +798,7 @@ def self_test():
             subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
 
         sh("git init -q --bare -b main origin.git", tmp)
-        sh(f"git clone -q {tmp / 'origin.git'} main && cd main && echo 0 > base && git add . && "
+        sh(f"git clone -q {tmp / 'origin.git'} main && cd main && echo 0 > base && echo /target > .gitignore && git add . && "
            f"git commit -qm base && git push -q origin main", tmp)
         main = tmp / "main"
 
@@ -738,6 +873,80 @@ def self_test():
             w.beat()
             assert not w.alive(), "alive before any pass"
             assert w.once() == "green" and w.alive()
+            # Remove the physical build folder before a pass, then during a gate.
+            target = w.wt / "target"
+            assert target.is_symlink()
+            owned = target.resolve()
+            owned.rmdir()
+            head = commit("repair")
+            assert w.once() == "green" and target.is_dir()
+            assert read_jsonl(w.notices)[-1]["kind"] == "repair"
+            assert read_jsonl(w.notices)[-1]["head"] == head == w.state()["last_green"]
+            assert target.resolve() == owned
+            target.unlink()
+            target.symlink_to(tmp / "foreign" / "missing")
+            commit("misdirected")
+            assert w.once() == "green" and target.resolve() == owned and not (tmp / "foreign").exists()
+            attempts = tmp / "attempts"
+            w.gate = (f'git rev-parse HEAD >> "{attempts}"; '
+                      f'if [ "$(wc -l < "{attempts}")" -eq 1 ]; then rmdir "$(readlink target)"; exit 1; fi; '
+                      + gate)
+            head = commit("vanish")
+            assert w.once() == "green" and attempts.read_text().splitlines() == [head, head]
+            assert read_jsonl(w.notices)[-1]["head"] == head and target.is_dir()
+            w.gate = gate
+            # A symlink to another checkout must never reach reset or clean.
+            real_wt = w.wt
+            w.wt = w.root / "redirect"
+            w.wt.symlink_to(main)
+            sentinel = main / "do-not-clean"
+            sentinel.touch()
+            try:
+                w.run_gate(head)
+                raise AssertionError("redirected worktree was accepted")
+            except BuildPreflight:
+                assert sentinel.is_file()
+            finally:
+                w.wt.unlink()
+                sentinel.unlink()
+                w.wt = real_wt
+
+            alerts = w.root / "alerts.jsonl"
+            hook = tmp / "hook"
+            hook.write_text("#!/bin/sh\ncat >> delivered.jsonl\n")
+            hook.chmod(0o755)
+            os.environ["FN64_MAIN_WATCH_ALERT_CMD"] = shlex.quote(str(hook))
+            external = tmp / "unowned"
+            os.environ["CARGO_TARGET_DIR"] = str(external)
+            heads = []
+            for i in range(4):
+                heads.append(commit(f"infra-{i}"))
+                assert w.once() == w.once() == "preflight"
+                assert not external.exists() and not w.red.exists()
+                assert w.state()["failures"] == {"build-preflight": heads}
+                assert len(read_jsonl(alerts)) == int(i >= 2)
+            assert read_jsonl(alerts)[0]["commits"] == heads[:3]
+            os.environ["CARGO_TARGET_DIR"] = str(owned)
+            owned.rmdir()
+            assert w.once() == "green" and not w.state()["failures"] and owned.is_dir()
+            os.environ.pop("CARGO_TARGET_DIR")
+
+            # A replay that flakes green still left the full gate broken on this head.
+            step = "python3 scripts/test-sync-main.py"
+            w.gate = f"echo '{json.dumps(dict(step=step, exit=1, argv=['true']))}' >> \"$FN64_GATE_TIMINGS\"; exit 1"
+            heads = []
+            for i in range(3):
+                heads.append(commit(f"script-{i}"))
+                assert w.once() == "flaky" and w.once() == "unchanged"
+                assert w.state()["failures"] == {step: heads}
+                assert len(read_jsonl(alerts)) == 1 + int(i == 2)
+            assert read_jsonl(alerts)[-1]["commits"] == heads
+            assert read_jsonl(w.root / "delivered.jsonl") == read_jsonl(alerts)
+            assert [r for r in read_jsonl(w.notices) if r["kind"] == "alert"] == read_jsonl(alerts)
+            os.environ.pop("FN64_MAIN_WATCH_ALERT_CMD")
+            w.gate = gate
+            commit("recovered")
+            assert w.once() == "green" and not w.state()["failures"]
             assert not w.alive(now=time.time() + ALIVE_S + 1)
             st = w.state()
             st["last_pass_at"] = time.time() - PASS_MAX_S - 1

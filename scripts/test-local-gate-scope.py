@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for diff-aware `--full` gating, deduplication,
+"""Unit and integration tests for affected and exhaustive gates, offline scope comparisons,
 fail-closed triggers, `--exhaustive`, parallel light steps, and HMAC receipt
 compatibility in `scripts/local-gate.sh`, `scripts/gate-light.py`,
 `scripts/land-train.py`, and `scripts/main-watch.py`."""
@@ -683,6 +683,8 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         """B7: All exhaustive triggers (CLI, env, and all 3 watcher triggers) reject `--fast` and
         `FN64_GATE_PLAN` with exit 2."""
         cases = [
+            (["--fast", "--full"], {}, "cannot be combined"),
+            (["--full"], {"FN64_GATE_PLAN": "/tmp/fake-plan.json"}, "cannot be combined"),
             (["--fast", "--exhaustive"], {}, "cannot be combined"),
             (["--fast"], {"FN64_GATE_EXHAUSTIVE": "1"}, "cannot be combined"),
             (["--fast"], {"FN64_MAIN_WATCH": "1"}, "cannot be combined"),
@@ -849,9 +851,10 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
             )
         )
         cls.crate_dirs, cls.deps = pa_mod.workspace_graph(meta)
+        _, cls.build_deps = pa_mod.workspace_graph(meta, include_dev=False)
         cls.rules = json.loads((ROOT / ".github" / "ci" / "affected-rules.json").read_text())
         cls.full_only = pa_mod.full_only_test_crates(json.loads((ROOT / ".github" / "ci" / "feature-lanes.json").read_text()))
-        cls.nonlight, cls.light, _ = load_all_real_steps()
+        cls.nonlight, cls.light, cls.lanes = load_all_real_steps()
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fn64-nonrust-sccache-"))
@@ -869,7 +872,119 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def make_real_plan(self, files: list[str]) -> dict:
-        return pa_mod.make_plan(files, self.rules, self.crate_dirs, self.deps, full_only=self.full_only)
+        return pa_mod.make_plan(files, self.rules, self.crate_dirs, self.deps,
+                                full_only=self.full_only, build_deps=self.build_deps)
+
+    def selected(self, pl):
+        commands = self.nonlight + [("light", c) for c in self.light] + self.lanes
+        return [out for family, cmd in commands if (out := pa_mod.rewrite(cmd, pl, family))]
+
+    def test_renderer_keeps_policy_and_real_consumers(self):
+        path = "crates/fn64-render-wgpu/src/lib.rs"
+        with mock.patch.object(pa_mod, "changed_files", return_value=[path]):
+            pl = pa_mod.plan("HEAD", False)
+        self.assertEqual(pl["mode"], "affected")
+        ran = self.selected(pl)
+        for lint in ("lint-docs", "lint-unsafe-safety", "lint-guest-panics", "lint-hot-path-env",
+                     "lint-per-rom", "lint-clean-room-names", "knob-registry", "check-save-format"):
+            self.assertIn(f"python3 scripts/{lint}.py", ran)
+        for cmd in ("python3 scripts/ci-feature-lanes.py lint", "python3 scripts/land-train.py --check-map",
+                    "python3 scripts/flagship-card.py", "cargo deny check"):
+            self.assertIn(cmd, ran)
+        for prefix, excluded in (("cargo clippy -p", set()), ("cargo nextest run -p", set(pl["test_skip"]))):
+            args = shlex.split(next(c for c in ran if c.startswith(prefix)))
+            self.assertEqual({b for a, b in zip(args, args[1:]) if a == "-p"}, set(pl["crates"]) - excluded)
+        for needle in ("hardware-suite.py --package", "motion-qualification", "tools/stage-d/Cargo.toml",
+                       "tools/corpus-reel/Cargo.toml", "crates/fn64-shell/play/Cargo.toml"):
+            self.assertTrue(any(needle in c for c in ran), needle)
+        for needle in ("cargo hack", "wasm-extensions", "scripts/test-gate-", "test-sync-main", "test-probe-at-main",
+                       "test-land-train", "test-flagship-card", "main-watch.py --self-test", "test_runtime_",
+                       "tools/corpus-ledger", "-s tools/corpus-reel", "-s tools/stage-d", "tools/motion-metal",
+                       "scripts/check-tool-workspaces.sh"):
+            self.assertFalse(any(needle in c for c in ran), needle)
+        self.assertEqual(set(pl["needed"]), {f"tools/{name}/Cargo.toml" for name in
+                         ("android-poc", "stage-d", "corpus-reel", "k10-probe")} | {"crates/fn64-shell/play/Cargo.toml"})
+        plan = self.tmp / "plan"
+        plan.write_text(json.dumps(pl))
+        background = subprocess.run([sys.executable, str(PIPELINE_AFFECTED), "filter-light", "--plan", str(plan)],
+                                    input="\n".join(self.light), text=True, capture_output=True, check=True)
+        self.assertEqual(background.stdout.splitlines(), [c for c in self.light if c in ran])
+
+    def test_path_ownership_and_exhaustive_backstop(self):
+        full = pa_mod.plan(None, True)
+        self.assertEqual(self.selected(full), [c for _, c in self.nonlight] + self.light + [c for _, c in self.lanes])
+        for path in ("Cargo.toml", "Cargo.lock", ".github/ci/feature-lanes.json", "scripts/ci-feature-lanes.py"):
+            self.assertEqual(self.selected(self.make_real_plan([path])), self.selected(full), path)
+        for crate in ("fn64-abi", "fn64-session", "fn64-save-format"):
+            ran = self.selected(self.make_real_plan([f"crates/{crate}/src/lib.rs"]))
+            self.assertTrue(any("tools/stage-d/Cargo.toml" in c for c in ran), crate)
+            self.assertTrue(any("motion-qualification" in c for c in ran), crate)
+            self.assertFalse(any("wasm-extensions" in c for c in ran), crate)
+        for crate in ("fn64-shell", "fn64-extension-host"):
+            ran = self.selected(self.make_real_plan([f"crates/{crate}/src/lib.rs"]))
+            self.assertTrue(any("wasm-extensions" in c for c in ran), crate)
+        ui = self.make_real_plan(["crates/fn64-ui/src/lib.rs"])
+        self.assertIn("fn64-abi", ui["crates"])  # ABI uses UI only in tests
+        self.assertNotIn("tools/stage-d/Cargo.toml", ui["needed"])
+        self.assertIn("crates/fn64-shell/play/Cargo.toml", ui["needed"])
+        leaf = self.selected(self.make_real_plan(["crates/fn64-certification/src/lib.rs"]))
+        self.assertFalse(any("motion-qualification" in c or "manifest-path" in c or "check-tool-workspaces" in c for c in leaf))
+        for path in ("tools/corpus-reel/src/lib.rs", "tools/corpus-ledger/nightly.py", "crates/fn64-abi/Cargo.toml"):
+            ran = self.selected(self.make_real_plan([path]))
+            self.assertIn("scripts/check-tool-workspaces.sh", ran)
+            if path.startswith("tools/"):
+                self.assertIn("python3 tools/corpus-ledger/test_nightly.py", ran)
+                self.assertTrue(any("-s tools/corpus-reel" in c for c in ran))
+            else:
+                self.assertEqual(sum(c.startswith("cargo hack ") for c in ran), 3)
+
+    def test_scheduled_and_owned_faults(self):
+        workflow = (ROOT / ".github/workflows/scheduled-main.yml").read_text()
+        for text in ("uses: ./.github/workflows/ci.yml", "uses: ./.github/workflows/portable-tests.yml",
+                     "run: python3 scripts/test-local-gate-scope.py", "needs: [ci, portable, sanitizers]",
+                     "if: ${{ always() }}", "run: python3 scripts/ci-scheduled-report.py"):
+            self.assertIn(text, workflow)
+        data = lanes_mod.load()
+        required = [shlex.join(["cargo", *args]) for cell in lanes_mod.matrix(data, "required")
+                    for lane in data["lanes"] if lane["name"] == cell["lane"] for cmd in lane["commands"]
+                    for args in lanes_mod.plan_command(cmd, cell["os"], False, cell["shard"])]
+        ci = [c for _, c in self.nonlight] + self.light
+        full = self.selected(pa_mod.plan(None, True))
+        reporter = load_module("scheduled", ROOT / "scripts/ci-scheduled-report.py")
+        for needle, owner, job in (
+            ("cargo hack", "crates/fn64-shell/Cargo.toml", "portable / feature-build"),
+            ("test-sync-main.py", "scripts/sync-main.sh", "ci / scripts"),
+            ("check-tool-workspaces.sh", "tools/stage-d/src/lib.rs", "ci / lint"),
+            ("test_runtime_", "scripts/runtime.py", "ci / scripts"),
+            ("motion-qualification", "crates/fn64-session/src/lib.rs", "portable / shell-ui"),
+            ("wasm-extensions", "crates/fn64-extension-host/src/lib.rs", "portable / shell-ui"),
+            ("-s tools/corpus-reel", "tools/corpus-reel/reel.py", "ci / scripts"),
+            ("tools/corpus-ledger/test_nightly", "tools/corpus-ledger/nightly.py", "ci / scripts"),
+        ):
+            with self.subTest(check=needle):
+                self.assertTrue(any(needle in c for c in ci + required))
+                self.assertTrue(any(needle in c for c in full))
+                self.assertTrue(any(needle in c for c in self.selected(self.make_real_plan([owner]))))
+                failed = [{"jobs": [{"name": job, "conclusion": "failure"}]}]
+                with (mock.patch.dict(os.environ, GITHUB_REPOSITORY="fixture/repo", GITHUB_RUN_ID="7"),
+                      mock.patch.object(reporter, "gh", side_effect=[json.dumps(failed), "[]", "fixture"]) as gh,
+                      mock.patch("builtins.print")):
+                    self.assertEqual(reporter.run(), 0)
+                    self.assertEqual(gh.call_args.args[:2], ("issue", "create"))
+                    self.assertIn(job, gh.call_args.args[-1])
+
+        # Run a real light-stream failure in a temporary checkout, with no repository writes.
+        (self.tmp / "scripts").mkdir()
+        for script in ("gate-timings.py", "gate_measure.py"):
+            shutil.copy2(ROOT / "scripts" / script, self.tmp / "scripts")
+        (self.tmp / "scripts/test-sync-main.py").write_text("raise SystemExit(19)\n")
+        for pl in (self.make_real_plan(["scripts/sync-main.sh"]), pa_mod.plan(None, True)):
+            cmd = "python3 scripts/test-sync-main.py"
+            steps = [c for c in self.selected(pl) if c == cmd]
+            rc = self.tmp / "rc"
+            with mock.patch.object(gl, "ROOT", self.tmp):
+                self.assertEqual(gl.stream(steps, self.tmp / "log", rc), 19)
+            self.assertEqual(rc.read_text().strip(), f"19 {cmd}")
 
     def test_strictly_non_rust_diffs_route_to_fast_non_rust_scope(self):
         cases = (

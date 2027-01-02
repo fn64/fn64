@@ -4,6 +4,7 @@
     pipeline-affected.py plan [--base REF] [--head REF] [--full] [--out FILE]
     pipeline-affected.py describe --plan FILE [--crates]
     pipeline-affected.py rewrite --plan FILE [--family FAM] -- COMMAND...
+    pipeline-affected.py filter-light --plan FILE
     pipeline-affected.py --self-test
 
 `plan` compares the working tree with the merge base against origin/main, maps each
@@ -15,17 +16,15 @@ or is unclassified (.github/ci/affected-rules.json: Cargo.lock, the toolchain pi
 A strictly non-Rust diff (only `.github/workflows/**`, `scripts/**`, `docs/**`, top-level
 `*.md`/`*.py`/`*.sh`/`*.yml`/`*.yaml`, or `inert_first` CI data with zero Rust/Cargo/C/
 shader/vendor or crate-referenced changes) resolves to `non-rust`: all Python lints and
-script self-tests run while Cargo, `cargo-hack`, tool workspaces, feature lanes, and Windows
+path-selected self-tests run while Cargo, `cargo-hack`, tool workspaces, feature lanes, and Windows
 cross-checks are skipped. A change that touches only inert paths outside the non-Rust set
 (such as `tools/`) is `affected` with no crates: the python lints and the tool-workspace
 check still run, the workspace cargo steps do not.
 
 `rewrite` maps one gate command onto the plan: in `full` mode it is unchanged. In `affected`
-mode `--workspace` becomes `-p <each affected crate>` (dropping `--exclude NAME` and the crate
-it names), a command naming `-p` crates runs only if one of them is affected, and anything not
-cargo (python lints, `cargo deny`) is unchanged, except a full-only family step with no cargo in
-it, which is skipped, and a step with `--package NAME`, which follows the same rule as cargo's
-`-p` (scripts/hardware-suite.py runs only if the emulation crates it names are affected). It prints the command, or nothing to skip it.
+mode `--workspace` becomes `-p <each affected crate>` after exclusions. Named packages
+follow the same closure. Path-owned commands use the changed files and standalone manifests
+in the plan. Both inline and background streams apply these rules. Policy checks always run.
 
 `test_skip` in an affected plan names crates whose tests only full-scope gates run: those a
 feature lane with `affected_gate: skip` (.github/ci/feature-lanes.json) tests, unless the branch
@@ -34,14 +33,12 @@ changed the crate itself. `--workspace` test commands leave them out; clippy, ch
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import re
 import runpy
 import shlex
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +58,8 @@ NON_RUST_FORBIDDEN_EXACT = frozenset({
     ".github/ci/feature-lanes.json",
     ".github/ci/affected-rules.json",
     "scripts/hardware-suite.py",
+    "scripts/ci-feature-lanes.py",
+    "scripts/check-tool-workspaces.sh",
 })
 NON_RUST_FORBIDDEN_PREFIXES = (
     "crates/",
@@ -99,7 +98,7 @@ def is_non_rust_path(path: str, rules: dict, crate_dirs: dict[str, str]) -> bool
     if path.startswith(".github/workflows/"):
         return suffix in NON_RUST_WORKFLOW_EXTS
     if path.startswith("scripts/"):
-        return suffix in NON_RUST_SCRIPT_EXTS
+        return suffix in NON_RUST_SCRIPT_EXTS and "motion" not in path
     if path.startswith("docs/"):
         return suffix in NON_RUST_DOC_EXTS
     if "/" not in path:
@@ -154,14 +153,15 @@ def reverse_closure(deps: dict[str, set[str]], seeds: set[str]) -> set[str]:
     return out
 
 
-def workspace_graph(meta: dict) -> tuple[dict[str, str], dict[str, set[str]]]:
+def workspace_graph(meta: dict, *, include_dev: bool = True) -> tuple[dict[str, str], dict[str, set[str]]]:
     names = {p["name"] for p in meta["packages"]}
     crate_dirs: dict[str, str] = {}
     deps: dict[str, set[str]] = {}
     for package in meta["packages"]:
         directory = str(Path(package["manifest_path"]).parent.relative_to(ROOT))
         crate_dirs[directory] = package["name"]
-        deps[package["name"]] = {d["name"] for d in package["dependencies"] if d["name"] in names and d.get("path")}
+        deps[package["name"]] = {d["name"] for d in package["dependencies"]
+                                 if d["name"] in names and d.get("path") and (include_dev or d.get("kind") != "dev")}
     return crate_dirs, deps
 
 
@@ -221,7 +221,8 @@ def full_only_test_crates(lanes: dict) -> set[str]:
 
 
 def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: dict[str, set[str]],
-              refs=referenced_by, full_only: frozenset[str] | set[str] = frozenset()) -> dict:
+              refs=referenced_by, full_only: frozenset[str] | set[str] = frozenset(),
+              build_deps: dict[str, set[str]] | None = None) -> dict:
     try:
         if is_non_rust_diff(files, rules, crate_dirs, refs):
             return {
@@ -248,7 +249,16 @@ def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: d
             except RuntimeError as err:
                 return {"mode": "full", "reason": f"reference scan failed (fail-closed): {err}", "crates": [], "changed": len(files)}
     crates = sorted(reverse_closure(deps, seeds))
+    tools = runpy.run_path(str(ROOT / "scripts/gate-light.py"))
+    manifests = tools["inspect_standalone_manifests"](crate_dirs)
+    if any(f.startswith("tools/") or Path(f).name in ("Cargo.toml", "Cargo.lock") for f in files):
+        needed = sorted(manifests)
+    else:
+        # A tool builds its dependencies without their dev-dependencies.
+        inputs = reverse_closure(build_deps, seeds) if build_deps is not None else set(crates)
+        needed = tools["affected_manifests"](manifests, files, inputs)
     return {"mode": "affected", "reason": "", "crates": crates, "changed": len(files), "seeds": sorted(seeds),
+            "files": sorted(files), "manifests": sorted(manifests), "needed": needed,
             "test_skip": sorted((set(crates) & full_only) - seeds)}
 
 
@@ -265,10 +275,65 @@ def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
     crate_dirs, deps = workspace_graph(meta)
     paths = changed_files(base, head)
     result = make_plan(paths, json.loads(RULES.read_text()), crate_dirs, deps,
-                       full_only=full_only_test_crates(json.loads(LANES.read_text())))
+                       full_only=full_only_test_crates(json.loads(LANES.read_text())),
+                       build_deps=workspace_graph(meta, include_dev=False)[1])
     result["flagship"] = runpy.run_path(str(ROOT / "scripts/land-train.py"))["flagship_paths"](paths)
     result["base"] = base
     return result
+
+
+GATE_TESTS = frozenset({
+    "scripts/test-probe-at-main.py", "scripts/test-sync-main.py", "scripts/test-local-gate-scope.py",
+    "scripts/test-land-train.py", "scripts/test-nightly-20-card.py",
+})
+GATE_SELF_TESTS = frozenset({
+    "scripts/main-watch.py", "scripts/land-train.py", "scripts/pipeline-affected.py",
+    "scripts/pipeline-landed-signal.py", "scripts/pipeline-util-log.py", "scripts/mbp-poll.py",
+    "scripts/lane-watch.py", "scripts/ci-scheduled-report.py",
+})
+
+
+def owned_step(tokens: list[str], pl: dict) -> bool | None:
+    """True/False for a path-owned suite. None keeps ordinary crate and policy rules."""
+    files = pl.get("files")
+    if not files or not tokens:  # older replay plans lack path evidence
+        return None
+    scripts = any(f.startswith(("scripts/", ".github/")) for f in files)
+    tools = any(f.startswith("tools/") for f in files)
+    manifest = any(Path(f).name in ("Cargo.toml", "Cargo.lock") for f in files)
+    motion = "fn64-shell" in pl["crates"] or any(
+        f.startswith("tools/motion-metal/") or (f.startswith("scripts/") and "motion" in f) for f in files)
+    if tokens[0] == "python3" and len(tokens) > 1:
+        script = tokens[1]
+        if script == "scripts/test-qualify-motion.py":
+            return scripts or motion
+        if script == "scripts/test-flagship-card.py":
+            return scripts or manifest
+        if (script in GATE_TESTS or script.startswith(("scripts/test-gate-", "scripts/test-pipeline-"))
+                or (script in GATE_SELF_TESTS and "--self-test" in tokens)):
+            return scripts or (script == "scripts/test-probe-at-main.py" and
+                               (tools or bool({"docs/PIPELINE.md", "docs/FAST-LOOP.md"}.intersection(files))))
+        if "test_runtime_*.py" in tokens:
+            return scripts or tools or bool({"docs/PIPELINE.md", "docs/FAST-LOOP.md", "docs/CI.md"}.intersection(files))
+        if script.startswith("tools/corpus-ledger/test_") or "tools/corpus-reel" in tokens:
+            return scripts or tools or "docs/CORPUS-LEDGER.md" in files
+        if "tools/stage-d" in tokens:
+            return scripts or tools or "docs/STAGE-D.md" in files or "fn64-runtime" in pl.get("seeds", ())
+    if pl["mode"] == "non-rust":
+        return None
+    if tokens[0] == "cargo":
+        if tokens[1:2] == ["hack"] and "--each-feature" in tokens:
+            return manifest or bool({".github/ci/feature-lanes.json", "scripts/ci-feature-lanes.py"}.intersection(files))
+        if "fn64-shell/wasm-extensions" in tokens:
+            return manifest or any(f.startswith(("crates/fn64-extension-host/", "crates/fn64-shell/")) for f in files)
+        if "fn64-shell/motion-qualification" in tokens:
+            return motion
+        if "--manifest-path" in tokens:
+            path = tokens[tokens.index("--manifest-path") + 1]
+            return path not in pl.get("manifests", ()) or path in pl["needed"]
+    if tokens[0] == "scripts/check-tool-workspaces.sh":
+        return not pl.get("manifests") or bool(pl["needed"])
+    return None
 
 
 def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] | None:
@@ -277,6 +342,9 @@ def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] |
         return tokens if pl.get("flagship", pl["mode"] != "non-rust") else None
     if pl["mode"] == "full":
         return tokens
+    decision = owned_step(tokens, pl)
+    if decision is not None:
+        return tokens if decision else None
     if pl["mode"] == "non-rust":
         if not tokens:
             return tokens
@@ -320,6 +388,8 @@ def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] |
 
 def rewrite(command: str, pl: dict, family: str = "") -> str | None:
     out = rewrite_tokens(shlex.split(command), pl, family)
+    if out == ["scripts/check-tool-workspaces.sh"] and pl.get("manifests") and pl["needed"] != pl["manifests"]:
+        return " && ".join(f"cargo check --locked --manifest-path {shlex.quote(m)}" for m in pl["needed"])
     return None if out is None else shlex.join(out)
 
 
@@ -329,7 +399,24 @@ def self_test() -> int:
     deps = {"a": set(), "b": {"a"}, "c": {"b"}, "d": set()}
     def plan_for(*files):
         return make_plan(list(files), rules, dirs, deps, lambda path, _dirs: {"b"} if path.startswith("scripts/runs-b") else set())
-    assert plan_for("crates/a/src/lib.rs")["crates"] == ["a", "b", "c"]
+    source = plan_for("crates/a/src/lib.rs")
+    assert source["crates"] == ["a", "b", "c"]
+    hack = "cargo hack check --each-feature --workspace"
+    wasm = "cargo nextest run -p fn64-shell --features fn64-shell/wasm-extensions"
+    sync = "python3 scripts/test-sync-main.py"
+    for cmd in (hack, wasm, sync, "python3 scripts/land-train.py --self-test"):
+        assert rewrite(cmd, source) is None, cmd
+        assert rewrite(cmd, plan_for("Cargo.lock")) == cmd
+    assert rewrite(sync, plan_for("scripts/x.py")) == sync
+    assert rewrite(sync, plan_for(".github/workflows/ci.yml")) == sync
+    assert rewrite("python3 scripts/land-train.py --check-map", source)
+    assert rewrite("python3 scripts/ci-feature-lanes.py lint", source)
+    for path in ("crates/a/Cargo.toml", "tools/demo/Cargo.lock", "scripts/ci-feature-lanes.py",
+                 ".github/ci/feature-lanes.json"):
+        assert rewrite(hack, plan_for(path)) == hack, path
+    assert rewrite(wasm, plan_for("crates/b/Cargo.toml")) == wasm
+    assert rewrite("scripts/check-tool-workspaces.sh", plan_for("tools/corpus-reel/x.py"))
+    assert rewrite("python3 scripts/test-gate-canaries.py", plan_for("README.md")) is None
     assert plan_for("crates/c/src/x.rs")["crates"] == ["c"]
     assert plan_for("crates/d/Cargo.toml", "crates/c/x")["crates"] == ["c", "d"]
     assert plan_for("tools/corpus-reel/x.py", "docs/DESIGN.md", "README.md", "scripts/lint-docs.py")["crates"] == []
@@ -362,7 +449,8 @@ def self_test() -> int:
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "docs/compat.toml",
         "docs/MOD-PROFILES.md",
         "docs/rt64/x.json", "docs/samples/aot-shell-driver.rs", "docs/samples/aot-build-report.jsonl",
-        "scripts/hardware-suite.py", "scripts/macos-game-launcher.m", "vendor/a/b.c", "foo.wgsl", "bar.h",
+        "scripts/hardware-suite.py", "scripts/ci-feature-lanes.py", "scripts/check-tool-workspaces.sh",
+        "scripts/qualify-motion.py", "scripts/macos-game-launcher.m", "vendor/a/b.c", "foo.wgsl", "bar.h",
     ):
         assert plan_for(must_not_be_nonrust)["mode"] != "non-rust", must_not_be_nonrust
     assert plan_for()["mode"] != "non-rust", "empty diff must not route to non-rust"
@@ -440,6 +528,7 @@ def main(argv: list[str]) -> int:
     d = sub.add_parser("describe")
     d.add_argument("--plan", required=True)
     d.add_argument("--crates", action="store_true")
+    sub.add_parser("filter-light").add_argument("--plan", required=True)
     r = sub.add_parser("rewrite")
     r.add_argument("--plan", required=True)
     r.add_argument("--family", default="")
@@ -451,6 +540,14 @@ def main(argv: list[str]) -> int:
         if ns.out:
             Path(ns.out).write_text(text + "\n")
         print(text)
+        return 0
+    if ns.cmd == "filter-light":
+        pl = json.loads(Path(ns.plan).read_text())
+        for command in sys.stdin.read().splitlines():
+            if rewrite(command, pl, "light"):
+                print(command)
+            else:
+                print(f"== skipped (paths untouched): {command}", file=sys.stderr)
         return 0
     if ns.cmd == "describe":
         pl = json.loads(Path(ns.plan).read_text())

@@ -39,7 +39,8 @@ at minute 17 of every third hour. Its concurrency group
 (`scheduled-main`, and `ci-schedule-...` inside the called workflows) is separate from the push groups and
 never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push
 (including the targeted `Windows NTFS storage` job in `portable-tests.yml`), plus the scheduled sanitizer
-job, while the broad Windows portable matrix remains paused. The `report` job waits on `[ci, portable, sanitizers]`
+job, which also runs `scripts/test-local-gate-scope.py` against the real CI commands and
+required portable matrix. The broad Windows portable matrix remains paused. The `report` job waits on `[ci, portable, sanitizers]`
 and runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
 contain `known-failing` opens the issue "Scheduled CI failed on main", or comments on the open one. A clean
 run never closes it. `scripts/ci-main-status.sh` lists the workflow with the others, with the tracked lanes apart.
@@ -167,13 +168,13 @@ no caller-supplied `RUSTC_WRAPPER` is set:
 ## Fast non-Rust local gate scope
 
 When a branch changes strictly non-Rust files (only `.github/workflows/*.yml|*.yaml`,
-`scripts/**` excluding `scripts/hardware-suite.py` and compiled sources, `docs/*.md|*.txt`
+`scripts/**` excluding hardware, feature-lane, tool-workspace and motion drivers and compiled sources, `docs/*.md|*.txt`
 excluding `docs/rt64/**` and `docs/compat.toml`, top-level `*.md`/`*.py`/`*.sh`/`*.yml`/`*.yaml`,
 or `inert_first` CI data, with zero workspace-crate, Cargo, C/C++/ObjC, shader, vendor, or
 crate-referenced changes), `scripts/pipeline-affected.py` resolves `mode: "non-rust"` and
 `scripts/local-gate.sh` (without `--full` / `--exhaustive`) runs a fast (~2–3 min) non-Rust gate:
 
-* Runs all `ci.yml` Python lints and script self-test suites (`lint-docs.py`,
+* Runs all `ci.yml` Python lints. Script and CI edits also run the gate self-tests (`lint-docs.py`,
   `lint-clean-room-names.py`, `lint-per-rom.py`, `knob-registry.py`, `test-land-train.py`,
   `test-sync-main.py`, `test_runtime_*.py`, `test-pipeline-slot-jobs.py`,
   `pipeline-ci-steps.py --self-test`, `land-train.py --self-test`, `main-watch.py --self-test`,
@@ -258,6 +259,8 @@ command, seconds, exit status) to `affected-shadow.jsonl` in `<git-common-dir>/f
 `python3 scripts/ci-feature-lanes.py shadow-report` prints, over those gates, the seconds the
 lane took (total, p50, p90) and each gate where it failed: what skipping the lane would save, and
 what main-watch would then have caught only after landing. `feature-build` is the one shadow lane.
+Only commands selected by the [affected path rules](PIPELINE.md#affected-crates-scope) contribute
+to shadow timings. Explicit `local-gate.sh --full` runs the same exhaustive set as main-watch.
 A full-scope gate runs every lane as an ordinary step and records nothing in the ledger. A
 `skip` lane does not run in an affected-scope gate, and `rt64-characterization` is the one. The
 workspace test run also leaves out a skipped lane's crates, unless the branch changed them

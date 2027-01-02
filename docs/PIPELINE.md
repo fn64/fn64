@@ -163,19 +163,36 @@ tree with its context lines unchanged, and main-watch is alive (`docs/CI.md`, "P
 the rebase forces a second full gate. `land.sh` already rebases in the lock and re-runs only `--fast`. Run `sync-main.sh`, gate, then run `land.sh`
 as it is; the staleness refusal above is the only reason to sync again.
 
-The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
-`scripts/check-tool-workspaces.sh`, which runs `cargo check --locked` on each), so a landing that breaks a probe or the corpus reel fails
-here and not in every lane's `probe-at-main` build.
-
 ### Affected-crates scope
 
-`local-gate.sh` gates the crates the branch changed plus everything that depends on them, not the whole
-workspace. `scripts/pipeline-affected.py` compares the working tree with the merge base against `origin/main`,
-maps each changed path to a workspace crate (`cargo metadata`, path dependencies) and closes the set over
-reverse dependencies. Each cargo step from `ci.yml` is then rewritten: `--workspace` becomes `-p <crate>` per
-affected crate, a command that names crates runs only if one of them is affected, and the feature lanes
-(`ci-feature-lanes.py local --plan`) are filtered the same way. A step with nothing to run prints
-`skipped (no affected crate)`. The python lints, `cargo deny` and the tool-workspace check always run.
+`scripts/pipeline-affected.py` compares the working tree with the merge base against
+`origin/main`. It maps paths to crates using Cargo metadata and follows reverse dependencies
+including build and dev edges. Workspace Clippy and nextest use the resulting package list.
+The hardware suite follows its named packages. Policy lints and the generated-docs map check
+stay on every gate. Engine changes still require the private flagship scorecard.
+
+The same plan selects inline checks, background Python checks and portable feature lanes.
+`local-gate.sh --full` and `--exhaustive` run every check. The older `gate-light.py plan-full`
+comparison commands have no role in issuing gate receipts.
+
+| Check | Inputs that select it in affected scope |
+|---|---|
+| All three `cargo hack --each-feature` commands | Any Cargo manifest or lockfile, `.github/ci/feature-lanes.json` or `scripts/ci-feature-lanes.py` |
+| Gate, train and watcher fixtures | `scripts/` or `.github/`. The flagship fixture also checks manifest changes. |
+| Runtime, ledger, reel and Stage D Python tests | Scripts, CI, tools and relevant docs. Stage D also reads runtime wire definitions. |
+| Standalone locked Cargo checks and tool nextest | All on tool, manifest or lockfile edits. Otherwise select each manifest whose path dependencies intersect the affected crates, including shell/play. A parse error keeps the check. |
+| Motion qualification | Shell and its dependencies, including session and the renderer, plus motion scripts and the Metal motion tool |
+| Web extensions | Extension host or shell source, or any Cargo manifest or lockfile |
+
+For example, a renderer edit keeps the locked checks for Android, corpus-reel, K10, Stage D
+and shell/play because all five import the renderer directly. It keeps Stage D nextest and motion
+qualification. A certification-only edit reaches none of these tools.
+
+Applying these rules to the Mega Stack 90 timings for a renderer-only diff removes 294.9 s
+of foreground steps (148.7 s feature matrix, 117.3 s web extensions, 28.6 s probe fixture,
+0.2 s Metal tool and 0.1 s planner fixture). Another 356.7 s across 20 background steps
+overlaps foreground work. The estimated wall saving is about five minutes. This estimate
+excludes any savings from narrowing the standalone checks. It is not a timed gate run.
 
 An affected-scope gate also leaves some tests to the full gate (`affected_gate: skip` in
 `.github/ci/feature-lanes.json`, docs/CI.md):
@@ -295,14 +312,24 @@ check does not run. A finding is a prompt to look, not a verdict: the only mecha
 in its own worktree (`<git-common-dir>/fn64-main-watch/main-watch-wt`; a basename of its own, since
 `pipeline-build-root.sh` keys the cargo target dir by it). It coalesces: heads
 that land during a run are covered by the next run on the newest head. A head whose tree
-has a full-scope receipt (`has-receipt --full`) counts as green without a run; an affected-scope
-receipt does not, since this gate is what backs it.
+has an exhaustive receipt (`has-receipt --full --exhaustive`) counts as green without a run.
 
 - One watcher per repository. A lock file is held by the watcher and passed to every
   child. A new watcher also refuses to start while any process still has its cwd in the
   watcher worktree, so a killed watcher's gate or `land.sh` is never reset underneath.
   A timed-out step's whole process group is killed, and the worktree is never reset
   while any process still runs in it.
+- Before the gate, the watcher checks the Git worktree registration and probes the checkout and
+  Cargo target for writes. It honors `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, then
+  `target`. It can recreate its own missing checkout, local target or keyed build directory.
+  A repair retries that exact SHA once, even if main has advanced. Missing external overrides,
+  redirected checkouts or unsafe repairs leave the SHA unchecked and never trigger a revert.
+- `state.json` tracks consecutive distinct failing heads by step, including `build-preflight`,
+  `gate-start` and failures without a recorded step. A failed gate counts even if the diagnostic
+  replay passes. Head three writes one alert to stderr, `notices.jsonl` and `alerts.jsonl`
+  under `fn64-main-watch`. Rechecking a SHA cannot advance the streak. A passing gate or
+  exhaustive receipt clears it. An optional `FN64_MAIN_WATCH_ALERT_CMD` receives the JSON line
+  on stdin without a shell. A failed hook gets its own notice.
 - A gate stopped by a signal from outside (its shell killed, or `pipeline-gate-run`'s
   128+N for a direct kill) with no step recording a failure is no verdict: an
   `inconclusive` notice, no red marker, the head stays unchecked and no pass is counted, so
@@ -464,19 +491,9 @@ the order it lands, each landing separately with its measured saving:
 3. A freshness preflight before a standalone gate meant for landing, rechecked after a long slot
    wait (one 1,301 s pass was refused 86 minutes stale). The ship path is: sync, then call
    `land.sh` directly.
-4. Pilot moving the exhaustive `cargo hack --each-feature` matrix (about 215 s per broad affected
-   gate) out of the affected pre-land gate:
-   - shadow mode first;
-   - the matrix stays on full and explicit triggers, the watcher and the nightly batch;
-   - the weaker receipt is versioned so it never counts as full;
-   - any gate falls back to full while the watcher is unhealthy.
-   Shadow mode is on: `feature-build` has `affected_gate: shadow` (docs/CI.md). Over the 64 gate
-   timing files on Studio before it, the cargo-hack steps took a median of 202 s per gate (5-314 s)
-   and failed in none; those files do not record scope. Already in place: the full-gate fallback
-   when main-watch is not alive, and affected-scope receipts, which never count as full.
-   Step 2 is a data change, `affected_gate: skip`; the receipt then records `skipped_lanes`
-   (docs/CI.md). It flips once at least 15 affected-scope shadow gates have run with no
-   feature-build failure that a lane gate would have caught first. Any shadow failure stops the pilot for review.
+4. The `cargo hack --each-feature` pilot now selects the matrix by manifest and lane
+   inputs as described under Affected-crates scope. Selected affected runs still record
+   shadow timings. The watcher and scheduled portable matrix run all combinations.
 5. Measurement records: queued, admitted, started and ended times, class, scope, and CPU per
    child including sccache and compiler workers. The rustc sampler reports 0 cores in 148 of 170
    samples because it only counts PIDs alive at two samples. Done: per-gate records in

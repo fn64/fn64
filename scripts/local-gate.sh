@@ -10,15 +10,10 @@
 # Usage: scripts/local-gate.sh [--fast] [--full] [--exhaustive] [--base REF] [--holder NAME] [--stale-ok] [--allow-regression CARD REASON] [--allow-hd-picture-change CARD REASON]
 #   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
 #          runs in its own process group, see scripts/pipeline-gate-run.py
-#   --full  gate the full workspace (`clippy --workspace --all-targets`, `nextest --workspace`,
-#          `build --workspace --all-targets`, Windows MSVC check, and all fast hygiene/policy lints)
-#          while applying conservative, fail-closed diff-aware path gating to heavy optional suites,
-#          `cargo hack`, standalone tool workspaces, and heavy Python script self-tests, and
-#          deduplicating strictly redundant default-feature nextest reruns. The default (without
-#          `--full`) gates the crates this branch changed plus their reverse dependencies
-#          (scripts/pipeline-affected.py); GitHub CI and the scheduled run stay full
-#   --exhaustive  (or FN64_GATE_EXHAUSTIVE=1) force every step unconditionally with no
-#          deduplication or path gating (main-watch sets this automatically)
+#   --full  run every check, including all tool workspaces, Python suites and feature lanes.
+#          The default gates affected crates and their reverse dependencies, plus path-owned
+#          suites (scripts/pipeline-affected.py). GitHub CI and scheduled runs stay full.
+#   --exhaustive  alias of --full (also FN64_GATE_EXHAUSTIVE=1 and main-watch)
 #   --base  compare against REF instead of the merge-base with origin/main
 #   --fast  skip the full workspace nextest and the Metal GPU suite (python lints + clippy +
 #          desktop tests + the fast feature lanes)
@@ -46,7 +41,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 3 ]] || { echo "expected --allow-hd-picture-change CARD REASON" >&2; exit 2; }
       flagship_args+=(--allow-hd-picture-change "$2" "$3"); shift 3 ;;
     --fast) fast=1; shift ;;
-    --full) force_full=1; shift ;;
+    --full) exhaustive=1; force_full=1; exhaustive_reason="--full"; shift ;;
     --exhaustive) exhaustive=1; force_full=1; exhaustive_reason="--exhaustive"; shift ;;
     --base) plan_base="$2"; shift 2 ;;
     --holder) holder="$2"; shift 2 ;;
@@ -159,19 +154,13 @@ fi
 gate_started=$(date +%s)
 gate_passed=0
 light_pid="" light_log="" light_rc="" light_steps=0
-affected_plan="" full_scope_plan="" skipped_lanes_file="" step_reason_file="" lane_count_file=""
-ran_standalone_file="" step_standalone_file="" flagship_receipt=""
+affected_plan="" skipped_lanes_file="" flagship_receipt=""
 gate_report() {
   local rc=$? verdict=pass
   set +e
   [[ -n "$flagship_receipt" ]] && rm -f "$flagship_receipt"
   [[ -n "$affected_plan" ]] && rm -f "$affected_plan"
-  [[ -n "$full_scope_plan" ]] && rm -f "$full_scope_plan"
   [[ -n "$skipped_lanes_file" ]] && rm -f "$skipped_lanes_file"
-  [[ -n "$step_reason_file" ]] && rm -f "$step_reason_file"
-  [[ -n "$lane_count_file" ]] && rm -f "$lane_count_file"
-  [[ -n "$ran_standalone_file" ]] && rm -f "$ran_standalone_file"
-  [[ -n "$step_standalone_file" ]] && rm -f "$step_standalone_file"
   trap '' PIPE
   # The light stream ends its own process group, what its steps started included; the gate
   # only asks, by file, and never signals it by pid (kill -0 is a probe). The stream exits
@@ -203,7 +192,6 @@ step() { refresh_jobs; python3 scripts/gate-timings.py run --step "$1" -- "${@:2
 
 # Scope: the changed crates plus their reverse dependencies, or the whole workspace. The plan
 # file also goes to scripts/ci-feature-lanes.py, so every cargo step sees the same crate set.
-python3 scripts/pipeline-affected.py --self-test >/dev/null
 affected_plan="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-plan.XXXXXX")"
 if [[ -n "${FN64_GATE_PLAN:-}" ]]; then
   # Replay a saved plan, to time what a past commit's scope would have cost on this tree.
@@ -240,32 +228,17 @@ python3 scripts/gate-timings.py event started mode="$mode" scope="$gate_scope" r
   echo "local-gate: the started record was not written" >&2
 scope_cmd() { python3 scripts/pipeline-affected.py rewrite --plan "$affected_plan" --family "$1" -- "${@:2}"; }
 
-python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
-python3 scripts/pipeline-gate-run.py --self-test >/dev/null
-python3 scripts/gate-timings.py --self-test >/dev/null
-python3 scripts/gate_measure.py --self-test >/dev/null
-python3 scripts/pipeline_trial.py --self-test >/dev/null
-python3 scripts/gate-light.py --self-test >/dev/null
-
-# When running `--full` (or when `pipeline-affected.py` resolved to `full`) outside `--fast`
-# and outside a replayed `FN64_GATE_PLAN`, compute the conservative, fail-closed diff-aware
-# full-gate plan. In `--exhaustive` mode (or whenever a workspace-wide trigger / missing base /
-# empty diff hits), `full_scope_plan` resolves to `exhaustive: true` and every step runs
-# unconditionally.
-use_full_scope=0
-if [[ $fast -eq 0 && -z "${FN64_GATE_PLAN:-}" && "${gate_scope%%:*}" == "full" ]]; then
-  full_scope_plan="$(mktemp "${TMPDIR:-/tmp}/fn64-full-scope.XXXXXX")"
-  full_plan_args=(plan-full --out "$full_scope_plan")
-  [[ -n "$plan_base" ]] && full_plan_args+=(--base "$plan_base")
-  if [[ $exhaustive -eq 1 ]]; then
-    full_plan_args+=(--exhaustive --reason "$exhaustive_reason")
-  fi
-  python3 scripts/gate-light.py "${full_plan_args[@]}"
-  full_scope_desc="$(python3 scripts/gate-light.py describe-full --plan "$full_scope_plan")"
-  printf '== full-gate plan: %s\n' "$full_scope_desc"
-  if [[ "$full_scope_desc" == "full (diff-scoped:"* ]]; then
-    use_full_scope=1
-  fi
+# The supervisor has recorded this gate's class. Nested fixture gates choose their own
+# class and exhaustiveness (in particular the slot-jobs fixture's --fast lane).
+export -n FN64_GATE_CLASS FN64_GATE_EXHAUSTIVE
+gate_tests="$(scope_cmd python "python3 scripts/test-local-gate-scope.py")"
+if [[ -n "$gate_tests" ]]; then
+  python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
+  python3 scripts/pipeline-gate-run.py --self-test >/dev/null
+  python3 scripts/gate-timings.py --self-test >/dev/null
+  python3 scripts/gate_measure.py --self-test >/dev/null
+  python3 scripts/pipeline_trial.py --self-test >/dev/null
+  python3 scripts/gate-light.py --self-test >/dev/null
 fi
 
 # Light steps (`# local-gate: light` in ci.yml) are Python checks that start no cargo. They run
@@ -285,8 +258,8 @@ else
 fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }
 
-if [[ $use_full_scope -eq 1 && -n "$light_listing" ]]; then
-  light_listing="$(python3 scripts/gate-light.py filter-light --plan "$full_scope_plan" <<< "$light_listing")"
+if [[ -n "$light_listing" ]]; then
+  light_listing="$(python3 scripts/pipeline-affected.py filter-light --plan "$affected_plan" <<< "$light_listing")"
 fi
 
 light_poll() {
@@ -314,13 +287,7 @@ if [[ $fast -eq 0 ]]; then
   git diff --cached --check
 fi
 
-workspace_nextest_ran=0
-cover_shell=0
-step_reason_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-reason.XXXXXX")"
-ran_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-standalone.XXXXXX")"
-step_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-standalone.XXXXXX")"
 while IFS=$'\t' read -r family ci_cmd; do
-  : > "$step_standalone_file"
   if [[ "$family" == flagship ]]; then
     if [[ -z "$flagship_step" ]]; then
       echo "== skipped private play (no engine or app changes)"
@@ -332,47 +299,19 @@ while IFS=$'\t' read -r family ci_cmd; do
     count=$((count + 1))
     continue
   fi
-  if [[ $use_full_scope -eq 1 ]]; then
-    filter_args=(filter-step --plan "$full_scope_plan" --family "$family" --reason-out "$step_reason_file" --ran-standalone-file "$ran_standalone_file" --record-standalone-out "$step_standalone_file" --workspace-build-planned)
-    [[ $workspace_nextest_ran -eq 1 ]] && filter_args+=(--workspace-nextest-ran)
-    cmd="$(python3 scripts/gate-light.py "${filter_args[@]}" -- "$ci_cmd")"
-    if [[ -z "$cmd" ]]; then
-      reason="$(cat "$step_reason_file" 2>/dev/null || echo "diff-scoped")"
-      printf '\n== skipped (%s): %s\n' "$reason" "$ci_cmd"
-      continue
-    fi
-  else
-    cmd="$(scope_cmd "$family" "$ci_cmd")"
-    if [[ -z "$cmd" ]]; then
-      if [[ $non_rust_mode -eq 1 ]]; then
-        printf '\n== skipped (non-rust gate scope): %s\n' "$ci_cmd"
-      else
-        printf '\n== skipped (no affected crate): %s\n' "$ci_cmd"
-      fi
-      continue
-    fi
-  fi
-  # Workspace feature unification differs. Defer the standalone run until the
-  # portable lane proves identical shell features or executes the fallback.
-  if [[ $workspace_nextest_ran -eq 1 && "$cmd" == "cargo nextest run -p fn64-shell" ]]; then
-    cover_shell=1
+  cmd="$(scope_cmd "$family" "$ci_cmd")"
+  if [[ -z "$cmd" ]]; then
+    printf '\n== skipped (outside gate scope): %s\n' "$ci_cmd"
     continue
   fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
-  if [[ "$cmd" == "cargo nextest run --workspace" ]]; then
-    workspace_nextest_ran=1
-  fi
-  if [[ -s "$step_standalone_file" ]]; then
-    cat "$step_standalone_file" >> "$ran_standalone_file"
-  fi
   count=$((count + 1))
   light_poll
 done <<< "$listing"
 
-# In non-rust gate scope, also run the gate-scope regression suite so changes to
-# pipeline-affected.py / local-gate.sh / gate-light.py / cargo-slot.sh are always pinned.
-if [[ $non_rust_mode -eq 1 && -f scripts/test-local-gate-scope.py ]]; then
+# Uses cargo metadata, so run outside the no-build light stream.
+if [[ -n "$gate_tests" ]]; then
   printf '\n== python3 scripts/test-local-gate-scope.py\n'
   step "python3 scripts/test-local-gate-scope.py" python3 scripts/test-local-gate-scope.py </dev/null
   count=$((count + 1))
@@ -396,27 +335,13 @@ fi
 # Portable feature-configuration lanes (portable-tests.yml), on this host:
 # scripts/ci-feature-lanes.py reads .github/ci/feature-lanes.json, the same data
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.
-# In diff-scoped `--full` mode, gate-light.py run-lanes runs only touched/rdep feature lanes
-# and deduplicates pure default-feature passes already executed by `cargo nextest run --workspace`.
 # In non-rust gate scope, all feature lanes are skipped (zero Rust/Cargo/C/shader changes).
 skipped_lanes_file="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-skipped.XXXXXX")"
 if [[ $non_rust_mode -eq 1 ]]; then
   : > "$skipped_lanes_file"
   printf '\n== skipped feature lanes (non-rust gate scope)\n'
-elif [[ $use_full_scope -eq 1 ]]; then
-  : > "$skipped_lanes_file"
-  lane_count_file="$(mktemp "${TMPDIR:-/tmp}/fn64-lane-count.XXXXXX")"
-  run_lane_args=(run-lanes --plan "$full_scope_plan" --ran-standalone-file "$ran_standalone_file" --count-out "$lane_count_file")
-  [[ $cover_shell -eq 1 ]] && run_lane_args+=(--cover-shell)
-  [[ $workspace_nextest_ran -eq 1 ]] && run_lane_args+=(--workspace-nextest-ran)
-  refresh_jobs
-  printf '\n== python3 scripts/gate-light.py %s\n' "${run_lane_args[*]}"
-  python3 scripts/gate-light.py "${run_lane_args[@]}"
-  lane_ran="$(cat "$lane_count_file" 2>/dev/null || echo 1)"
-  [[ "$lane_ran" =~ ^[0-9]+$ && "$lane_ran" -gt 0 ]] && count=$((count + lane_ran)) || count=$((count + 1))
 else
   lane_args=(local --plan "$affected_plan" --skipped-out "$skipped_lanes_file")
-  [[ $cover_shell -eq 1 ]] && lane_args+=(--cover-shell)
   [[ $fast -eq 1 ]] && lane_args+=(--fast)
   refresh_jobs
   printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
@@ -485,9 +410,7 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
   receipt_scope="${gate_scope%%:*}"
   receipt_scoped=0
   receipt_non_rust=0
-  if [[ $use_full_scope -eq 1 ]]; then
-    receipt_scoped=1
-  elif [[ $non_rust_mode -eq 1 ]]; then
+  if [[ $non_rust_mode -eq 1 ]]; then
     # Record a scoped non-Rust receipt (`exhaustive: false`, `non_rust: true`) so plain
     # `land.sh` accepts strictly non-Rust commits without Rust compilation, while both
     # `land.sh --full` (`has-receipt --full`) and `main-watch` (`--exhaustive`) reject it.

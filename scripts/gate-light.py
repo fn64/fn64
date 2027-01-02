@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run light gate steps away from cargo, and plan diff-aware `--full` gate runs.
+"""Run light gate steps away from cargo, and model diff-aware workspace runs.
 
     gate-light.py stream --log FILE --rc FILE --parent PID --stop-file FILE [--jobs N]
                                                      read one command per line from stdin
@@ -30,7 +30,7 @@ never signals the stream by pid. The stream exits only once its group is swept (
 SIGKILL takes the stream along), and a missing rc file is a failed gate. A step that starts
 a new session or process group of its own is outside this sweep.
 
-In `--full` mode (when not `--exhaustive`), `plan-full` computes a conservative, fail-closed
+For offline comparisons only (local-gate.sh --full is exhaustive), `plan-full` computes a fail-closed
 diff-aware plan against `origin/main` (or `--base REF`):
 - Fast hygiene/policy lints, `cargo clippy --workspace --all-targets`,
   `cargo nextest run --workspace`, `no-op rebuild check`, `cargo build --workspace --all-targets`,
@@ -749,6 +749,13 @@ def inspect_standalone_manifests(crate_dirs: dict[str, str], root: Path = ROOT) 
     return result
 
 
+def affected_manifests(manifests: dict[str, list[str]], files: list[str], affected: set[str]) -> list[str]:
+    """Intersect direct tool inputs with the workspace reverse dependency closure."""
+    return [rel for rel, deps in sorted(manifests.items())
+            if "*" in deps or set(deps) & affected
+            or any(f.startswith(str(Path(rel).parent) + "/") for f in files)]
+
+
 def build_full_plan_from_data(
     files: list[str],
     crate_dirs: dict[str, str],
@@ -1038,11 +1045,7 @@ def decide_command(
             manifests: dict[str, list[str]] = full_plan.get("standalone_manifests", {})
             if not manifests:
                 return "run", command, "standalone manifests unknown (fail-closed)"
-            needed: list[str] = []
-            for rel, deps in sorted(manifests.items()):
-                parent = str(Path(rel).parent) + "/"
-                if "*" in deps or any(f.startswith(parent) for f in changed_files) or (set(deps) & affected_nb):
-                    needed.append(rel)
+            needed = affected_manifests(manifests, changed_files, affected_nb)
             if not needed:
                 return "skip", None, "no standalone tool workspace or its crate deps changed"
             if len(needed) == len(manifests):

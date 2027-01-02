@@ -42,6 +42,8 @@ jobs:
       # Pinned release satisfies lint-toolchain-pin.py and powers `--list` on
       # the pinned toolchain; nightly below powers live Miri/TSan/ASan runs.
       - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Check local gate coverage and failure reporting
+        run: python3 scripts/test-local-gate-scope.py
       - name: Install nightly toolchain (rust-src + miri)
         id: nightly
         run: |
