@@ -9,9 +9,11 @@
 //! zero-depth borders under non-decal depth compares). A color draw or packed
 //! fill over a sub-rectangle of an RGBA16 Z image subtracts only that patch
 //! from `known` so untouched regions keep exact depth until the patch is
-//! re-cleared. A bank whose attachment does not hold that depth is brought up
-//! to date by replaying the unseen lineage ops with color masked. No guest
-//! depth is ever read back or resampled.
+//! re-cleared. Any depth-updating draw also invalidates other live Z lineages
+//! whose byte footprint overlaps the written Z rows, so aliased `SetZImage`
+//! writes never leave stale 4x depth behind. A bank whose attachment does not
+//! hold that depth is brought up to date by replaying the unseen lineage ops
+//! with color masked. No guest depth is ever read back or resampled.
 //!
 //! A step the replay cannot represent drops that target's bank. The next
 //! packet restarts it from the target's published guest bytes, so a CPU-drawn
@@ -1555,12 +1557,8 @@ impl Histories {
         self.published
             .retain(|key, _| !crate::targets::physical_ranges_overlap(key.range(), range));
         self.depth.retain(|&addr, lineage| {
-            let z_bytes = lineage
-                .width
-                .saturating_mul(lineage.known.max_y1())
-                .saturating_mul(2);
-            let z_end = addr.saturating_add(z_bytes.max(2));
-            !(addr < range.end() && range.start().get() < z_end)
+            let (z_start, z_end) = depth_lineage_byte_span(addr, lineage);
+            !(z_start < u64::from(range.end()) && u64::from(range.start().get()) < z_end)
         });
     }
 
@@ -1661,6 +1659,22 @@ impl Histories {
                     }
                     let allow_published_border =
                         !z_modified_this_commit.contains(&step.key.address().get());
+                    if let Some(depth) = step.depth.filter(|depth| depth.updates) {
+                        let z_rect = if matches!(step.kind, StepKind::Unsupported) {
+                            Rect::of(step.key)
+                        } else {
+                            step.covers
+                        };
+                        for invalidated in self.invalidate_overlapping_depth_writes(
+                            depth.address,
+                            step.key.extent().width(),
+                            z_rect,
+                        ) {
+                            if !z_modified_this_commit.contains(&invalidated) {
+                                z_modified_this_commit.push(invalidated);
+                            }
+                        }
+                    }
                     let applied = if lost.contains(&step.key) {
                         // Even when this target's color bank is lost, hardware
                         // still executes its RDRAM fill, color overwrite, or
@@ -1713,22 +1727,32 @@ impl Histories {
                         z_modified_this_commit.push(step.key.address().get());
                     }
                     if let Some(depth) = step.depth.filter(|depth| depth.updates) {
+                        let z_rect = if matches!(step.kind, StepKind::Unsupported) {
+                            Rect::of(step.key)
+                        } else {
+                            step.covers
+                        };
                         let drawn = self.z_drawn.entry(depth.address).or_insert(Rect::EMPTY);
-                        *drawn = drawn.union(step.covers);
-                        let depth_bytes = step
-                            .key
-                            .extent()
-                            .width()
-                            .saturating_mul(step.covers.y1)
-                            .saturating_mul(2);
-                        let depth_end = depth.address.saturating_add(depth_bytes.max(2));
-                        for pub_key in self.published.keys() {
-                            let pub_addr = pub_key.address().get();
-                            if pub_addr != depth.address
-                                && depth.address < pub_key.range().end()
-                                && pub_addr < depth_end
-                            {
-                                self.z_drawn.insert(pub_addr, Rect::of(*pub_key));
+                        *drawn = drawn.union(z_rect);
+                        if !z_rect.is_empty() {
+                            let stride = u64::from(step.key.extent().width()) * 2;
+                            let write_start =
+                                u64::from(depth.address) + u64::from(z_rect.y0) * stride;
+                            let write_end =
+                                u64::from(depth.address) + u64::from(z_rect.y1) * stride;
+                            for pub_key in self.published.keys() {
+                                let pub_addr = pub_key.address().get();
+                                if pub_addr != depth.address
+                                    && write_start < u64::from(pub_key.range().end())
+                                    && u64::from(pub_addr) < write_end
+                                {
+                                    let drawn =
+                                        self.z_drawn.entry(pub_addr).or_insert(Rect::EMPTY);
+                                    *drawn = drawn.union(Rect::of(*pub_key));
+                                    if !z_modified_this_commit.contains(&pub_addr) {
+                                        z_modified_this_commit.push(pub_addr);
+                                    }
+                                }
                             }
                         }
                         if !z_modified_this_commit.contains(&depth.address) {
@@ -1947,13 +1971,52 @@ impl Histories {
             if z_addr == base {
                 return true;
             }
-            let z_bytes = lineage
-                .width
-                .saturating_mul(lineage.known.max_y1())
-                .saturating_mul(2);
-            let z_end = z_addr.saturating_add(z_bytes.max(2));
-            !(z_addr < written.end && written.start < z_end)
+            let (z_start, z_end) = depth_lineage_byte_span(z_addr, lineage);
+            !(z_start < u64::from(written.end) && u64::from(written.start) < z_end)
         });
+    }
+
+    /// Invalidate any other live Z lineage whose byte footprint overlaps rows
+    /// `[covers.y0, covers.y1)` written via `SetZImage(z_addr)` at `width`
+    /// pixels per row (2 bytes per pixel on N64 RDP regardless of color target
+    /// format). Exact-address lineage `other_addr == z_addr` is left to the
+    /// active step's own update or fail-closed removal.
+    fn invalidate_overlapping_depth_writes(
+        &mut self,
+        z_addr: u32,
+        width: u32,
+        covers: Rect,
+    ) -> Vec<u32> {
+        if covers.is_empty() {
+            return Vec::new();
+        }
+        let stride = u64::from(width) * 2;
+        let write_start = u64::from(z_addr) + u64::from(covers.y0) * stride;
+        let write_end = u64::from(z_addr) + u64::from(covers.y1) * stride;
+        if write_start >= write_end {
+            return Vec::new();
+        }
+        let mut invalidated = Vec::new();
+        self.depth.retain(|&other_addr, lineage| {
+            if other_addr == z_addr {
+                return true;
+            }
+            let (other_start, other_end) = depth_lineage_byte_span(other_addr, lineage);
+            if other_start < write_end && write_start < other_end {
+                let extent = Rect {
+                    x0: 0,
+                    y0: 0,
+                    x1: lineage.width,
+                    y1: lineage.known.max_y1(),
+                };
+                let drawn = self.z_drawn.entry(other_addr).or_insert(Rect::EMPTY);
+                *drawn = drawn.union(extent);
+                invalidated.push(other_addr);
+                return false;
+            }
+            true
+        });
+        invalidated
     }
 
     /// A non-Z color draw or packed RGBA16 fill wrote `rect` into `key`.
@@ -2003,6 +2066,11 @@ impl Histories {
         if step.covers.is_empty() {
             return true;
         }
+        let _ = self.invalidate_overlapping_depth_writes(
+            used.address,
+            step.key.extent().width(),
+            step.covers,
+        );
         let Some(lineage) = self.depth.get_mut(&used.address) else {
             return false;
         };
@@ -2336,6 +2404,13 @@ impl Histories {
         self.invalidate_depth_rect(step.key, step.covers);
         if step.covers.is_empty() {
             return ApplyOutcome::Ok;
+        }
+        if let Some(used) = step.depth.filter(|depth| depth.updates) {
+            let _ = self.invalidate_overlapping_depth_writes(
+                used.address,
+                step.key.extent().width(),
+                step.covers,
+            );
         }
         let lineage = match step.depth {
             None => None,
@@ -2770,6 +2845,12 @@ fn byte_rows(key: ColorTargetKey, rows: std::ops::Range<u32>) -> std::ops::Range
     let stride = key.extent().width() * key.format().bytes_per_pixel();
     let base = key.address().get();
     base + rows.start * stride..base + rows.end * stride
+}
+
+fn depth_lineage_byte_span(addr: u32, lineage: &DepthLineage) -> (u64, u64) {
+    let start = u64::from(addr);
+    let bytes = (u64::from(lineage.width) * u64::from(lineage.known.max_y1()) * 2).max(2);
+    (start, start + bytes)
 }
 
 /// The one color a fill writes, when both halves of its register agree.
@@ -4815,6 +4896,155 @@ mod tests {
                 );
             }
         }
+
+        #[test]
+        fn host_4x_aliased_depth_write_invalidates_overlapping_depth_lineage() {
+            const OFFSCREEN_FB: u32 = 0x5000;
+            const ALIASED_Z_ADDR: u32 = Z_ADDR + W * 2;
+            const DISJOINT_Z_ADDR: u32 = 0x6000;
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let patch = Rect { x0: 1, y0: 0, x1: 4, y1: 1 };
+            let guest_rgb = |memory: &[u8], gx: u32, gy: u32| -> [u8; 3] {
+                let off = (FB_ADDR + (gy * W + gx) * 2) as usize;
+                let half = u16::from_be_bytes([memory[off], memory[off + 1]]);
+                let rgba = fn64_render::presented_rgba5551_to_rgba8888(half);
+                [rgba[0], rgba[1], rgba[2]]
+            };
+            let draw_on_target =
+                |fb: u32, z: Option<u32>, color: u32, rect: Rect, z_raw: i32| -> Vec<u32> {
+                    let mut v = Vec::new();
+                    if let Some(z_addr) = z {
+                        v.extend([w(0x3e, 0), z_addr]);
+                    }
+                    v.extend([w(0x3f, (2 << 19) | (W - 1)), fb]);
+                    v.extend([w(0x2f, 0), if z.is_some() { Z_CMP_UPD } else { 0 }]);
+                    v.extend([w(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+                    v.extend([w(0x3a, 0), color]);
+                    v.extend(depth_rect_triangles(rect, z_raw));
+                    v
+                };
+
+            for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+                // Case 1 (normal offscreen color bank): aliased SetZImage(0x3020)
+                // writes near depth (0x2000) into rows 1..8 of Z_ADDR (0x3000).
+                // Subsequent SetZImage(0x3000) farther RED (0x6000) is rejected
+                // on guest hardware (pixel (8,4) stays black [0,0,0]), so 4x MUST
+                // fail closed instead of replaying stale 0x3000 depth.
+                {
+                    let mut host = SplitScreenHost::new();
+                    host.backend.presentation_geometry_control().set_msaa(msaa);
+                    let mut cmds = Vec::new();
+                    cmds.extend(set_scissor(0, 0, W, H));
+                    cmds.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                    cmds.extend(fill_rect_cmd(OFFSCREEN_FB, 0x0001, whole));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+                    cmds.extend(fill_rect_word_cmd(Z_ADDR, 0x0000_0001, patch));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, patch));
+                    cmds.extend(draw_on_target(
+                        OFFSCREEN_FB,
+                        Some(ALIASED_Z_ADDR),
+                        BLUE,
+                        whole,
+                        0x2000,
+                    ));
+                    cmds.extend(solid_depth(RED));
+                    cmds.extend(depth_rect_triangles(whole, 0x6000));
+                    host.submit(cmds);
+
+                    assert_eq!(
+                        guest_rgb(&host.memory, 8, 4),
+                        [0, 0, 0],
+                        "guest hardware must reject farther 0x6000 RED at (8,4) after aliased 0x2000 Z write"
+                    );
+                    let res = host.present_4x();
+                    assert_eq!(
+                        res.as_ref()
+                            .map(|img| SplitScreenHost::sample_rgb(img, 8 * 4 + 2, 4 * 4 + 2)),
+                        Err(&PresentationGeometryUnavailable::UnsupportedTask),
+                        "msaa={msaa:?} normal-bank aliased depth write must invalidate overlapping 0x3000 lineage"
+                    );
+                }
+
+                // Case 2 (lost offscreen color bank -> `record_lost_target_depth_draw` path):
+                // OFFSCREEN_FB is never cleared, so a depthless partial draw marks it lost
+                // (`NoGuestBytes`); the aliased depth write then runs through the lost-target
+                // depth path and must still invalidate overlapping Z_ADDR (0x3000).
+                {
+                    let mut host = SplitScreenHost::new();
+                    host.backend.presentation_geometry_control().set_msaa(msaa);
+                    let mut cmds = Vec::new();
+                    cmds.extend(set_scissor(0, 0, W, H));
+                    cmds.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+                    cmds.extend(fill_rect_word_cmd(Z_ADDR, 0x0000_0001, patch));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, patch));
+                    cmds.extend(draw_on_target(
+                        OFFSCREEN_FB,
+                        None,
+                        GREEN,
+                        Rect { x0: 0, y0: 0, x1: 4, y1: 4 },
+                        0,
+                    ));
+                    cmds.extend(draw_on_target(
+                        OFFSCREEN_FB,
+                        Some(ALIASED_Z_ADDR),
+                        BLUE,
+                        whole,
+                        0x2000,
+                    ));
+                    cmds.extend(solid_depth(RED));
+                    cmds.extend(depth_rect_triangles(whole, 0x6000));
+                    host.submit(cmds);
+
+                    assert_eq!(
+                        guest_rgb(&host.memory, 8, 4),
+                        [0, 0, 0],
+                        "guest hardware must reject farther 0x6000 RED at (8,4) on lost-bank aliased Z write"
+                    );
+                    let res = host.present_4x();
+                    assert_eq!(
+                        res.as_ref()
+                            .map(|img| SplitScreenHost::sample_rgb(img, 8 * 4 + 2, 4 * 4 + 2)),
+                        Err(&PresentationGeometryUnavailable::UnsupportedTask),
+                        "msaa={msaa:?} lost-bank aliased depth write must invalidate overlapping 0x3000 lineage"
+                    );
+                }
+
+                // Case 3 (disjoint Z buffer control): depth write to a non-overlapping
+                // Z buffer (0x6000) must preserve Z_ADDR (0x3000) at 4x HD.
+                {
+                    let mut host = SplitScreenHost::new();
+                    host.backend.presentation_geometry_control().set_msaa(msaa);
+                    let mut cmds = Vec::new();
+                    cmds.extend(set_scissor(0, 0, W, H));
+                    cmds.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                    cmds.extend(fill_rect_cmd(OFFSCREEN_FB, 0x0001, whole));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+                    cmds.extend(fill_rect_cmd(DISJOINT_Z_ADDR, 0xfffc, whole));
+                    cmds.extend(fill_rect_word_cmd(Z_ADDR, 0x0000_0001, patch));
+                    cmds.extend(fill_rect_cmd(Z_ADDR, 0xfffc, patch));
+                    cmds.extend(draw_on_target(
+                        OFFSCREEN_FB,
+                        Some(DISJOINT_Z_ADDR),
+                        BLUE,
+                        whole,
+                        0x2000,
+                    ));
+                    cmds.extend(solid_depth(RED));
+                    cmds.extend(depth_rect_triangles(whole, 0x6000));
+                    host.submit(cmds);
+
+                    assert_eq!(guest_rgb(&host.memory, 8, 4), [255, 0, 0]);
+                    let img = host.present_4x().unwrap_or_else(|e| {
+                        panic!("msaa={msaa:?} disjoint Z buffer write must preserve 4x HD: {e:?}")
+                    });
+                    assert_eq!(
+                        SplitScreenHost::sample_rgb(&img, 8 * 4 + 2, 4 * 4 + 2),
+                        [255, 0, 0]
+                    );
+                }
+            }
+        }
     }
 
     fn decode_words_for_plan(
@@ -5520,5 +5750,181 @@ mod tests {
             .expect("color-bank TooManyDraws must preserve valid DepthLineage");
         assert!(lineage.known.contains_rect(whole));
         assert_eq!(lineage.count, 2 + 2 + 2);
+    }
+
+    #[test]
+    fn aliased_depth_writes_invalidate_overlapping_lineages_and_preserve_disjoint() {
+        let fb = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x1000).unwrap(),
+            crate::ColorTargetExtent::try_new(16, 8).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let z_addr = 0x3000u32;
+        let z_key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(z_addr).unwrap(),
+            crate::ColorTargetExtent::try_new(16, 8).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let whole = Rect::of(z_key);
+        let dummy_op = || Op::Draws {
+            inputs: Arc::new(DrawInputs::untextured(Vec::new())),
+            first: 0,
+            count: 2,
+            depth_only: false,
+        };
+        let seed_histories = || {
+            let mut h = Histories::default();
+            let far_bytes = Arc::new(vec![0xffu8; 256]);
+            h.published.insert(
+                fb,
+                Published {
+                    generation: 1,
+                    bytes: Arc::clone(&far_bytes),
+                    commit: 1,
+                },
+            );
+            h.published.insert(
+                z_key,
+                Published {
+                    generation: 1,
+                    bytes: far_bytes,
+                    commit: 1,
+                },
+            );
+            h.fill_depth(z_key, whole, FillColor::from_wire(0xfffc_fffc), false);
+            assert!(h.depth.contains_key(&z_addr));
+            h
+        };
+        let make_step = |depth_addr: u32, updates: bool, covers: Rect| Step {
+            key: fb,
+            depth: Some(DepthUse {
+                address: depth_addr,
+                preserves_zero_depth: true,
+                updates,
+            }),
+            covers,
+            depth_covers: DepthRegion::single(covers),
+            kind: StepKind::Shaded(Vec::new()),
+        };
+
+        // 1. Adjacent non-overlapping Z writes (one row before, immediately after)
+        //    and compare-only aliased reads (`updates: false`) keep `z_addr` intact.
+        let mut h = seed_histories();
+        let _ = h.draw(&make_step(z_addr - 32, true, Rect { x0: 0, y0: 0, x1: 16, y1: 1 }), dummy_op());
+        let _ = h.draw(&make_step(z_addr + 256, true, whole), dummy_op());
+        let _ = h.draw(&make_step(z_addr + 32, false, whole), dummy_op());
+        assert!(h.depth.contains_key(&z_addr));
+        assert!(!h.z_drawn.contains_key(&z_addr));
+
+        // 2. Direct `draw` with aliased Z write overlapping `z_addr` removes `z_addr`
+        //    and taints `z_drawn[z_addr]` (both positive and negative base offsets).
+        for (alias_addr, covers) in [
+            (z_addr + 32, Rect { x0: 0, y0: 0, x1: 16, y1: 2 }),
+            (z_addr - 32, Rect { x0: 0, y0: 0, x1: 16, y1: 2 }),
+        ] {
+            let mut h = seed_histories();
+            assert_eq!(
+                h.draw(&make_step(alias_addr, true, covers), dummy_op()),
+                Err(Loss::UnknownDepth)
+            );
+            assert!(!h.depth.contains_key(&z_addr));
+            assert_eq!(h.z_drawn.get(&z_addr), Some(&whole));
+        }
+
+        // 3. `record_lost_target_depth_draw` with aliased Z write invalidates `z_addr`
+        //    while exact-address `z_addr` preserves and records into `z_addr`.
+        let mut h = seed_histories();
+        assert!(h.record_lost_target_depth_draw(
+            &make_step(z_addr, true, whole),
+            dummy_op().depth_only()
+        ));
+        assert!(h.depth.contains_key(&z_addr));
+        assert!(!h.record_lost_target_depth_draw(
+            &make_step(z_addr + 32, true, Rect { x0: 0, y0: 0, x1: 16, y1: 1 }),
+            dummy_op().depth_only(),
+        ));
+        assert!(!h.depth.contains_key(&z_addr));
+        assert_eq!(h.z_drawn.get(&z_addr), Some(&whole));
+
+        // 4. `commit` with `StepKind::Unsupported` + `depth.updates == true` at an
+        //    aliased Z address invalidates `z_addr`, taints `z_drawn[z_addr]`, and
+        //    blocks same-packet `allow_published_border` on a subsequent sub-full clear.
+        let mut h = seed_histories();
+        let mut plan = MemberPlan {
+            stamp: 1,
+            steps: Vec::new(),
+            triangles: 0,
+            raw_triangles: Vec::new(),
+            written_rects: Vec::new(),
+            backgrounds: Vec::new(),
+        };
+        plan.push(
+            fb,
+            Some(DepthUse {
+                address: z_addr + 32,
+                preserves_zero_depth: true,
+                updates: true,
+            }),
+            Rect { x0: 0, y0: 0, x1: 16, y1: 1 },
+            StepKind::Unsupported,
+        );
+        // Subsequent sub-full Z clear in the same packet must NOT resurrect the
+        // untrusted border from `published[z_key]`.
+        let inner = Rect { x0: 1, y0: 1, x1: 15, y1: 7 };
+        plan.push(
+            z_key,
+            None,
+            inner,
+            StepKind::Fill {
+                rect: inner,
+                color: FillColor::from_wire(0xfffc_fffc),
+            },
+        );
+        let inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let (mut backend, mut session) = crate::production::WgpuBackend::try_new().unwrap();
+        let raw_sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            vec![0x2700_0000, 0],
+        )
+        .unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            raw_sub,
+            layout,
+            1,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = fn64_render::RawDpcBackend::plan_raw_dpc(
+            &mut backend,
+            session.plan_request(cap),
+        )
+        .unwrap();
+        let submission = session
+            .finalize_and_submit(
+                planned,
+                fn64_render_ir::DeferredGuestReadCapture::new(Vec::new()),
+            )
+            .unwrap()
+            .submission();
+        let bytes = Arc::new(vec![0xffu8; 256]);
+        let res = h.commit(
+            &submission,
+            Some((&plan, &inputs)),
+            vec![(fb, 2, 1, Arc::clone(&bytes)), (z_key, 2, 1, Arc::clone(&bytes))],
+        );
+        assert_eq!(res, Err(Some(Loss::UnsupportedDraw)));
+        assert_eq!(h.z_drawn.get(&z_addr), Some(&whole));
+        let lineage = h
+            .depth
+            .get(&z_addr)
+            .expect("inner clear seeded inner known rect");
+        assert!(lineage.known.contains_rect(inner));
+        assert!(
+            !lineage.known.contains_rect(whole),
+            "aliased unsupported depth write must block border seeding on subsequent sub-full clear"
+        );
     }
 }
