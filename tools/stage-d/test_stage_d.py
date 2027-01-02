@@ -25,23 +25,26 @@ FPS = stage_d.FPS
 N = CRIT["driven_s"] * FPS
 
 
-def run(frames, polls=None, holds=(), mute=None, crash=None, audio=None, timed_out=False):
+def run(frames, polls=None, holds=(), mute=None, crash=None, audio=None, timed_out=False, ai_buffers=None, pi_dma=None):
     n = len(frames)
     secs = n // FPS
+    trace = {
+        "frame": list(frames),
+        "polls": list(polls) if polls is not None else [1] * n,
+        "flags": [3] * n,
+        "holds": [dict(h) for h in holds],
+        "ai_buffers": list(ai_buffers) if ai_buffers is not None else list(range(secs)),
+        "audio_nonzero": audio if audio is not None else [s * 100 for s in range(secs)],
+        "snaps": [],
+    }
+    if pi_dma is not None:
+        trace["pi_dma"] = list(pi_dma)
     return {
         "schema": stage_d.RUN_SCHEMA,
         "mute_from": mute,
         "timed_out": timed_out,
         "crash": crash,
-        "trace": {
-            "frame": list(frames),
-            "polls": list(polls) if polls is not None else [1] * n,
-            "flags": [3] * n,
-            "holds": [dict(h) for h in holds],
-            "ai_buffers": list(range(secs)),
-            "audio_nonzero": audio if audio is not None else [s * 100 for s in range(secs)],
-            "snaps": [],
-        },
+        "trace": trace,
     }
 
 
@@ -466,6 +469,260 @@ class Verdicts(unittest.TestCase):
         self.assertNotIn("audio_silence", stage_d.verdict(driven, control, probe, wide_crit))
         probe["trace"]["audio_nonzero"] = cumulative_audio(wide_end // FPS, set(range(probe_lo, probe_lo + 90)))
         self.assertEqual(stage_d.verdict(driven, control, probe, wide_crit)["audio_silence"], "input_dependent")
+
+    def test_polling_pi_load_aware_passes_legitimate_loads_and_rejects_true_death(self):
+        lo_s = (N - CRIT["late_window_s"] * FPS) // FPS
+        total_secs = N // FPS
+
+        def build_pi_dma(heavy_secs, per_sec=80):
+            total = 0
+            out = []
+            for s in range(total_secs):
+                total += per_sec if s in heavy_secs else 2
+                out.append(total)
+            return out
+
+        # 1. Legitimate 7s level-loading pause mid-late-window with active final 15s -> passes D2.
+        driven, control, probe = self.full_play()
+        for s in range(lo_s + 10, lo_s + 17):
+            driven["trace"]["polls"][s * FPS:(s + 1) * FPS] = [0] * FPS
+        v_load = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v_load["d2"], v_load)
+        self.assertGreaterEqual(v_load["late"]["poll_fraction"], 0.75)
+
+        # 2. Longer 18s heavy PI-DMA loading pause (raw poll_fraction = 0.70 < 0.75,
+        # pi_dma_delta = 80 > 50, PI-adjusted = 42/42 = 1.0, active final 15s) -> passes D2.
+        driven, control, probe = self.full_play()
+        heavy = set(range(lo_s + 5, lo_s + 23))
+        for s in heavy:
+            driven["trace"]["polls"][s * FPS:(s + 1) * FPS] = [0] * FPS
+        driven["trace"]["pi_dma"] = build_pi_dma(heavy, per_sec=80)
+        v_pi = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v_pi["d2"], v_pi)
+        self.assertAlmostEqual(v_pi["late"]["poll_fraction"], 0.7, places=3)
+        self.assertAlmostEqual(v_pi["late"]["poll_fraction_pi_adjusted"], 1.0, places=3)
+
+        # 3. Negative control: true polling death (poll_fraction = 0.0 in late window) STILL fails.
+        driven, control, probe = self.full_play()
+        driven["trace"]["polls"][lo_s * FPS:] = [0] * (N - lo_s * FPS)
+        v_dead = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_dead["d2"])
+        self.assertIn("polling_stopped", v_dead["d2_failed"])
+
+        # 4. Negative control: polling active for 45s (0.75) then dies permanently in final 15s -> STILL fails!
+        driven, control, probe = self.full_play()
+        final_15 = N - CRIT["poll_recent_s"] * FPS
+        driven["trace"]["polls"][final_15:] = [0] * (N - final_15)
+        v_tail_dead = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_tail_dead["d2"])
+        self.assertEqual(v_tail_dead["blocker"], "polling_stopped")
+        self.assertIn("polling_stopped", v_tail_dead["d2_failed"])
+
+        # 5. Negative control: polling dies for final 16s EVEN WITH heavy PI-DMA storm -> STILL fails!
+        driven, control, probe = self.full_play()
+        tail_heavy = set(range(total_secs - 16, total_secs))
+        for s in tail_heavy:
+            driven["trace"]["polls"][s * FPS:(s + 1) * FPS] = [0] * FPS
+        driven["trace"]["pi_dma"] = build_pi_dma(tail_heavy, per_sec=100)
+        v_tail_pi = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_tail_pi["d2"])
+        self.assertEqual(v_tail_pi["blocker"], "polling_stopped")
+
+        # 6. Negative control: 18s unpolled pause with LOW PI-DMA (delta=10 <= 50) -> STILL fails!
+        driven, control, probe = self.full_play()
+        for s in heavy:
+            driven["trace"]["polls"][s * FPS:(s + 1) * FPS] = [0] * FPS
+        driven["trace"]["pi_dma"] = build_pi_dma(heavy, per_sec=10)
+        v_low_pi = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_low_pi["d2"])
+        self.assertEqual(v_low_pi["blocker"], "polling_stopped")
+
+        # 7. Negative control: degenerate 45s heavy PI-DMA storm with only 15 polled seconds -> STILL fails!
+        driven, control, probe = self.full_play()
+        storm = set(range(lo_s, lo_s + 45))
+        for s in storm:
+            driven["trace"]["polls"][s * FPS:(s + 1) * FPS] = [0] * FPS
+        driven["trace"]["pi_dma"] = build_pi_dma(storm, per_sec=120)
+        v_storm = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_storm["d2"])
+        self.assertEqual(v_storm["blocker"], "polling_stopped")
+
+    def test_sfx_only_audio_passes_while_dead_or_silent_audio_still_fails(self):
+        total_secs = N // FPS
+        lo_s = (N - CRIT["late_window_s"] * FPS) // FPS
+
+        def cumulative(active_secs, step=100):
+            total = 0
+            out = []
+            for s in range(total_secs):
+                if s in active_secs:
+                    total += step
+                out.append(total)
+            return out
+
+        # 1. Positive: legitimate SFX-only gameplay (ai=1.0 >= 0.95, full_aud >= 0.45, late_aud=0.30 >= 0.25).
+        driven, control, probe = self.full_play()
+        # Audible for 70 early seconds + 18 late seconds -> full = 88/179 (~0.49), late = 18/60 (0.30).
+        audible = set(range(1, 71)) | set(range(lo_s, lo_s + 18))
+        driven["trace"]["audio_nonzero"] = cumulative(audible)
+        driven["trace"]["ai_buffers"] = cumulative(set(range(total_secs)), step=1)
+        v_sfx = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v_sfx["d2"], v_sfx)
+        self.assertAlmostEqual(v_sfx["late"]["audio_fraction"], 0.3, places=3)
+        self.assertGreaterEqual(v_sfx["late"]["full_audio_fraction"], 0.45)
+        self.assertGreaterEqual(v_sfx["late"]["ai_fraction"], 0.95)
+
+        # 2. Negative control: completely dead audio (ai = 0.0, aud = 0.0) -> STILL fails audio_silent.
+        driven, control, probe = self.full_play()
+        driven["trace"]["ai_buffers"] = [0] * total_secs
+        driven["trace"]["audio_nonzero"] = [0] * total_secs
+        v_dead = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_dead["d2"])
+        self.assertEqual(v_dead["blocker"], "audio_silent")
+        self.assertEqual(v_dead["d2_failed"], ["audio_silent"])
+
+        # 3. Negative control: late audio dead (late_aud = 0.0) despite ai = 1.0 and high full_aud -> STILL fails!
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = cumulative(set(range(1, lo_s)))
+        v_late_dead = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_late_dead["d2"])
+        self.assertEqual(v_late_dead["blocker"], "audio_silent")
+
+        # 4. Negative control: late audio below 0.25 (12/60 = 0.20) -> STILL fails!
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = cumulative(set(range(1, lo_s)) | set(range(lo_s, lo_s + 12)))
+        v_late_low = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_late_low["d2"])
+        self.assertEqual(v_late_low["blocker"], "audio_silent")
+
+        # 5. Negative control: AI DMA below 0.95 (51/60 = 0.85) with late_aud = 0.35 -> STILL fails!
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = cumulative(set(range(1, lo_s)) | set(range(lo_s, lo_s + 21)))
+        driven["trace"]["ai_buffers"] = cumulative(set(range(lo_s + 51)), step=1)
+        v_ai_low = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_ai_low["d2"])
+        self.assertEqual(v_ai_low["blocker"], "audio_silent")
+
+        # 6. Negative control: full run audio below 0.45 (only 21 late seconds audible -> 21/179 = 0.117) -> STILL fails!
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = cumulative(set(range(lo_s, lo_s + 21)))
+        v_full_low = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_full_low["d2"])
+        self.assertEqual(v_full_low["blocker"], "audio_silent")
+
+    def test_fallback_late_probe_triggers_only_for_active_cutscene_with_zero_divergence(self):
+        p1 = CRIT["probe_at_s"] * FPS
+        p1_end = (CRIT["probe_at_s"] + CRIT["probe_len_s"]) * FPS
+        p2 = CRIT["probe_fallback_at_s"] * FPS
+        p2_end = (CRIT["probe_fallback_at_s"] + CRIT["probe_len_s"]) * FPS
+
+        # 1. Positive: primary probe [100s, 120s] has active polling + animation (change_fraction = 1.0 > 0.5)
+        # with zero divergence; fallback probe [140s, 160s] responds cleanly -> D2 PASS!
+        driven, control, _ = self.full_play()
+        holds = driven["trace"]["holds"]
+        primary_no_div = run(driven["trace"]["frame"][:p1_end], holds=holds, mute=p1)
+        first_after_p2 = min(h["from"] for h in holds if h["from"] >= p2)
+        fallback_responds = run(
+            driven["trace"]["frame"][:first_after_p2] + ["fb-muted"] * (p2_end - first_after_p2),
+            holds=holds,
+            mute=p2,
+        )
+        self.assertTrue(stage_d.needs_fallback_probe(driven, primary_no_div, CRIT))
+
+        # Both explicit probe_fallback kwarg and replay()'s 3-tuple path pass D2 cleanly.
+        asked = []
+
+        def fake_role(role, seconds, mute_from_s):
+            asked.append((role, seconds, mute_from_s))
+            return {
+                "driven": driven,
+                "control": control,
+                "probe": primary_no_div,
+                "probe_fallback": fallback_responds,
+            }[role]
+
+        replayed = stage_d.replay(CRIT, fake_role)
+        self.assertEqual(
+            asked,
+            [
+                ("driven", 180, None),
+                ("control", 90, 0),
+                ("probe", 120, 100),
+                ("probe_fallback", 160, 140),
+            ],
+        )
+        v_replayed = stage_d.verdict(*replayed, CRIT)
+        self.assertTrue(v_replayed["d2"], v_replayed)
+        self.assertEqual(v_replayed["probe_window"], "fallback")
+
+        v_explicit = stage_d.verdict(driven, control, primary_no_div, CRIT, probe_fallback=fallback_responds)
+        self.assertTrue(v_explicit["d2"], v_explicit)
+        self.assertEqual(v_explicit["probe_window"], "fallback")
+        self.assertEqual(v_explicit["primary_probe_detail"]["verdict"], "no_divergence")
+
+        # 2. Negative control: primary probe sees a REAL HANG / static screen (change_fraction = 0.0) ->
+        # fallback MUST NOT trigger and MUST NOT mask the hang even if supplied!
+        hung_driven, control_h, _ = self.full_play()
+        hung_driven["trace"]["frame"][p1:p1_end] = ["stuck"] * (p1_end - p1)
+        hung_driven["trace"]["flags"][p1:p1_end] = [2] * (p1_end - p1)
+        hung_primary = run(hung_driven["trace"]["frame"][:p1_end], holds=hung_driven["trace"]["holds"], mute=p1)
+        self.assertFalse(stage_d.needs_fallback_probe(hung_driven, hung_primary, CRIT))
+        v_hung = stage_d.verdict(hung_driven, control_h, hung_primary, CRIT, probe_fallback=fallback_responds)
+        self.assertFalse(v_hung["d2"])
+        self.assertEqual(v_hung["blocker"], "late_input_ignored")
+        self.assertNotIn("probe_window", v_hung)
+
+        # 3. Negative control: blinking 2-frame static prompt (change_fraction = 1.0, distinct < 0.05) ->
+        # fallback MUST NOT trigger!
+        blink_driven, control_b, _ = self.full_play()
+        blink_driven["trace"]["frame"][p1:p1_end] = [f"blink-{i % 2}" for i in range(p1_end - p1)]
+        blink_primary = run(blink_driven["trace"]["frame"][:p1_end], holds=blink_driven["trace"]["holds"], mute=p1)
+        self.assertFalse(stage_d.needs_fallback_probe(blink_driven, blink_primary, CRIT))
+
+        # 4. Negative control: primary probe has a weak/glitch divergence (verdict == "responds" with
+        # only 10 divergent fields), late_response, nondeterminism, or crash -> fallback MUST NOT mask it!
+        glitch_frames = list(driven["trace"]["frame"][:p1_end])
+        glitch_frames[p1_end - 10:] = ["glitch"] * 10
+        primary_glitch = run(glitch_frames, holds=holds, mute=p1)
+        self.assertFalse(stage_d.needs_fallback_probe(driven, primary_glitch, CRIT))
+        v_glitch = stage_d.verdict(driven, control, primary_glitch, CRIT, probe_fallback=fallback_responds)
+        self.assertFalse(v_glitch["d2"])
+        self.assertEqual(v_glitch["blocker"], "late_input_ignored")
+
+        nondet_frames = list(driven["trace"]["frame"][:p1_end])
+        nondet_frames[10] = "noise"
+        primary_nondet = run(nondet_frames, holds=holds, mute=p1)
+        self.assertFalse(stage_d.needs_fallback_probe(driven, primary_nondet, CRIT))
+        v_nondet = stage_d.verdict(driven, control, primary_nondet, CRIT, probe_fallback=fallback_responds)
+        self.assertFalse(v_nondet["d2"])
+        self.assertEqual(v_nondet["blocker"], "nondeterministic")
+
+        # 5. Negative control: primary probe qualifies, but fallback probe ALSO has zero divergence -> FAILS!
+        fallback_no_div = run(driven["trace"]["frame"][:p2_end], holds=holds, mute=p2)
+        v_still_ignored = stage_d.verdict(driven, control, primary_no_div, CRIT, probe_fallback=fallback_no_div)
+        self.assertFalse(v_still_ignored["d2"])
+        self.assertEqual(v_still_ignored["blocker"], "late_input_ignored")
+        self.assertEqual(v_still_ignored["probe_window"], "fallback")
+
+        # 6. End-to-end analyze loads runs/<key>/probe_fallback/run.json and scores D2 cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rom_sha = "cd" * 32
+            (out / "selection.json").write_text(json.dumps({"roms": [{"sha256": rom_sha, "path": "/absent"}]}))
+            for role, rec in (
+                ("driven", driven),
+                ("control", control),
+                ("probe", primary_no_div),
+                ("probe_fallback", fallback_responds),
+            ):
+                rdir = out / "runs" / rom_sha[:12] / role
+                rdir.mkdir(parents=True)
+                (rdir / "run.json").write_text(json.dumps(rec | {"rom_sha256": rom_sha}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "analyze"])
+            verdicts = json.loads((out / "verdicts.json").read_text())
+            self.assertTrue(verdicts[rom_sha]["d2"], verdicts[rom_sha])
+            self.assertEqual(verdicts[rom_sha]["probe_window"], "fallback")
 
 
 class Sites(unittest.TestCase):
@@ -968,11 +1225,19 @@ class FieldScripts(unittest.TestCase):
     def test_the_probe_gets_the_table_instead_of_the_policy(self):
         generic, _ = self.capture(3)
         explicit, _ = self.capture(4, field_scripts=None)
+        no_pak, _ = self.capture(4, default_pak="none")
         scripted, _ = self.capture(5, field_scripts=Path("t.json"))
-        self.assertEqual(generic[generic.index("--policy"):], ["--policy", "p.toml", "--seconds", "1.0",
-                                                               "--timeout-secs", "5"])
+        self.assertEqual(
+            generic[generic.index("--policy"):],
+            ["--policy", "p.toml", "--seconds", "1.0", "--timeout-secs", "5", "--default-pak", "no-save"],
+        )
         self.assertEqual(explicit[explicit.index("--policy"):], generic[generic.index("--policy"):])
+        self.assertEqual(
+            no_pak[no_pak.index("--policy"):],
+            ["--policy", "p.toml", "--seconds", "1.0", "--timeout-secs", "5"],
+        )
         self.assertNotIn("--policy", scripted)
+        self.assertNotIn("--default-pak", scripted)
         self.assertEqual(scripted[scripted.index("--field-scripts"):],
                          ["--field-scripts", "t.json", "--seconds", "1.0", "--timeout-secs", "5"])
 
@@ -1105,7 +1370,7 @@ class FieldScripts(unittest.TestCase):
 
     def test_other_players_and_repeats_are_refused(self):
         table = str(self.table)
-        for extra in (["--policy", "p"], ["--save-manifest", "m"]):
+        for extra in (["--policy", "p"], ["--save-manifest", "m"], ["--default-pak", "no-save"]):
             self.assertIn("replaces the generic player", self.refuse_run("--field-scripts", table, *extra))
         self.assertIn("given twice", self.refuse_run("--field-scripts", table, "--field-scripts", table))
         self.assertEqual(self.files(), set())

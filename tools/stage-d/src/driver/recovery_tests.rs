@@ -1,6 +1,31 @@
 use super::*;
 
-const OLD: &str = include_str!("../../policy/explore.toml");
+// Legacy explore-v3 baseline (the exact non-recovery prefix of explore-v4.toml)
+// used to assert that explore-v4..v7 preserve the v3 schedule when no recovery fires.
+const OLD: &str = r#"schema = "fn64.stage-d.policy.v1"
+name = "explore-v3"
+seed = 1
+tap_fields = 6
+release_fields = 12
+poll_window_fields = 60
+static_fields = 45
+first_input_s = 3.0
+menu_until_s = 75.0
+nudge_initial_s = 2.0
+nudge_backoff = 1.5
+nudge_max_s = 8.0
+menu_taps = [["START"], ["A"], ["A"], ["DDOWN"], ["A"]]
+
+[wander]
+hold_min_s = 0.5
+hold_max_s = 2.5
+stick_magnitude = 70
+directions = 8
+buttons = [[], ["A"], ["B"], ["A"], ["Z"], ["A", "B"]]
+waiting_taps = [["A"], ["A"], ["START"], ["DDOWN"], ["A"]]
+nudge_every_s = 2.5
+nudge_taps = [["START"], ["DDOWN"], ["A"], ["DRIGHT"]]
+"#;
 const NEW: &str = include_str!("../../policy/explore-v4.toml");
 
 fn live(f: u64) -> FieldObservation {

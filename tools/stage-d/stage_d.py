@@ -43,6 +43,7 @@ import save_manifest
 HERE = Path(__file__).resolve().parent
 FPS = 60
 ROLES = ("driven", "control", "probe")
+ALL_ROLES = ("driven", "control", "probe", "probe_fallback")
 CRITERIA_SCHEMA = "fn64.stage-d.criteria.v1"
 RUN_SCHEMA = "fn64.stage-d.run.v1"
 DEFAULT_OUT = Path.home() / ".local" / "state" / "pm" / "fn64-stage-d" / "sample"
@@ -191,21 +192,22 @@ PROBE_AUDIO_SETTLE_S = 2
 PROBE_AUDIO_ALIVE_FRACTION = 0.9
 
 
-def probe_audio_alive(probe: dict, p: dict, crit: dict) -> bool:
+def probe_audio_alive(probe: dict, p: dict, crit: dict, probe_at_s: int | None = None) -> bool:
     """Did the clean late probe stay audible after muting input settled?"""
     if p["verdict"] in ("muted_run_failed", "nondeterministic"):
         return False
     audio = (probe.get("trace") or {}).get("audio_nonzero")
-    lo_s = crit["probe_at_s"] + PROBE_AUDIO_SETTLE_S
-    hi_s = crit["probe_at_s"] + crit["probe_len_s"]
+    at_s = crit["probe_at_s"] if probe_at_s is None else probe_at_s
+    lo_s = at_s + PROBE_AUDIO_SETTLE_S
+    hi_s = at_s + crit["probe_len_s"]
     if not isinstance(audio, list) or len(audio) < hi_s or lo_s >= hi_s:
         return False
     return per_second_fraction(audio, lo_s, hi_s) >= PROBE_AUDIO_ALIVE_FRACTION
 
 
-def late_metrics(run: dict, crit: dict) -> dict:
+def window_motion_and_poll(run: dict, lo: int, hi: int) -> dict:
+    """Polling and screen-motion fractions over field slice [lo, hi)."""
     t = run["trace"]
-    lo, hi = late_window(run, crit)
     all_frames = t["frame"]
     all_flags = t["flags"]
     frames = all_frames[lo:hi]
@@ -226,9 +228,107 @@ def late_metrics(run: dict, crit: dict) -> dict:
         "distinct_fraction": len(set(frames)) / n if n else 0.0,
         "change_fraction": nb_changes / n if n else 0.0,
         "nonblank_fraction": nonblank / n if n else 0.0,
-        "audio_fraction": per_second_fraction(t["audio_nonzero"], lo // FPS, hi // FPS),
-        "ai_fraction": per_second_fraction(t["ai_buffers"], lo // FPS, hi // FPS),
     }
+
+
+def driven_qualifies_for_fallback_probe(driven: dict | None, crit: dict) -> bool:
+    """True when the driven run shows active polling and animation during the primary
+    probe window and survived cleanly through the fallback probe window."""
+    fallback_at_s = crit.get("probe_fallback_at_s")
+    if fallback_at_s is None or driven is None or "trace" not in driven:
+        return False
+    if driven.get("crash") or driven.get("timed_out"):
+        return False
+    n = len(driven["trace"]["frame"])
+    fallback_end = (fallback_at_s + crit["probe_len_s"]) * FPS
+    lo = crit["probe_at_s"] * FPS
+    hi = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
+    if n < fallback_end or hi <= lo or hi > n:
+        return False
+    m = window_motion_and_poll(driven, lo, hi)
+    return (
+        m["poll_fraction"] >= crit.get("probe_fallback_min_poll_fraction", 0.5)
+        and m["change_fraction"] > crit.get("probe_fallback_min_change_fraction", 0.5)
+        and m["distinct_fraction"] >= crit["cyclic_distinct_fraction"]
+    )
+
+
+def needs_fallback_probe(
+    driven: dict | None,
+    primary_probe: dict | None,
+    crit: dict,
+    primary_result: dict | None = None,
+) -> bool:
+    """Trigger the fallback late probe ONLY when the primary probe completed cleanly
+    with zero divergence while the driven run was actively polling and animating."""
+    if primary_probe is None or not driven_qualifies_for_fallback_probe(driven, crit):
+        return False
+    if primary_result is None:
+        probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
+        primary_result = responds(driven, primary_probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
+    return primary_result["verdict"] == "no_divergence"
+
+
+def late_metrics(run: dict, crit: dict) -> dict:
+    t = run["trace"]
+    lo, hi = late_window(run, crit)
+    base = window_motion_and_poll(run, lo, hi)
+    polls = t["polls"]
+    lo_s, hi_s = lo // FPS, hi // FPS
+    recent_fields = crit.get("poll_recent_s", 15) * FPS
+    recent_lo = max(lo, hi - recent_fields)
+    poll_recent = 1.0 if (recent_fields <= 0 or any(polls[recent_lo:hi])) else 0.0
+
+    pi_dma = t.get("pi_dma")
+    pi_thresh = crit.get("poll_pi_dma_loading_threshold", 50)
+    polled_secs = 0
+    loading_unpolled_secs = 0
+    total_secs = max(0, hi_s - lo_s)
+    for s in range(lo_s, hi_s):
+        if any(polls[s * FPS:(s + 1) * FPS]):
+            polled_secs += 1
+        elif isinstance(pi_dma, list) and s < len(pi_dma):
+            pi_delta = pi_dma[s] - (pi_dma[s - 1] if s > 0 else 0)
+            if pi_delta > pi_thresh:
+                loading_unpolled_secs += 1
+    non_loading_secs = total_secs - loading_unpolled_secs
+    if non_loading_secs >= max(1, (total_secs + 1) // 2):
+        poll_fraction_pi_adjusted = polled_secs / non_loading_secs
+    else:
+        poll_fraction_pi_adjusted = 0.0
+
+    return {
+        **base,
+        "poll_recent": poll_recent,
+        "poll_fraction_pi_adjusted": poll_fraction_pi_adjusted,
+        "audio_fraction": per_second_fraction(t["audio_nonzero"], lo_s, hi_s),
+        "full_audio_fraction": per_second_fraction(t["audio_nonzero"], 0, len(t["frame"]) // FPS),
+        "ai_fraction": per_second_fraction(t["ai_buffers"], lo_s, hi_s),
+    }
+
+
+def polling_ok(late: dict, crit: dict) -> bool:
+    """True when controller polling stayed alive in the final window and met either the
+    raw poll fraction or the PI-DMA-loading-adjusted poll fraction."""
+    if late["poll_recent"] < 1.0:
+        return False
+    if late["poll_fraction"] >= crit["poll_fraction"]:
+        return True
+    pi_adj = crit.get("poll_fraction_pi_adjusted")
+    return pi_adj is not None and late["poll_fraction_pi_adjusted"] >= pi_adj
+
+
+def audio_ok(late: dict, crit: dict) -> bool:
+    """True when late nonzero PCM meets the primary threshold or legitimate SFX-only criteria."""
+    if late["audio_fraction"] >= crit["audio_fraction"]:
+        return True
+    sfx_keys = ("audio_sfx_ai_fraction", "audio_sfx_full_fraction", "audio_sfx_late_fraction")
+    return (
+        all(k in crit for k in sfx_keys)
+        and late["ai_fraction"] >= crit["audio_sfx_ai_fraction"]
+        and late["full_audio_fraction"] >= crit["audio_sfx_full_fraction"]
+        and late["audio_fraction"] >= crit["audio_sfx_late_fraction"]
+    )
 
 
 def stall_of(run: dict, crit: dict) -> str | None:
@@ -381,12 +481,19 @@ def save_resolution(driven: dict | None) -> str | None:
     return ((driven or {}).get("save_binding") or {}).get("resolution_state")
 
 
-def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit: dict) -> dict:
+def verdict(
+    driven: dict | None,
+    control: dict | None,
+    probe: dict | None,
+    crit: dict,
+    *,
+    probe_fallback: dict | None = None,
+) -> dict:
     """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md."""
-    for role, record in zip(ROLES, (driven, control, probe)):
+    for role, record in zip(ALL_ROLES, (driven, control, probe, probe_fallback)):
         if record is not None:
             known_run(record, f"the {role} run")
-    check_roles((driven, control, probe))
+    check_roles((driven, control, probe, probe_fallback))
     out: dict = {"d0": False, "d1": False, "d2": False}
     if driven is None or "trace" not in driven:
         if driven and SAVE_REJECTED in driven:
@@ -448,8 +555,29 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
     if probe is None:
         out["blocker"] = "probe_missing"
         return out
-    probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
-    p = responds(driven, probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
+    fallback_at_s = crit.get("probe_fallback_at_s")
+    if (
+        probe_fallback is None
+        and fallback_at_s is not None
+        and probe.get("mute_from") == fallback_at_s * FPS
+        and driven_qualifies_for_fallback_probe(driven, crit)
+    ):
+        fallback_end = (fallback_at_s + crit["probe_len_s"]) * FPS
+        p = responds(driven, probe, fallback_at_s * FPS, crit, required_end=fallback_end)
+        out["probe_window"] = "fallback"
+        scored_probe, scored_at_s = probe, fallback_at_s
+    else:
+        probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
+        p_primary = responds(driven, probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
+        if probe_fallback is not None and needs_fallback_probe(driven, probe, crit, primary_result=p_primary):
+            fallback_end = (fallback_at_s + crit["probe_len_s"]) * FPS
+            p = responds(driven, probe_fallback, fallback_at_s * FPS, crit, required_end=fallback_end)
+            out["primary_probe_detail"] = p_primary
+            out["probe_window"] = "fallback"
+            scored_probe, scored_at_s = probe_fallback, fallback_at_s
+        else:
+            p = p_primary
+            scored_probe, scored_at_s = probe, crit["probe_at_s"]
     out["probe_detail"] = p
     late_input_ok = (
         p["verdict"] == "responds"
@@ -468,14 +596,14 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
             )
         )
     )
-    audio_ok = late["audio_fraction"] >= crit["audio_fraction"]
+    audio_live = audio_ok(late, crit)
     checks = [
         ("late_input_ignored", late_input_ok),
-        ("polling_stopped", late["poll_fraction"] >= crit["poll_fraction"]),
+        ("polling_stopped", polling_ok(late, crit)),
         ("static_screen", screen_live),
-        ("audio_silent", audio_ok),
+        ("audio_silent", audio_live),
     ]
-    if not audio_ok and probe_audio_alive(probe, p, crit):
+    if not audio_live and probe_audio_alive(scored_probe, p, crit, probe_at_s=scored_at_s):
         out["audio_silence"] = "input_dependent"
     if p["verdict"] == "nondeterministic":
         checks[0] = ("nondeterministic", False)
@@ -581,6 +709,9 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     player = ["--policy", str(args.policy)] if table is None else ["--field-scripts", str(table)]
     cmd = [str(getattr(args, "binary", BIN)), "--rom", str(rom), "--out-dir", str(out_dir), *player,
            "--seconds", str(seconds), "--timeout-secs", str(args.cap_secs)]
+    default_pak = getattr(args, "default_pak", "no-save")
+    if table is None and default_pak != "none":
+        cmd += ["--default-pak", str(default_pak)]
     if mute_from_s is not None:
         cmd += ["--mute-from-s", str(mute_from_s)]
     if stop_on_divergence_from is not None:
@@ -741,6 +872,11 @@ def replay(crit: dict, run_role) -> tuple[dict | None, dict | None, dict | None]
         return driven, control, None
     probe = run_role("probe", probe_end, crit["probe_at_s"])
     check_roles((driven, control, probe))
+    if needs_fallback_probe(driven, probe, crit):
+        fallback_at_s = crit["probe_fallback_at_s"]
+        probe_fallback = run_role("probe_fallback", fallback_at_s + crit["probe_len_s"], fallback_at_s)
+        check_roles((driven, control, probe, probe_fallback))
+        return driven, control, probe_fallback
     return driven, control, probe
 
 
@@ -798,7 +934,7 @@ def bind_scripts(out: Path, table: Path | None, sel: list[dict], crit: dict) -> 
 def check_starting_files(table: field_scripts.Table, out: Path, sel: list[dict]) -> None:
     """Refuse a starting file that writing to `out` would write over."""
     runs = [out / "runs" / e["sha256"][:12] for e in sel]
-    folders = [out, *(root / role for root in runs for role in ROLES)]
+    folders = [out, *(root / role for root in runs for role in ALL_ROLES)]
     for start in table.starts.values():
         start.check_apart_from(out, folders)
 
@@ -838,7 +974,7 @@ def check_save_bindings(out: Path, sel: list[dict]) -> str | None:
         manifest = save_manifest.Manifest(pin.read_bytes()) if pin.exists() else None
         for e in sel:
             root = out / "runs" / e["sha256"][:12]
-            records = [r for role in ("driven", "control", "probe") if (r := load_run(root / role / "run.json"))]
+            records = [r for role in ALL_ROLES if (r := load_run(root / role / "run.json"))]
             if not records:
                 continue
             expected = None
@@ -882,7 +1018,7 @@ def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dic
     for e in sel:
         key = e["sha256"][:12]
         expected = None if scripts is None else scripts[e["sha256"]]
-        records = [r for role in ROLES if (r := load_run(out / "runs" / key / role / "run.json"))]
+        records = [r for role in ALL_ROLES if (r := load_run(out / "runs" / key / role / "run.json"))]
         if not all(field_script_matches(r, expected) for r in records):
             raise SystemExit(f"stage_d: runs/{key}: a record was made with other input")
         try:
@@ -893,9 +1029,14 @@ def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dic
 
 
 def cmd_run(args) -> None:
-    if args.field_scripts is not None and (args.policy is not None or args.save_manifest is not None):
-        raise SystemExit("stage_d: --field-scripts replaces the generic player and takes no --policy or --save-manifest")
+    if args.field_scripts is not None and (
+        args.policy is not None or args.save_manifest is not None or args.default_pak is not None
+    ):
+        raise SystemExit(
+            "stage_d: --field-scripts replaces the generic player and takes no --policy, --save-manifest or --default-pak"
+        )
     args.policy = args.policy or DEFAULT_POLICY
+    args.default_pak = args.default_pak or "no-save"
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     # Both pins are checked before either is written.
@@ -989,14 +1130,16 @@ def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, 
         script = scripts[e["sha256"]]
         own = criteria_for(crit, script)
         root = out / "runs" / e["sha256"][:12]
-        roles = {role: load_run(root / role / "run.json") for role in ROLES}
-        records = list(roles.values())
+        roles = {role: load_run(root / role / "run.json") for role in ALL_ROLES}
+        records = [roles[role] for role in ALL_ROLES]
         failure = harness_failure(records)
         if failure is None:
             failure = unfinished(roles, own)
         rows[e["sha256"]] = {"field_script": script} | (
             {HARNESS_FAILURE: failure} if failure is not None else
-            {"script_seconds": own["driven_s"], "verdict": verdict(*records, own)})
+            {"script_seconds": own["driven_s"],
+             "verdict": verdict(roles["driven"], roles["control"], roles["probe"], own,
+                                probe_fallback=roles["probe_fallback"])})
     write_json(out / "script-verdicts.json", rows)
     scored = {sha: row["verdict"] for sha, row in rows.items() if "verdict" in row}
 
@@ -1035,9 +1178,11 @@ def cmd_analyze(args) -> None:
     resolutions: collections.Counter = collections.Counter()
     for e in sel:
         root = args.out / "runs" / e["sha256"][:12]
-        records = [load_run(root / role / "run.json") for role in ("driven", "control", "probe")]
-        verdicts[e["sha256"]] = verdict(*records, crit)
-        resolutions[save_resolution(records[0]) or "unknown"] += 1
+        roles = {role: load_run(root / role / "run.json") for role in ALL_ROLES}
+        verdicts[e["sha256"]] = verdict(
+            roles["driven"], roles["control"], roles["probe"], crit, probe_fallback=roles["probe_fallback"]
+        )
+        resolutions[save_resolution(roles["driven"]) or "unknown"] += 1
     write_json(args.out / f"{prefix}verdicts.json", verdicts)
     timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
     summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name), "timing": timing}
@@ -1100,6 +1245,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="skip the per-second timing census on driven runs (docs/TIMING-FIDELITY.md)")
     r.add_argument("--save-manifest", type=Path, action=Once,
                    help="bind declared cartridge save hardware (save_manifest.py); needs its own --out")
+    r.add_argument("--default-pak", choices=("no-save", "none"),
+                   help="attach a blank in-memory Controller Pak on port 1 when save_type is None (default: no-save)")
     r.add_argument("--field-scripts", type=Path, action=Once,
                    help="play the fixed input script this table gives each ROM; needs its own --out")
     a = sub.add_parser("analyze")

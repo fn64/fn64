@@ -24,21 +24,32 @@ first_input_s = 3.0
 menu_until_s = 75.0
 nudge_initial_s = 2.0
 nudge_backoff = 1.5
-nudge_max_s = 8.0
-# A D-pad move before a confirm leaves two-option prompts whose cursor starts
-# on an option that returns to the same prompt (a missing-accessory "retry").
-menu_taps = [["START"], ["A"], ["A"], ["DDOWN"], ["A"]]
+nudge_max_s = 4.0
+# Prefer START/A confirms before DDOWN so default PLAY/1P/STORY options are
+# selected instead of stepping into OPTIONS/TRAINING/VERSUS; keep DDOWN->A at
+# the tail so static retry prompts still advance when confirms do not change
+# the screen.
+menu_taps = [["START"], ["A"], ["START"], ["A"], ["DDOWN"], ["A"]]
+confirm_before_dpad = true
+confirm_before_dpad_animated = true
+reset_menu_backoff_on_cut = true
 
 # Wander phase: seeded stick holds with button combinations; a static polled
-# screen (dialog, pause, game over) gets waiting_taps instead, and an animated
-# polled screen gets periodic clean taps from nudge_taps so animated title
-# loops, animated menus, and D-pad-only screens still receive START and D-pad.
+# screen (dialog, pause, game over) gets waiting_taps instead (START first to
+# unpause, B to escape submenus, DDOWN->A for sticky prompts), and an animated
+# polled screen gets periodic clean taps from nudge_taps (confirm-first) plus
+# low-entropy submenu B-escape and early probe-window START.
 [wander]
 hold_min_s = 0.5
 hold_max_s = 2.5
 stick_magnitude = 70
 directions = 8
 buttons = [[], ["A"], ["B"], ["A"], ["Z"], ["A", "B"]]
-waiting_taps = [["A"], ["A"], ["START"], ["DDOWN"], ["A"]]
+waiting_taps = [["START"], ["A"], ["B"], ["DDOWN"], ["A"]]
 nudge_every_s = 2.5
-nudge_taps = [["START"], ["DDOWN"], ["A"], ["DRIGHT"]]
+nudge_taps = [["START"], ["A"], ["DDOWN"], ["DRIGHT"]]
+reset_waiting_on_motion_fields = 120
+submenu_escape_window_fields = 360
+submenu_escape_max_hashes = 16
+submenu_escape_cooldown_fields = 300
+early_probe_start_s = [100.0, 140.0]

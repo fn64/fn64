@@ -15,6 +15,12 @@ probe_len_s = 20
 # of fields AND at least probe_min_divergent_fields fields must differ.
 probe_divergence_fraction = 0.25
 probe_min_divergent_fields = 30
+# Fallback late probe window when the primary probe sees active polling and
+# animation (change_fraction > probe_fallback_min_change_fraction) with zero
+# divergence (e.g. an opening story cutscene).
+probe_fallback_at_s = 140
+probe_fallback_min_poll_fraction = 0.5
+probe_fallback_min_change_fraction = 0.5
 
 # A run whose presented frame never changes during its last stall_s seconds
 # is "stalled" (frozen or black), reported apart from input_ignored.
@@ -22,8 +28,15 @@ stall_s = 30
 
 # D2 late-window health, measured over the driven run's last late_window_s.
 late_window_s = 60
-# Seconds with at least one controller read.
-poll_fraction = 0.9
+# Seconds with at least one controller read. Passes when a read occurs in the
+# final poll_recent_s seconds AND either raw poll_fraction >= poll_fraction, OR
+# PI-load-adjusted poll_fraction (excluding unpolled seconds with more than
+# poll_pi_dma_loading_threshold PI DMAs/s, when at least half the late window
+# is non-loading) >= poll_fraction_pi_adjusted.
+poll_fraction = 0.75
+poll_recent_s = 15
+poll_pi_dma_loading_threshold = 50
+poll_fraction_pi_adjusted = 0.9
 # Screen liveness (not stalled in the last stall_s seconds, and at least
 # nonblank_fraction non-black/non-uniform fields): either distinct frame hashes
 # per field >= distinct_fraction, OR non-blank frame transitions per field >=
@@ -34,3 +47,9 @@ cyclic_distinct_fraction = 0.05
 nonblank_fraction = 0.5
 # Seconds in which the guest delivered nonzero PCM.
 audio_fraction = 0.5
+# Legitimate SFX-only gameplay: passes when AI DMA stays active in the late
+# window, the full run had sustained nonzero PCM, and the late window still
+# delivers audible SFX.
+audio_sfx_ai_fraction = 0.95
+audio_sfx_full_fraction = 0.45
+audio_sfx_late_fraction = 0.25

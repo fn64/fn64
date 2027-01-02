@@ -85,6 +85,14 @@ impl Budget {
     }
 }
 
+/// Whether to attach a blank in-memory Controller Pak when the booted ROM has no cart save chip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DefaultPak {
+    #[default]
+    None,
+    NoSave,
+}
+
 #[derive(Clone)]
 struct Args {
     rom: PathBuf,
@@ -110,6 +118,7 @@ struct Args {
     /// The shell's save directory layout; `None` keeps the cartridge save in memory.
     save_dir: Option<PathBuf>,
     controller_pak: bool,
+    default_pak: DefaultPak,
     save_chips: Option<PathBuf>,
     /// Diagnostic: start CP0 Count this many ticks late. Such a run is never scored.
     diag_clock_shift: Option<u32>,
@@ -124,7 +133,7 @@ struct Args {
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> (--policy <policy.toml> | --field-scripts <table.json>) \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
-[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS] [--diag-unchecked-stamp] [--pad-from <socket> --start <start.json>]";
+[--save-dir <dir> [--controller-pak] | --save-chips <table.json> | --default-pak none|no-save] [--diag-clock-shift TICKS] [--diag-unchecked-stamp] [--pad-from <socket> --start <start.json>]";
 
 impl Args {
     /// The schema of every record this process writes, whatever ends the run.
@@ -159,6 +168,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut audio_stages = false;
     let mut save_dir = None;
     let mut controller_pak = false;
+    let mut default_pak: Option<DefaultPak> = None;
     let mut save_chips = None;
     let mut diag_clock_shift = None;
     let mut diag_unchecked_stamp = false;
@@ -189,6 +199,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--audio-stages" => audio_stages = true,
             "--save-dir" => save_dir = Some(PathBuf::from(value("--save-dir"))),
             "--controller-pak" => controller_pak = true,
+            "--default-pak" => {
+                let mode = match value("--default-pak").as_str() {
+                    "none" => DefaultPak::None,
+                    "no-save" => DefaultPak::NoSave,
+                    other => panic!("unknown --default-pak {other}"),
+                };
+                assert!(default_pak.replace(mode).is_none(), "--default-pak given twice");
+            }
             "--save-chips" => {
                 let path = PathBuf::from(value("--save-chips"));
                 assert!(save_chips.replace(path).is_none(), "--save-chips given twice");
@@ -245,11 +263,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     );
     assert!(save_chips.is_none() || save_dir.is_none(), "--save-chips requires fresh in-memory saves");
     assert!(!controller_pak || save_dir.is_some(), "--controller-pak needs --save-dir");
+    let default_pak = default_pak.unwrap_or(DefaultPak::None);
+    if default_pak != DefaultPak::None {
+        assert!(
+            save_dir.is_none() && save_chips.is_none() && !controller_pak,
+            "--default-pak no-save requires fresh in-memory saves without --save-dir, --controller-pak or --save-chips"
+        );
+    }
     if field_scripts.is_some() {
         assert!(policy.is_none(), "--field-scripts replaces the generic player; do not give --policy");
         assert!(
-            save_dir.is_none() && save_chips.is_none() && save_manifest.is_none(),
-            "--field-scripts takes no --save-dir, --save-chips or --save-manifest"
+            save_dir.is_none() && save_chips.is_none() && save_manifest.is_none() && default_pak == DefaultPak::None,
+            "--field-scripts takes no --save-dir, --save-chips, --save-manifest or --default-pak"
         );
         assert!(save_type.is_none(), "--field-scripts takes no --save-type; the table's start names it");
     } else {
@@ -261,7 +286,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         assert!(ffmpeg.is_some(), "--pad-from needs --ffmpeg (the pictures are encoded as PNG)");
         assert!(
             field_scripts.is_none() && save_type.is_none() && save_manifest.is_none() && save_dir.is_none()
-                && save_chips.is_none() && mute_from_s.is_none() && stop_on_divergence_from.is_none(),
+                && save_chips.is_none() && default_pak == DefaultPak::None && mute_from_s.is_none()
+                && stop_on_divergence_from.is_none(),
             "--pad-from takes no other player, save setup, mute or reference"
         );
     }
@@ -284,6 +310,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         audio_stages,
         save_dir,
         controller_pak,
+        default_pak,
         save_chips,
         diag_clock_shift,
         diag_unchecked_stamp,
@@ -364,6 +391,10 @@ struct Trace {
     /// Cumulative SI DMAs started (all PIF traffic, not only pad reads),
     /// sampled once per second: the guest's side of the polling cadence.
     si_dma: Vec<u64>,
+    /// Cumulative PI DMAs started, sampled once per second: distinguishes
+    /// heavy cartridge loading pauses from true polling hangs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pi_dma: Vec<u64>,
     gfx_tasks: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     at_1500: Option<ShortBoundary>,
@@ -1106,6 +1137,13 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         fn64_abi::attach_controller_pak(0, pak);
         (file, existed)
     });
+    if args.default_pak == DefaultPak::NoSave
+        && info.save_type == "None"
+        && power_on.accessory == Held::None
+    {
+        fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
+        power_on.accessory = Held::Blank;
+    }
     let cart = cart_at_start.take().map(|(path, held)| {
         power_on.save = held;
         path
@@ -1337,7 +1375,9 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         let audio_stage_row = fn64_abi::audio_stage_counts()
             .map(|stages| audio_stage_row(audio_stats, fn64_abi::rsp_task_starts(), stages));
         let ai_rate_hz = fn64_abi::ai_rate_hz().unwrap_or(0);
-        let si_dma = fn64_abi::device_trace_summary().si_dma_started;
+        let trace_summary = fn64_abi::device_trace_summary();
+        let si_dma = trace_summary.si_dma_started;
+        let pi_dma = trace_summary.pi_dma_started;
         let snap = args.snap_every_fields > 0
             && (field / args.snap_every_fields) != ((field + delta) / args.snap_every_fields);
         with_run(|run| {
@@ -1378,6 +1418,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
                     t.ai_buffers.push(audio_stats.ai_buffers);
                     t.audio_nonzero.push(audio_stats.nonzero_samples);
                     t.si_dma.push(si_dma);
+                    t.pi_dma.push(pi_dma);
                     if let (Some(rows), Some(row)) = (audio_stages.as_mut(), &audio_stage_row) {
                         rows.push(row.clone());
                     }
@@ -1628,6 +1669,35 @@ mod tests {
         for extra in [["--save-chips", "a", "--save-dir", "dir"], ["--save-chips", "a", "--save-chips", "b"]] {
             assert!(parsed(&extra).is_err());
         }
+    }
+
+    #[test]
+    fn default_pak_is_opt_in_validated_and_mutually_exclusive_with_other_pak_modes() {
+        assert_eq!(parsed(&[]).unwrap().default_pak, DefaultPak::None);
+        assert_eq!(parsed(&["--default-pak", "none"]).unwrap().default_pak, DefaultPak::None);
+        assert_eq!(parsed(&["--default-pak", "no-save"]).unwrap().default_pak, DefaultPak::NoSave);
+        assert_eq!(
+            parsed(&["--default-pak", "no-save", "--save-manifest", "m"]).unwrap().default_pak,
+            DefaultPak::NoSave
+        );
+        assert_eq!(
+            parsed(&["--default-pak", "no-save", "--save-type", "eeprom4k"]).unwrap().default_pak,
+            DefaultPak::NoSave
+        );
+        for bad in [
+            &["--default-pak", "bogus"][..],
+            &["--default-pak", "no-save", "--default-pak", "none"],
+            &["--default-pak", "no-save", "--save-dir", "d"],
+            &["--default-pak", "no-save", "--save-dir", "d", "--controller-pak"],
+            &["--default-pak", "no-save", "--save-chips", "c"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+        let script_with_pak: Vec<String> = ["--rom", "r", "--out-dir", "o", "--field-scripts", "t", "--default-pak", "no-save"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(std::panic::catch_unwind(|| parse_args(script_with_pak)).is_err());
     }
 
     #[test]

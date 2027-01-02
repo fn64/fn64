@@ -40,6 +40,14 @@ fn default_semi_static_tile_l1() -> u16 {
     18
 }
 
+fn default_submenu_max_hashes() -> usize {
+    16
+}
+
+fn default_submenu_cooldown() -> u64 {
+    300
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
     pub buttons: u16,
@@ -135,6 +143,16 @@ struct RawWander {
     nudge_every_s: Option<f64>,
     #[serde(default)]
     nudge_taps: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    reset_waiting_on_motion_fields: u64,
+    #[serde(default)]
+    submenu_escape_window_fields: usize,
+    #[serde(default = "default_submenu_max_hashes")]
+    submenu_escape_max_hashes: usize,
+    #[serde(default = "default_submenu_cooldown")]
+    submenu_escape_cooldown_fields: u64,
+    #[serde(default)]
+    early_probe_start_s: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +194,11 @@ pub struct Policy {
     waiting_taps: Vec<u16>,
     wander_nudge_fields: Option<u64>,
     wander_nudge_taps: Vec<u16>,
+    reset_waiting_on_motion_fields: u64,
+    submenu_escape_window_fields: usize,
+    submenu_escape_max_hashes: usize,
+    submenu_escape_cooldown_fields: u64,
+    early_probe_start_fields: Vec<u64>,
     recovery: Option<Rules>,
 }
 
@@ -311,6 +334,28 @@ impl Policy {
                     ));
                 }
             };
+        let menu_until_field = secs(raw.menu_until_s, "menu_until_s")?;
+        if raw.wander.submenu_escape_window_fields > 0
+            && (raw.wander.submenu_escape_max_hashes == 0
+                || raw.wander.submenu_escape_cooldown_fields == 0)
+        {
+            return Err(PolicyError::Invalid(
+                "wander.submenu_escape_max_hashes and cooldown must be > 0 when submenu_escape_window_fields is enabled",
+            ));
+        }
+        let mut early_probe_start_fields = raw
+            .wander
+            .early_probe_start_s
+            .iter()
+            .map(|&s| secs(s, "wander.early_probe_start_s"))
+            .collect::<Result<Vec<_>, _>>()?;
+        early_probe_start_fields.sort_unstable();
+        early_probe_start_fields.dedup();
+        if early_probe_start_fields.iter().any(|&f| f < menu_until_field) {
+            return Err(PolicyError::Invalid(
+                "wander.early_probe_start_s must be >= menu_until_s",
+            ));
+        }
         Ok(Self {
             name: raw.name,
             sha256_hex: Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(),
@@ -321,7 +366,7 @@ impl Policy {
             poll_window_fields: raw.poll_window_fields,
             static_fields: raw.static_fields,
             first_input_field: secs(raw.first_input_s, "first_input_s")?,
-            menu_until_field: secs(raw.menu_until_s, "menu_until_s")?,
+            menu_until_field,
             nudge_initial_fields,
             nudge_backoff: raw.nudge_backoff,
             nudge_max_fields,
@@ -350,6 +395,11 @@ impl Policy {
             waiting_taps,
             wander_nudge_fields,
             wander_nudge_taps,
+            reset_waiting_on_motion_fields: raw.wander.reset_waiting_on_motion_fields,
+            submenu_escape_window_fields: raw.wander.submenu_escape_window_fields,
+            submenu_escape_max_hashes: raw.wander.submenu_escape_max_hashes,
+            submenu_escape_cooldown_fields: raw.wander.submenu_escape_cooldown_fields,
+            early_probe_start_fields,
         })
     }
 }
@@ -528,6 +578,11 @@ pub struct Driver {
     pending_wander_start_visual: Option<visual::FrameVisualSummary>,
     pending_wander_start_cut: Option<PendingWanderStartCut>,
     pulsing_watch: Option<PulsingMenuWatch>,
+    wander_motion_fields: u64,
+    wander_motion_changes: u64,
+    submenu_window: VecDeque<(bool, Option<u64>)>,
+    last_submenu_escape: Option<u64>,
+    next_probe_start_idx: usize,
 }
 
 impl Driver {
@@ -575,6 +630,11 @@ impl Driver {
             pending_wander_start_visual: None,
             pending_wander_start_cut: None,
             pulsing_watch: None,
+            wander_motion_fields: 0,
+            wander_motion_changes: 0,
+            submenu_window: VecDeque::new(),
+            last_submenu_escape: None,
+            next_probe_start_idx: 0,
         }
     }
 
@@ -798,6 +858,55 @@ impl Driver {
                 self.pulsing_watch = None;
             }
         }
+        if field >= self.policy.menu_until_field {
+            if self.policy.reset_waiting_on_motion_fields > 0 {
+                if obs.frame_changed {
+                    self.wander_motion_changes = self.wander_motion_changes.saturating_add(1);
+                }
+                if !self.waiting(field) {
+                    self.wander_motion_fields = self.wander_motion_fields.saturating_add(1);
+                }
+                if self.wander_motion_fields >= self.policy.reset_waiting_on_motion_fields
+                    && self.wander_motion_changes >= 10
+                {
+                    self.waiting_cursor = 0;
+                }
+            }
+            if self.policy.submenu_escape_window_fields > 0 {
+                if self.submenu_window.len() == self.policy.submenu_escape_window_fields {
+                    self.submenu_window.pop_front();
+                }
+                self.submenu_window.push_back((obs.polled, obs.lit_hash));
+            }
+        }
+    }
+
+    fn in_low_entropy_submenu(&self, field: u64) -> bool {
+        let win = self.policy.submenu_escape_window_fields;
+        if win == 0 || self.submenu_window.len() < win {
+            return false;
+        }
+        if self.last_submenu_escape.is_some_and(|last| {
+            field.saturating_sub(last) < self.policy.submenu_escape_cooldown_fields
+        }) {
+            return false;
+        }
+        let mut polled = 0usize;
+        let mut lit = 0usize;
+        let mut unique = BTreeSet::new();
+        for &(was_polled, hash) in &self.submenu_window {
+            if was_polled {
+                polled += 1;
+            }
+            if let Some(h) = hash {
+                lit += 1;
+                unique.insert(h);
+                if unique.len() > self.policy.submenu_escape_max_hashes {
+                    return false;
+                }
+            }
+        }
+        polled * 2 >= win && lit * 4 >= win * 3 && !unique.is_empty()
     }
 
     fn polling(&self, field: u64) -> bool {
@@ -1026,8 +1135,44 @@ impl Driver {
         } else if self.waiting(field) {
             let b = p.waiting_taps[self.waiting_cursor % p.waiting_taps.len()];
             self.waiting_cursor += 1;
+            self.wander_motion_fields = 0;
+            self.wander_motion_changes = 0;
             self.last_wander_nudge = Some(field);
+            if (b & START_MASK) != 0 {
+                while p
+                    .early_probe_start_fields
+                    .get(self.next_probe_start_idx)
+                    .is_some_and(|&target| field >= target)
+                {
+                    self.next_probe_start_idx += 1;
+                }
+            }
             Some(self.tap(field, b, Reason::Waiting))
+        } else if p
+            .early_probe_start_fields
+            .get(self.next_probe_start_idx)
+            .is_some_and(|&target| field >= target)
+        {
+            while p
+                .early_probe_start_fields
+                .get(self.next_probe_start_idx)
+                .is_some_and(|&target| field >= target)
+            {
+                self.next_probe_start_idx += 1;
+            }
+            if self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.suppress_wander_start(false))
+            {
+                self.next_free = field + p.tap_fields + p.release_fields;
+                None
+            } else {
+                self.last_wander_nudge = Some(field);
+                // Align the regular wander nudge cycle after START so A/DDOWN/DRIGHT follow.
+                self.wander_nudge_cursor = 1;
+                Some(self.tap(field, START_MASK, Reason::Nudge))
+            }
         } else if p.wander_nudge_fields.is_some_and(|every| {
             let since = self
                 .last_wander_nudge
@@ -1084,7 +1229,10 @@ impl Driver {
                     }
                 }
             }
-            if b == START_MASK
+            if b != START_MASK && self.in_low_entropy_submenu(field) {
+                self.last_submenu_escape = Some(field);
+                Some(self.tap(field, B_MASK, Reason::MenuExit))
+            } else if b == START_MASK
                 && self
                     .recovery
                     .as_ref()
@@ -1277,6 +1425,14 @@ mod tests {
             Policy::parse(&EXPLORE.replace("nudge_every_s = 2.5\n", "")),
             Err(PolicyError::Invalid(_))
         ));
+        assert!(matches!(
+            Policy::parse(&EXPLORE.replace("early_probe_start_s = [100.0, 140.0]", "early_probe_start_s = [60.0]")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&EXPLORE.replace("submenu_escape_max_hashes = 16", "submenu_escape_max_hashes = 0")),
+            Err(PolicyError::Invalid(_))
+        ));
         // Omitting both wander.nudge_* keys remains valid (legacy explore-v2 shape).
         let legacy = EXPLORE
             .lines()
@@ -1284,6 +1440,133 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         Policy::parse(&legacy).unwrap();
+    }
+
+    #[test]
+    fn shipped_policy_is_confirm_first_caps_nudge_at_4s_and_has_b_escape() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        let dpad = DUP_MASK | DDOWN_MASK | button_mask("DLEFT").unwrap() | DRIGHT_MASK;
+        assert_eq!(p.nudge_max_fields, 4 * FIELDS_PER_SECOND);
+        assert!(p.menu_taps.len() >= 6);
+        assert!(p.menu_taps[..4].iter().all(|&b| (b & dpad) == 0));
+        assert_eq!(p.wander_nudge_taps[0], START_MASK);
+        assert_eq!(p.wander_nudge_taps[1], A_MASK);
+        assert_eq!(p.waiting_taps[0], START_MASK);
+        assert!(p.waiting_taps.contains(&B_MASK));
+        assert_eq!(
+            p.early_probe_start_fields,
+            vec![100 * FIELDS_PER_SECOND, 140 * FIELDS_PER_SECOND]
+        );
+    }
+
+    #[test]
+    fn confirm_before_dpad_skips_ddown_when_confirm_advances_menu() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        // Each static confirm advances to a new screen hash, so DDOWN must be skipped
+        // in favor of confirming the default item on the newly entered screen.
+        let mut d = Driver::new(p.clone());
+        let mut screen = 1u64;
+        let mut holds = Vec::new();
+        for f in 0..1200 {
+            let (_, started) = d.pad_for(f);
+            if let Some(h) = started {
+                holds.push(h);
+            }
+            let prev_screen = screen;
+            if holds.last().is_some_and(|h| f == h.to_field && (h.pad.buttons == START_MASK || h.pad.buttons == A_MASK)) {
+                screen += 1;
+            }
+            d.observe(
+                f,
+                FieldObservation {
+                    polled: true,
+                    frame_changed: screen != prev_screen,
+                    lit_hash: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(holds.len() >= 6, "{holds:?}");
+        assert!(
+            holds.iter().all(|h| (h.pad.buttons & DPAD_MASK) == 0),
+            "DDOWN must be withheld when prior confirm changed screen: {holds:?}"
+        );
+    }
+
+    #[test]
+    fn low_entropy_submenu_triggers_b_escape_while_high_entropy_gameplay_does_not() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        // Blinking 4-frame submenu during wander: low entropy triggers clean B MenuExit.
+        let submenu_holds = run(&p, p.menu_until_field + 1800, |f| FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f % 4),
+            ..Default::default()
+        });
+        let b_escapes: Vec<_> = submenu_holds
+            .iter()
+            .filter(|h| h.reason == Reason::MenuExit && h.pad.buttons == B_MASK)
+            .collect();
+        assert!(!b_escapes.is_empty(), "expected B escape on low-entropy submenu");
+        assert!(b_escapes.iter().all(|h| h.pad.stick_x == 0 && h.pad.stick_y == 0));
+
+        // Negative control: high-entropy gameplay never triggers MenuExit B escape.
+        let gameplay_holds = run(&p, p.menu_until_field + 1800, |f| FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f + 1),
+            ..Default::default()
+        });
+        assert!(
+            gameplay_holds.iter().all(|h| h.reason != Reason::MenuExit),
+            "high-entropy gameplay must not trigger submenu B escape"
+        );
+    }
+
+    #[test]
+    fn pause_waiting_resets_to_start_and_probe_windows_fire_early_start() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        // First static wait at 76s consumes START and A; then 5s of motion at 79..84s resets
+        // waiting_cursor so a new static PAUSE screen at 84s receives START first.
+        let holds = run(&p, 90 * FIELDS_PER_SECOND, |f| {
+            let moving = (79 * FIELDS_PER_SECOND..84 * FIELDS_PER_SECOND).contains(&f)
+                || f < 76 * FIELDS_PER_SECOND;
+            FieldObservation {
+                polled: true,
+                frame_changed: moving,
+                lit_hash: Some(if moving { f + 1 } else { 999 }),
+                ..Default::default()
+            }
+        });
+        let pause_taps: Vec<_> = holds
+            .iter()
+            .filter(|h| h.from_field >= 84 * FIELDS_PER_SECOND && h.reason == Reason::Waiting)
+            .collect();
+        assert!(!pause_taps.is_empty(), "expected waiting taps on pause screen");
+        assert_eq!(pause_taps[0].pad.buttons, START_MASK, "PAUSE screen must receive START first");
+
+        // Both probe windows [100s, 120s] and [140s, 160s] deliver an early START within 3s across seeds.
+        let obs = |f: u64| FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f + 1),
+            ..Default::default()
+        };
+        for seed in 1..=10 {
+            let seeded = Policy::parse(&EXPLORE.replace("seed = 1", &format!("seed = {seed}"))).unwrap();
+            let h = run(&seeded, 160 * FIELDS_PER_SECOND, obs);
+            for probe_start in [100 * FIELDS_PER_SECOND, 140 * FIELDS_PER_SECOND] {
+                let first_start = h
+                    .iter()
+                    .find(|x| x.from_field >= probe_start && x.pad.buttons == START_MASK)
+                    .expect("START in probe window");
+                assert!(
+                    first_start.from_field <= probe_start + 3 * FIELDS_PER_SECOND,
+                    "seed {seed} probe {probe_start} fired START too late at {}",
+                    first_start.from_field
+                );
+            }
+        }
     }
 }
 

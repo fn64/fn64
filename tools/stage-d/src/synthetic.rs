@@ -493,6 +493,69 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
 }
 
 #[test]
+fn default_pak_no_save_attaches_blank_pak_only_for_save_free_roms() {
+    let lab = Lab::new("default-pak-nosave");
+    let policy = lab.at("policy.toml");
+    std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
+
+    // 1. Save-free ROM (`save_type == "None"`): `--default-pak no-save` attaches a blank Controller Pak
+    // and records `pi_dma` once per second; omitting it (or `--default-pak none`) leaves accessory none.
+    let (code, plain, stderr) = lab.probe("plain", 120, &["--policy", &policy]);
+    assert_eq!(code, 0, "{stderr}");
+    let plain = plain.unwrap();
+    assert_eq!(plain["power_on"], json!({"save_type": "None", "save": "blank", "accessory": "none"}));
+    assert_eq!(plain["trace"]["pi_dma"].as_array().unwrap().len(), 2);
+
+    let (code, auto_pak, stderr) =
+        lab.probe("auto-pak", 120, &["--policy", &policy, "--default-pak", "no-save"]);
+    assert_eq!(code, 0, "{stderr}");
+    let auto_pak = auto_pak.unwrap();
+    assert_eq!(auto_pak["power_on"], json!({"save_type": "None", "save": "blank", "accessory": "blank"}));
+    assert_ne!(auto_pak["timing_stamp"], plain["timing_stamp"]);
+
+    let (code, explicit_none, stderr) =
+        lab.probe("explicit-none", 60, &["--policy", &policy, "--default-pak", "none"]);
+    assert_eq!(code, 0, "{stderr}");
+    let explicit_none = explicit_none.unwrap();
+    assert_eq!(explicit_none["power_on"]["accessory"], "none");
+    assert_eq!(explicit_none["timing_stamp"], plain["timing_stamp"]);
+
+    // 2. Negative control: Cart-RAM-present ROMs (inferred SRAM, or explicit EEPROM / Flash)
+    // do NOT receive an unsolicited Controller Pak even when `--default-pak no-save` is passed.
+    for (name, save_flag, expected_save) in [
+        ("eeprom4k", "eeprom4k", "Eeprom4k"),
+        ("flash", "flash", "FlashRam"),
+        ("sram", "sram", "SramBanked"),
+    ] {
+        let (code, rec, stderr) = lab.probe(
+            name,
+            60,
+            &["--policy", &policy, "--save-type", save_flag, "--default-pak", "no-save"],
+        );
+        assert_eq!(code, 0, "{name}: {stderr}");
+        let rec = rec.unwrap();
+        assert_eq!(rec["power_on"]["save_type"], expected_save, "{name}");
+        assert_eq!(rec["power_on"]["accessory"], "none", "{name} must not get unsolicited pak");
+    }
+
+    // 3. Inferred SRAM ROM (`Seed::Saves` performs SRAM PI DMA and reads Joybus accessory):
+    // `--default-pak no-save` leaves accessory `none` and matches the trace without the flag.
+    let sram_lab = Lab::with("default-pak-inferred-sram", cartridge(None, Seed::Saves));
+    let sram_policy = sram_lab.at("policy.toml");
+    std::fs::write(&sram_policy, include_str!("../policy/explore.toml")).unwrap();
+    let (c1, base_sram, e1) = sram_lab.probe("base", 60, &["--policy", &sram_policy]);
+    assert_eq!(c1, 0, "{e1}");
+    let (c2, auto_sram, e2) =
+        sram_lab.probe("auto", 60, &["--policy", &sram_policy, "--default-pak", "no-save"]);
+    assert_eq!(c2, 0, "{e2}");
+    let (base_sram, auto_sram) = (base_sram.unwrap(), auto_sram.unwrap());
+    assert_eq!(auto_sram["power_on"]["save_type"], "SramBanked");
+    assert_eq!(auto_sram["power_on"]["accessory"], "none");
+    assert_eq!(auto_sram["timing_stamp"], base_sram["timing_stamp"]);
+    assert_eq!(auto_sram["trace"], base_sram["trace"]);
+}
+
+#[test]
 fn a_script_with_another_stamp_plays_only_when_asked_and_is_never_a_result() {
     let lab = Lab::new("stamps");
     let ours = lab.stamp();
