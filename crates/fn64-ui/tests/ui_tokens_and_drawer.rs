@@ -1,5 +1,8 @@
+use egui::{Pos2, Rect, Stroke, StrokeKind};
 use fn64_ui::couch::glyphs::{InputGlyphSet, UiAction};
-use fn64_ui::couch::{CouchCommand, CouchUi, GameSnapshot};
+use fn64_ui::couch::{
+    ControlsState, CouchCommand, CouchUi, GameSnapshot, RoomInfo, UiScaleMode, FOCUS_RING,
+};
 use fn64_ui::GamepadNavEvent;
 
 fn collect_text_sizes(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32)>) {
@@ -28,6 +31,54 @@ fn frame_text_sizes(frame: &fn64_ui::couch::CouchFrame) -> Vec<(String, f32)> {
         collect_text_sizes(&clipped.shape, &mut out);
     }
     out
+}
+
+fn find_label_rect(frame: &fn64_ui::couch::CouchFrame, needle: &str) -> Option<(Rect, Rect)> {
+    for clipped in &frame.full_output.shapes {
+        if let egui::epaint::Shape::Text(text) = &clipped.shape {
+            if text.galley.text() == needle {
+                return Some((text.visual_bounding_rect(), clipped.clip_rect));
+            }
+        }
+    }
+    None
+}
+
+fn has_focus_ring_near(
+    frame: &fn64_ui::couch::CouchFrame,
+    target: Rect,
+    expected_width: f32,
+) -> bool {
+    frame.full_output.shapes.iter().any(|clipped| {
+        matches!(
+            &clipped.shape,
+            egui::epaint::Shape::Rect(r)
+                if r.stroke == Stroke::new(expected_width, FOCUS_RING)
+                    && r.stroke_kind == StrokeKind::Outside
+                    && r.rect.contains_rect(target)
+                    && r.rect.height() <= 64.0
+        )
+    })
+}
+
+fn click_pos(ui: &mut CouchUi, pos: Pos2, snap: &GameSnapshot<'_>) {
+    ui.push_event(egui::Event::PointerMoved(pos));
+    ui.push_event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut down = ui.run_game((1280, 720), 1.0, snap);
+    down.full_output.textures_delta.clear();
+    ui.push_event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut up = ui.run_game((1280, 720), 1.0, snap);
+    up.full_output.textures_delta.clear();
 }
 
 #[test]
@@ -188,4 +239,196 @@ fn leave_match_gamepad_activate_moves_focus_to_stay_and_never_reopens_on_confirm
     let mut left = ui.run_game((1280, 720), 1.0, &snap);
     left.full_output.textures_delta.clear();
     assert_eq!(left.commands, [CouchCommand::ReturnToLibrary]);
+}
+
+#[test]
+fn couch_ui_tv_scale_mode_paints_2pt_focus_ring_on_production_path() {
+    let snap = GameSnapshot {
+        game_title: Some("Sample Cartridge"),
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..GameSnapshot::default()
+    };
+    for (mode, viewport, os_scale, expected_w) in [
+        (UiScaleMode::Compact, (1280, 720), 1.0, 1.5),
+        (UiScaleMode::Couch, (1280, 720), 1.0, 1.5),
+        (UiScaleMode::Tv, (1280, 720), 1.0, 2.0),
+        (UiScaleMode::Compact, (2560, 1440), 2.0, 1.5),
+        (UiScaleMode::Couch, (2560, 1440), 2.0, 1.5),
+        (UiScaleMode::Tv, (2560, 1440), 2.0, 2.0),
+    ] {
+        let mut ui = CouchUi::new();
+        ui.set_ui_scale_mode(mode);
+        ui.set_quick_drawer_open(true);
+        // Frame 1 requests focus on Resume; Frame 2 paints focused Resume with the
+        // production-path focus ring weight derived from CouchUi's active scale.
+        let mut f1 = ui.run_game(viewport, os_scale, &snap);
+        f1.full_output.textures_delta.clear();
+        let mut f2 = ui.run_game(viewport, os_scale, &snap);
+        let (resume_rect, _) =
+            find_label_rect(&f2, "Resume").expect("Resume label must be painted");
+        let has_expected = has_focus_ring_near(&f2, resume_rect, expected_w);
+        f2.full_output.textures_delta.clear();
+        assert!(
+            has_expected,
+            "{mode:?} @ {os_scale}x: expected {expected_w}pt FOCUS_RING around Resume {resume_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn leave_match_first_frame_shows_stay_focus_ring_and_handles_rapid_confirm() {
+    let snap = GameSnapshot {
+        in_match: true,
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..GameSnapshot::default()
+    };
+
+    // 1. Verify the VERY FIRST confirmation frame paints Stay's focus ring and stays unclipped.
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    let mut init = ui.run_game((1280, 720), 1.0, &snap);
+    init.full_output.textures_delta.clear();
+    let _ = ui.handle_gamepad_nav(GamepadNavEvent::Up);
+    let mut on_footer = ui.run_game((1280, 720), 1.0, &snap);
+    on_footer.full_output.textures_delta.clear();
+    let _ = ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    let mut activated = ui.run_game((1280, 720), 1.0, &snap);
+    activated.full_output.textures_delta.clear();
+
+    let mut first_confirm = ui.run_game((1280, 720), 1.0, &snap);
+    let (stay_rect, stay_clip) =
+        find_label_rect(&first_confirm, "Stay").expect("Stay must appear on first confirm frame");
+    assert!(
+        stay_clip.contains_rect(stay_rect),
+        "Stay label {stay_rect:?} clipped by {stay_clip:?}"
+    );
+    assert!(
+        has_focus_ring_near(&first_confirm, stay_rect, 1.5),
+        "first confirmation frame must immediately paint Stay's focus ring"
+    );
+    first_confirm.full_output.textures_delta.clear();
+
+    // 2. Rapid double-tap Activate (ZERO idle repaint frame between opening and confirming)
+    // must immediately dismiss via Stay without leaving or reopening.
+    let mut rapid_ui = CouchUi::new();
+    rapid_ui.set_quick_drawer_open(true);
+    let mut r_init = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    r_init.full_output.textures_delta.clear();
+    let _ = rapid_ui.handle_gamepad_nav(GamepadNavEvent::Up);
+    let mut r_footer = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    r_footer.full_output.textures_delta.clear();
+    let _ = rapid_ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    let mut r_open = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    r_open.full_output.textures_delta.clear();
+    assert!(r_open.commands.is_empty());
+
+    // Second Activate arrives BEFORE any idle repaint frame!
+    let _ = rapid_ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    let mut r_second = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    r_second.full_output.textures_delta.clear();
+    assert!(
+        r_second.commands.is_empty(),
+        "rapid second Activate must select Stay, not emit {:?}",
+        r_second.commands
+    );
+    let mut r_after = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    let after_texts = frame_text_sizes(&r_after);
+    r_after.full_output.textures_delta.clear();
+    assert!(
+        !after_texts
+            .iter()
+            .any(|(t, _)| t == "Leave this online match and return to Library?"),
+        "rapid second Activate must dismiss via Stay, not keep/reopen prompt"
+    );
+}
+
+#[test]
+fn leave_match_mouse_click_then_gamepad_confirm_dismisses_via_stay() {
+    let snap = GameSnapshot {
+        in_match: true,
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..GameSnapshot::default()
+    };
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    let mut frame = ui.run_game((1280, 720), 1.0, &snap);
+    let (leave_rect, _) = find_label_rect(&frame, "Leave Match").expect("footer Leave Match");
+    frame.full_output.textures_delta.clear();
+
+    // Open Leave Match with a mouse click (switches FocusGraph to Pointer mode).
+    click_pos(&mut ui, leave_rect.center(), &snap);
+    let mut confirm = ui.run_game((1280, 720), 1.0, &snap);
+    assert!(find_label_rect(&confirm, "Stay").is_some());
+    confirm.full_output.textures_delta.clear();
+
+    // Now press Gamepad A / Confirm from Pointer mode -> must dismiss via Stay!
+    let _ = ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    let mut after = ui.run_game((1280, 720), 1.0, &snap);
+    after.full_output.textures_delta.clear();
+    assert!(
+        after.commands.is_empty(),
+        "mouse->gamepad Confirm must select Stay, not emit {:?}",
+        after.commands
+    );
+    let mut settled = ui.run_game((1280, 720), 1.0, &snap);
+    let settled_texts = frame_text_sizes(&settled);
+    settled.full_output.textures_delta.clear();
+    assert!(
+        !settled_texts
+            .iter()
+            .any(|(t, _)| t == "Leave this online match and return to Library?"),
+        "mouse->gamepad Confirm must dismiss via Stay, not reopen prompt"
+    );
+}
+
+#[test]
+fn online_keyboard_legend_with_long_ptt_binding_wraps_without_clipping() {
+    let snap = GameSnapshot {
+        game_title: Some("Online Arena"),
+        glyph_set: InputGlyphSet::KeyboardMouse,
+        in_match: true,
+        room: Some(RoomInfo::default()),
+        quick_chat_key_label: Some("Tab"),
+        controls: Some(ControlsState {
+            ptt_key_label: "R-Shift",
+            ..ControlsState::default()
+        }),
+        ..GameSnapshot::default()
+    };
+
+    for mode in UiScaleMode::ALL {
+        for viewport in [(1280, 720), (1920, 1080)] {
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            let mut frame = ui.run_game(viewport, 1.0, &snap);
+            for expected in [
+                "Menu: Esc / F1",
+                "Esc Resume",
+                "Tab Quick Chat",
+                "R-Shift Push-to-Talk",
+            ] {
+                let (rect, clip) = find_label_rect(&frame, expected).unwrap_or_else(|| {
+                    panic!("{mode:?} {viewport:?}: missing {expected:?}")
+                });
+                assert!(
+                    clip.contains_rect(rect),
+                    "{mode:?} {viewport:?}: {expected:?} rect {rect:?} clipped by {clip:?}"
+                );
+            }
+            let sizes = frame_text_sizes(&frame);
+            for expected in [
+                "Menu: Esc / F1",
+                "Esc Resume",
+                "Tab Quick Chat",
+                "R-Shift Push-to-Talk",
+            ] {
+                assert!(
+                    sizes.iter().any(|(t, s)| t == expected && *s >= 14.0),
+                    "{mode:?} {viewport:?}: {expected:?} must be >= 14pt"
+                );
+            }
+            frame.full_output.textures_delta.clear();
+        }
+    }
 }

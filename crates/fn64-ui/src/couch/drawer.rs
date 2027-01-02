@@ -10,7 +10,7 @@ use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::focus::{FocusGraph, FocusInputMode, FocusZone, FocusZoneId};
 use super::glyphs::UiAction;
 use super::icons::{paint_icon, Icon};
 use super::model::{
@@ -44,9 +44,9 @@ use super::widgets::{
     form_compact_button, form_compact_button_enabled, form_disclosure, form_menu_row,
     form_multiline_input, form_primary_button, form_secondary_button, form_segmented,
     form_select_row, form_slider_row, form_toggle_row, hline, native_status, paint_focus_ring,
-    port_badge, port_status, status_dot, FormMenuRowOptions, FormSegmentedOptions,
-    FormSliderOptions, FormTextInputOptions, FormToggleOptions, BUILD_NATIVE, COMPILE_NATIVE,
-    RESTART_IN_NATIVE,
+    paint_focus_ring_rect, port_badge, port_status, status_dot, FormMenuRowOptions,
+    FormSegmentedOptions, FormSliderOptions, FormTextInputOptions, FormToggleOptions, BUILD_NATIVE,
+    COMPILE_NATIVE, RESTART_IN_NATIVE,
 };
 #[cfg(test)]
 use super::widgets::secondary_button;
@@ -201,7 +201,12 @@ pub(super) fn draw_quick_drawer(
     }
 
     // Reserve pinned footer for Quit to Library + menu gesture + adaptive input legend.
-    let footer_h = if compact { 84.0 } else { 94.0 };
+    let legend_parts = root_input_legend_parts(snapshot, glyph_set);
+    let legend_font = font_legend();
+    let legend_lines =
+        wrap_dot_separated_lines(ui.painter(), &legend_parts, &legend_font, inner.width());
+    let extra_legend_h = (legend_lines.len().saturating_sub(1) as f32) * 19.0;
+    let footer_h = (if compact { 84.0 } else { 94.0 }) + extra_legend_h;
     let available = ui.available_rect_before_wrap();
     let split = (available.bottom() - footer_h).max(available.top());
     let body_rect = Rect::from_min_max(available.min, Pos2::new(available.right(), split));
@@ -279,13 +284,33 @@ pub(super) fn draw_quick_drawer(
                         }
                         let stay = form_secondary_button(ui, "Stay");
                         zone.register_with_rect(stay.id, stay.rect);
-                        if std::mem::take(&mut state.focus_stay_next_frame) {
-                            // Transfer focus immediately to Stay so pressing A/Confirm
-                            // cannot stay stranded on the footer Leave Match trigger.
-                            stay.request_focus();
-                            ui.scroll_to_rect(stay.rect, Some(egui::Align::Center));
+                        let current_focus = ui.memory(|m| m.focused());
+                        let mut stay_activated = stay.clicked();
+                        if state.focus_stay_next_frame {
+                            if stay.has_focus()
+                                || current_focus.is_some_and(|id| id != stay.id)
+                            {
+                                state.focus_stay_next_frame = false;
+                            } else {
+                                // Transfer focus immediately to Stay and bring the prompt
+                                // into view. Paint Stay's focus ring on this very first
+                                // confirmation frame in directional mode and handle a
+                                // rapid Confirm/Space arriving before egui commits focus
+                                // or after a pointer->gamepad handoff.
+                                stay.request_focus();
+                                ui.scroll_to_rect(stay.rect, Some(egui::Align::Center));
+                                if focus.input_mode() != FocusInputMode::Pointer {
+                                    paint_focus_ring_rect(ui, stay.rect, FORM_RADIUS_TRACK);
+                                }
+                                if ui.input(|i| {
+                                    i.key_pressed(egui::Key::Space)
+                                        || i.key_pressed(egui::Key::Enter)
+                                }) {
+                                    stay_activated = true;
+                                }
+                            }
                         }
-                        if stay.clicked() {
+                        if stay_activated {
                             state.confirm_leave_match = false;
                             state.focus_stay_next_frame = false;
                             state.focus_resume_next_frame = true;
@@ -433,28 +458,34 @@ pub(super) fn draw_quick_drawer(
         Vec2::new(footer.available_width(), 18.0),
         Sense::hover(),
     );
-    paint_dot_separated_text(
+    paint_dot_separated_text_bounded(
         footer.painter(),
         menu_rect.center(),
         Align2::CENTER_CENTER,
         &menu_hint,
-        font_legend(),
+        legend_font.clone(),
         TEXT_SECONDARY,
+        menu_rect.width(),
     );
     footer.add_space(if compact { 3.0 } else { 4.0 });
-    let legend_parts = root_input_legend_parts(snapshot, glyph_set);
+    let legend_h = 19.0 * (legend_lines.len().max(1) as f32);
     let (legend_rect, _) = footer.allocate_exact_size(
-        Vec2::new(footer.available_width(), 19.0),
+        Vec2::new(footer.available_width(), legend_h),
         Sense::hover(),
     );
-    paint_dot_separated_text(
-        footer.painter(),
-        legend_rect.center(),
-        Align2::CENTER_CENTER,
-        &legend_parts,
-        font_legend(),
-        TEXT_MUTED,
-    );
+    let line_h = legend_rect.height() / (legend_lines.len().max(1) as f32);
+    for (idx, line_parts) in legend_lines.iter().enumerate() {
+        let cy = legend_rect.top() + line_h * (idx as f32 + 0.5);
+        paint_dot_separated_text_bounded(
+            footer.painter(),
+            Pos2::new(legend_rect.center().x, cy),
+            Align2::CENTER_CENTER,
+            line_parts,
+            legend_font.clone(),
+            TEXT_MUTED,
+            legend_rect.width(),
+        );
+    }
 
     outcome
 }
@@ -610,6 +641,97 @@ fn draw_subview(
             );
         }
     }
+}
+
+/// Greedily wrap dot-separated segments onto multiple lines so long online
+/// bindings (e.g. `R-Shift Push-to-Talk`) never clip horizontally in a 320 pt rail.
+fn wrap_dot_separated_lines(
+    painter: &egui::Painter,
+    parts: &[String],
+    font: &egui::FontId,
+    max_width: f32,
+) -> Vec<Vec<String>> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let dot_gap = 12.0;
+    let limit = max_width.max(40.0);
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut current_w = 0.0f32;
+    for part in parts {
+        let w = painter
+            .layout_no_wrap(part.clone(), font.clone(), TEXT_MUTED)
+            .size()
+            .x;
+        let needed = if current.is_empty() { w } else { dot_gap + w };
+        if !current.is_empty() && current_w + needed > limit {
+            lines.push(std::mem::take(&mut current));
+            current.push(part.clone());
+            current_w = w;
+        } else {
+            current.push(part.clone());
+            current_w += needed;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Paint one or more text segments separated by crisp `1.25px` vector dots,
+/// clamping single oversized segments to `max_width` so text never overflows.
+fn paint_dot_separated_text_bounded(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: Align2,
+    parts: &[String],
+    font: egui::FontId,
+    color: Color32,
+    max_width: f32,
+) -> f32 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let limit = max_width.max(24.0);
+    let galleys: Vec<_> = parts
+        .iter()
+        .map(|p| {
+            let mut job = egui::text::LayoutJob::simple_singleline(p.clone(), font.clone(), color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(limit);
+            painter.layout_job(job)
+        })
+        .collect();
+    let dot_gap = 12.0;
+    let total_w: f32 = galleys.iter().map(|g| g.size().x).sum::<f32>()
+        + dot_gap * (galleys.len().saturating_sub(1) as f32);
+    let max_h = galleys
+        .iter()
+        .map(|g| g.size().y)
+        .fold(0.0f32, f32::max);
+    let start_x = match align.x() {
+        egui::Align::Min => anchor.x,
+        egui::Align::Center => anchor.x - total_w * 0.5,
+        egui::Align::Max => anchor.x - total_w,
+    };
+    let center_y = match align.y() {
+        egui::Align::Min => anchor.y + max_h * 0.5,
+        egui::Align::Center => anchor.y,
+        egui::Align::Max => anchor.y - max_h * 0.5,
+    };
+    let mut x = start_x;
+    for (idx, galley) in galleys.into_iter().enumerate() {
+        let w = galley.size().x;
+        let h = galley.size().y;
+        painter.galley(Pos2::new(x, center_y - h * 0.5), galley, color);
+        x += w;
+        if idx + 1 < parts.len() {
+            painter.circle_filled(Pos2::new(x + dot_gap * 0.5, center_y), 1.3, color);
+            x += dot_gap;
+        }
+    }
+    total_w
 }
 
 /// Paint one or more text segments separated by crisp `1.25px` vector dots
