@@ -392,11 +392,13 @@ def responds(
             out["required_end"] = required_end
         return out
     compare_end = min(len(a), len(b), required_end) if required_end is not None else min(len(a), len(b))
+    div = first_divergence(a, b, mute_from, compare_end)
     presses = delivered_presses(driven, mute_from, compare_end)
     if not presses:
+        if div is not None:
+            return {"verdict": "nondeterministic", "prefix_divergence": div}
         return {"verdict": "no_delivered_input"}
     first_in = presses[0].field
-    div = first_divergence(a, b, mute_from, compare_end)
     if div is None:
         return {"verdict": "no_divergence", "first_delivered": first_in, "compared_to": compare_end}
     if div < first_in:
@@ -1058,25 +1060,37 @@ def read_default_pak_pin(out: Path) -> str | None:
     return doc["mode"]
 
 
-def check_default_pak_records(out: Path, sel: list[dict], mode: str) -> None:
-    """Refuse existing generic records whose `power_on.accessory` conflicts with `mode`."""
+def check_default_pak_records(out: Path, sel: list[dict], mode: str, *, require_power_on: bool) -> bool:
+    """Refuse existing generic records whose `power_on.accessory` conflicts with `mode`
+    (or lacks `power_on` metadata when `require_power_on` is set). Returns True iff
+    every booted record verified its `power_on` accessory against `mode`."""
+    saw_booted = False
+    all_verified = True
     for e in sel:
         key = e["sha256"][:12]
         for role in ALL_ROLES:
             record = load_run(out / "runs" / key / role / "run.json")
             if not record or not booted(record):
                 continue
+            saw_booted = True
             power_on = record.get("power_on")
             if not isinstance(power_on, dict):
+                all_verified = False
+                if require_power_on:
+                    raise SystemExit(
+                        f"stage_d: runs/{key}/{role}: booted record has no power_on metadata, "
+                        f"so it cannot be reused under --default-pak {mode}; use another --out"
+                    )
                 continue
             save_type = power_on.get("save_type")
             accessory = power_on.get("accessory")
             expected = "blank" if (mode == "no-save" and save_type == "None") else "none"
-            if accessory != expected:
+            if not isinstance(save_type, str) or accessory != expected:
                 raise SystemExit(
                     f"stage_d: runs/{key}/{role}: power_on.accessory={accessory!r} for save_type={save_type!r} "
                     f"conflicts with --default-pak {mode}; use another --out"
                 )
+    return saw_booted and all_verified
 
 
 def bind_default_pak(out: Path, sel: list[dict], mode: str) -> str:
@@ -1084,7 +1098,7 @@ def bind_default_pak(out: Path, sel: list[dict], mode: str) -> str:
     pinned = read_default_pak_pin(out)
     if pinned is not None and pinned != mode:
         raise SystemExit(f"stage_d: this --out is bound to --default-pak {pinned}; use another")
-    check_default_pak_records(out, sel, mode)
+    check_default_pak_records(out, sel, mode, require_power_on=True)
     if pinned is None:
         write_json(out / DEFAULT_PAK_PIN, {"schema": DEFAULT_PAK_SCHEMA, "mode": mode})
     return mode
@@ -1238,8 +1252,9 @@ def cmd_analyze(args) -> None:
         analyze_scripted(args.out, sel, crit, scripts)
         return
     default_pak = read_default_pak_pin(args.out)
+    default_pak_verified = False
     if default_pak is not None:
-        check_default_pak_records(args.out, sel, default_pak)
+        default_pak_verified = check_default_pak_records(args.out, sel, default_pak, require_power_on=False)
     # The ledger and the scoreboard read the unprefixed names, so they never see declared hardware.
     prefix = "" if manifest_id is None else "hardware-"
     verdicts = {}
@@ -1254,7 +1269,7 @@ def cmd_analyze(args) -> None:
     write_json(args.out / f"{prefix}verdicts.json", verdicts)
     timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
     summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name), "timing": timing}
-    if default_pak is not None:
+    if default_pak is not None and default_pak_verified:
         summary["default_pak"] = default_pak
     if manifest_id is not None:
         summary["save_manifest"] = {"manifest_digest": manifest_id, "resolution": dict(sorted(resolutions.items()))}

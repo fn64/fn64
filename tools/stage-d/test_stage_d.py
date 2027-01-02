@@ -704,8 +704,10 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(v_bad_fb["d2"])
         self.assertEqual(v_bad_fb["probe_detail"]["verdict"], "muted_run_failed")
 
-        # 1c. N2 negative control: removing every hold from [100s, 120s) while keeping later holds
-        # yields no_delivered_input in primary (NOT no_divergence) and MUST NOT trigger fallback!
+        # 1c. N2 negative controls: removing every hold from [100s, 120s) while keeping later holds
+        # yields no_delivered_input in primary (NOT no_divergence) and MUST NOT trigger fallback;
+        # if frames STILL diverge inside [100s, 120s) with no delivered press there, it MUST report
+        # nondeterministic (never cacheable late_input_ignored).
         no_p1_holds = [h for h in holds if h["to"] <= p1 or h["from"] >= p1_end]
         driven_no_p1_in = run(driven["trace"]["frame"], holds=no_p1_holds)
         primary_no_p1_in = run(driven_no_p1_in["trace"]["frame"][:p1_end], holds=no_p1_holds, mute=p1)
@@ -716,6 +718,17 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(v_no_p1_in["d2"])
         self.assertEqual(v_no_p1_in["probe_detail"]["verdict"], "no_delivered_input")
         self.assertEqual(v_no_p1_in["blocker"], "late_input_ignored")
+
+        nondet_no_in_frames = list(driven_no_p1_in["trace"]["frame"][:p1_end])
+        nondet_no_in_frames[p1 + 50] = "spontaneous-divergence"
+        primary_nondet_no_in = run(nondet_no_in_frames, holds=no_p1_holds, mute=p1)
+        v_nondet_no_in = stage_d.verdict(
+            driven_no_p1_in, control, primary_nondet_no_in, CRIT, probe_fallback=fallback_responds
+        )
+        self.assertFalse(v_nondet_no_in["d2"])
+        self.assertEqual(v_nondet_no_in["probe_detail"]["verdict"], "nondeterministic")
+        self.assertEqual(v_nondet_no_in["probe_detail"]["prefix_divergence"], p1 + 50)
+        self.assertEqual(v_nondet_no_in["blocker"], "nondeterministic")
 
         # 2. Negative control: primary probe sees a REAL HANG / static screen (change_fraction = 0.0) ->
         # fallback MUST NOT trigger and MUST NOT mask the hang even if supplied!
@@ -767,6 +780,7 @@ class Verdicts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             rom_sha = "cd" * 32
+            power_on = {"save_type": "None", "save": "blank", "accessory": "blank"}
             (out / "selection.json").write_text(json.dumps({"roms": [{"sha256": rom_sha, "path": "/absent"}]}))
             for role, rec in (
                 ("driven", driven),
@@ -775,7 +789,7 @@ class Verdicts(unittest.TestCase):
             ):
                 rdir = out / "runs" / rom_sha[:12] / role
                 rdir.mkdir(parents=True)
-                (rdir / "run.json").write_text(json.dumps(rec | {"rom_sha256": rom_sha}))
+                (rdir / "run.json").write_text(json.dumps(rec | {"rom_sha256": rom_sha, "power_on": power_on}))
             with contextlib.redirect_stdout(io.StringIO()):
                 stage_d.main(["--out", str(out), "analyze"])
             incomplete = json.loads((out / "verdicts.json").read_text())[rom_sha]
@@ -791,7 +805,7 @@ class Verdicts(unittest.TestCase):
                     return stage_d.load_run(out_dir / "run.json")
                 captured.append((out_dir.name, seconds, mute_from_s))
                 out_dir.mkdir(parents=True, exist_ok=True)
-                rec = fallback_responds | {"rom_sha256": rom_sha}
+                rec = fallback_responds | {"rom_sha256": rom_sha, "power_on": power_on}
                 stage_d.write_json(out_dir / "run.json", rec)
                 return rec
 
@@ -1345,7 +1359,16 @@ class FieldScripts(unittest.TestCase):
                 for role, rec in zip(stage_d.ROLES, (driven, control, probe)):
                     rdir = out / "runs" / rom_sha[:12] / role
                     rdir.mkdir(parents=True)
-                    stage_d.write_json(rdir / "run.json", rec | {"rom_sha256": rom_sha, "power_on": power_on})
+                    extra = {"rom_sha256": rom_sha} | ({"power_on": power_on} if power_on is not None else {})
+                    stage_d.write_json(rdir / "run.json", rec | extra)
+
+            # Booted records without power_on metadata are refused before reuse under --default-pak.
+            write_roles(None)
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("captured")), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    self.assertRaisesRegex(SystemExit, "no power_on metadata"):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "no-save"])
+            self.assertFalse((out / stage_d.DEFAULT_PAK_PIN).exists())
 
             # Existing save-free record with accessory="none" is refused under --default-pak no-save.
             write_roles(save_free_none)
