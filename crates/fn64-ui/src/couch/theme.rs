@@ -186,31 +186,16 @@ pub(crate) fn set_ctx_ui_scale_mode(ctx: &egui::Context, mode: UiScaleMode) {
     ctx.data_mut(|d| d.insert_temp(id, mode));
 }
 
-/// Read the active [`UiScaleMode`] from `ctx`.
+/// Read the active [`UiScaleMode`] from `ctx`, defaulting to [`UiScaleMode::Couch`].
 ///
-/// Prefers an explicit [`set_ctx_ui_scale_mode`] value when present, and
-/// otherwise infers the density stop from `ctx.pixels_per_point()` (which
-/// `CouchUi` sets to `os_scale_factor * scale_mode.factor()` on every frame) so
-/// TV mode (`1.5x`, `1.875x`, `2.25x`, `3.0x`) scales focus rings to
-/// [`FOCUS_RING_WIDTH_TV`] on the real production path while preserving
-/// [`FOCUS_RING_WIDTH_BASE`] at `Compact`/`Couch` (including 2x Retina).
+/// Never infers `UiScaleMode` from `ctx.pixels_per_point()` because
+/// `pixels_per_point = os_scale_factor * scale_mode.factor()` is non-injective
+/// across fractional OS scales (e.g. `1.5x` Compact vs `1.0x` TV). Callers that
+/// own `UiScaleMode` (such as `CouchUi` in `couch/ui.rs`, wired post-Stack-94)
+/// propagate it explicitly via [`set_ctx_ui_scale_mode`].
 pub(crate) fn current_ui_scale_mode(ctx: &egui::Context) -> UiScaleMode {
     let id = egui::Id::new(UI_SCALE_MODE_DATA_KEY);
-    if let Some(explicit) = ctx.data(|d| d.get_temp::<UiScaleMode>(id)) {
-        return explicit;
-    }
-    let ppp = ctx.pixels_per_point();
-    if (ppp - 1.5).abs() < 0.05
-        || (ppp - 1.875).abs() < 0.05
-        || (ppp - 2.25).abs() < 0.05
-        || ppp >= 2.75
-    {
-        UiScaleMode::Tv
-    } else if (ppp - 1.25).abs() < 0.05 || (ppp - 2.5).abs() < 0.05 {
-        UiScaleMode::Couch
-    } else {
-        UiScaleMode::Compact
-    }
+    ctx.data(|d| d.get_temp::<UiScaleMode>(id).unwrap_or_default())
 }
 
 /// Legacy token aliases preserved for callers outside `fn64-ui`.
@@ -665,10 +650,10 @@ mod tests {
         assert_eq!(focus_ring_stroke(UiScaleMode::Couch), Stroke::new(1.5, FOCUS_RING));
         assert_eq!(focus_ring_stroke(UiScaleMode::Tv), Stroke::new(2.0, FOCUS_RING));
 
-        // Context scale helper propagates TV ring width both via explicit setter
-        // and via pixels_per_point inference on the production CouchUi path.
+        // Context scale helper defaults to Couch and propagates explicit TV mode
+        // without guessing from fractional pixels_per_point.
         let ctx = egui::Context::default();
-        assert_eq!(current_ui_scale_mode(&ctx), UiScaleMode::Compact);
+        assert_eq!(current_ui_scale_mode(&ctx), UiScaleMode::Couch);
         set_ctx_ui_scale_mode(&ctx, UiScaleMode::Tv);
         assert_eq!(current_ui_scale_mode(&ctx), UiScaleMode::Tv);
     }
