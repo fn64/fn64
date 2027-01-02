@@ -7,18 +7,21 @@
 //! A [`PassTimer`] covers one *section*: the consecutive passes one caller encodes into
 //! one command buffer. Raster and compose share a command buffer and a section.
 //! Post-process encodes into the window presenter's command buffer, so its section
-//! excludes the presenter's own passes. `span` runs from the first-encoded pass's start
-//! to the last-encoded pass's end. It excludes copies outside the passes, and is not
-//! `MTLCommandBuffer.GPUEndTime - GPUStartTime`, which wgpu exposes only through unsafe
-//! HAL access. On a tile-based GPU one pass's vertex work can overlap the previous
-//! pass's fragment work, so durations may sum past `busy`, their union.
+//! excludes the presenter's own passes. `span` runs from the earliest pass start to the
+//! latest pass end, whichever passes those are: the device may run passes that share no
+//! data at once, and finish the one encoded last first. It excludes copies outside the
+//! passes, and is not `MTLCommandBuffer.GPUEndTime - GPUStartTime`, which wgpu exposes
+//! only through unsafe HAL access. Passes overlap, so durations may sum past `busy`,
+//! their union.
 //!
 //! Nothing here waits on the device. Samples are resolved by a small command buffer of
 //! their own once the timed one completes, and arrive on whichever thread next polls.
+//! The queue owns those callbacks, so they refer to the clock weakly: a section still in
+//! flight when its clock drops goes unreported.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use crate::production::presentation_geometry::trace;
@@ -32,6 +35,8 @@ const MAX_SECTIONS: usize = 8;
 const FIRST_QUERY: u32 = 1;
 const QUERY_COUNT: u32 = MAX_PASSES as u32 * 2 + 2;
 const SAMPLE_BYTES: u64 = wgpu::QUERY_SIZE as u64;
+/// `MTLCounterErrorValue`, which Metal resolves for a sample it failed to take.
+const COUNTER_ERROR: u64 = u64::MAX;
 
 /// A timed pass. The discriminant is the trace's pass code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,12 +80,11 @@ pub(crate) enum GpuSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum SampleFault {
-    /// A sample the device never wrote: zero, or left from the query set's previous use.
+    /// A sample the device never wrote: zero, [`COUNTER_ERROR`], or left from the query
+    /// set's previous use.
     Missing = 1,
     /// The end sample does not follow the start sample.
     NotIncreasing = 2,
-    /// The pass lies partly outside its section's span.
-    OutsideSection = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +104,7 @@ pub(crate) struct SectionTiming {
     pub(crate) passes: Vec<PassTiming>,
     /// Passes encoded past [`MAX_PASSES`].
     pub(crate) untimed: u32,
-    /// `None` when the first or last pass has no usable sample.
+    /// Earliest start to latest end of the passes with usable samples, if any.
     pub(crate) span_ns: Option<u64>,
     pub(crate) busy_ns: u64,
     /// Host time from opening the section to seeing its commands complete. The device cannot have
@@ -119,8 +123,8 @@ pub(crate) enum TimingFault {
 }
 
 impl SectionTiming {
-    /// The section's first violation of: every pass has a nonzero duration, no pass
-    /// leaves the section's span, and the span fits the host's observation of it.
+    /// The section's first violation of: every pass has a nonzero duration, and the span
+    /// enclosing them all fits the host's observation of the section.
     pub(crate) fn check(&self) -> Result<(), TimingFault> {
         for timing in &self.passes {
             if let Err(fault) = timing.sample {
@@ -152,17 +156,21 @@ struct Decoded {
     busy_ns: u64,
 }
 
-/// `ticks` holds a start and an end sample per pass. `stale_through` is the newest sample
-/// the query set held before this section: Metal keeps old samples in unwritten slots.
-fn decode(passes: &[GpuPass], ticks: &[u64], period_ns: f64, stale_through: u64) -> Decoded {
+/// `ticks` holds a start and an end sample per pass, and `previous` what the same slots
+/// held before: Metal keeps old samples in unwritten slots. Ticks can wrap, so an old
+/// sample is recognized by equality, not order.
+fn decode(passes: &[GpuPass], ticks: &[u64], period_ns: f64, previous: &[u64]) -> Decoded {
     assert_eq!(ticks.len(), passes.len() * 2, "two samples per pass");
+    assert_eq!(previous.len(), ticks.len(), "one previous tick per sample");
     let ns = |ticks: u64| (ticks as f64 * period_ns).round() as u64;
-    let mut samples: Vec<Result<(u64, u64), SampleFault>> = ticks
+    let written = |tick: u64, previous: u64| tick != 0 && tick != COUNTER_ERROR && tick != previous;
+    let samples: Vec<Result<(u64, u64), SampleFault>> = ticks
         .as_chunks()
         .0
         .iter()
-        .map(|&[start, end]| {
-            if start <= stale_through || end <= stale_through {
+        .zip(previous.as_chunks().0)
+        .map(|(&[start, end], &[previous_start, previous_end])| {
+            if !written(start, previous_start) || !written(end, previous_end) {
                 Err(SampleFault::Missing)
             } else if end <= start {
                 Err(SampleFault::NotIncreasing)
@@ -171,22 +179,11 @@ fn decode(passes: &[GpuPass], ticks: &[u64], period_ns: f64, stale_through: u64)
             }
         })
         .collect();
-    let span = match (samples.first(), samples.last()) {
-        (Some(Ok((start, _))), Some(Ok((_, end)))) if end > start => Some((*start, *end)),
-        _ => None,
-    };
-    if let Some((first, last)) = span {
-        for sample in &mut samples {
-            if sample.is_ok_and(|(start, end)| start < first || end > last) {
-                *sample = Err(SampleFault::OutsideSection);
-            }
-        }
-    }
     let mut intervals: Vec<(u64, u64)> = samples.iter().filter_map(|s| s.ok()).collect();
     intervals.sort_unstable();
     let origin = intervals.first().map_or(0, |interval| interval.0);
     let (mut busy, mut covered) = (0, origin);
-    for (start, end) in intervals {
+    for &(start, end) in &intervals {
         busy += end.saturating_sub(start.max(covered));
         covered = covered.max(end);
     }
@@ -199,7 +196,7 @@ fn decode(passes: &[GpuPass], ticks: &[u64], period_ns: f64, stale_through: u64)
                 sample: sample.map(|(start, end)| (ns(start - origin), ns(end - start))),
             })
             .collect(),
-        span_ns: span.map(|(first, last)| ns(last - first)),
+        span_ns: (!intervals.is_empty()).then(|| ns(covered - origin)),
         busy_ns: ns(busy),
     }
 }
@@ -237,7 +234,8 @@ struct QuerySlots {
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
-    newest_tick: u64,
+    /// The last tick resolved from each pass's slots.
+    previous: [u64; MAX_PASSES * 2],
 }
 
 impl QuerySlots {
@@ -265,7 +263,7 @@ impl QuerySlots {
                 "fn64-pass-timing-readback",
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             ),
-            newest_tick: 0,
+            previous: [0; MAX_PASSES * 2],
         }
     }
 }
@@ -280,7 +278,7 @@ struct Pool {
 /// buffer never submitted, cannot drain the pool.
 struct Lease {
     slots: Option<QuerySlots>,
-    pool: Arc<Mutex<Pool>>,
+    pool: Weak<Mutex<Pool>>,
 }
 
 impl Lease {
@@ -293,8 +291,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-        pool.idle.extend(self.slots.take());
+        if let Some(pool) = self.pool.upgrade() {
+            let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.idle.extend(self.slots.take());
+        }
     }
 }
 
@@ -302,13 +302,21 @@ type Sink = Arc<dyn Fn(Result<SectionTiming, GpuSection>) + Send + Sync>;
 
 /// Query pool and destination for one device's pass timings.
 #[derive(Clone)]
-pub(crate) struct GpuPassClock {
+pub(crate) struct GpuPassClock(Arc<ClockInner>);
+
+/// Owns the queue, so a callback the queue owns must not own this.
+struct ClockInner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     period_ns: f64,
     pool: Arc<Mutex<Pool>>,
     /// Receives each completed section, or the kind of one the full pool turned away.
     sink: Sink,
+}
+
+/// Nanoseconds per tick, unless the device reports a period no duration can be scaled by.
+fn usable_period(period_ns: f32) -> Option<f64> {
+    (period_ns.is_finite() && period_ns > 0.0).then(|| f64::from(period_ns))
 }
 
 impl GpuPassClock {
@@ -330,52 +338,56 @@ impl GpuPassClock {
         clock
     }
 
-    /// `None` when the device was created without `TIMESTAMP_QUERY`.
+    /// `None` when the device was created without `TIMESTAMP_QUERY`, or reports no
+    /// usable timestamp period.
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, sink: Sink) -> Option<Self> {
-        device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-            .then(|| Self {
-                device: device.clone(),
-                queue: queue.clone(),
-                period_ns: f64::from(queue.get_timestamp_period()),
-                pool: Arc::default(),
-                sink,
-            })
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        Some(Self(Arc::new(ClockInner {
+            device: device.clone(),
+            queue: queue.clone(),
+            period_ns: usable_period(queue.get_timestamp_period())?,
+            pool: Arc::default(),
+            sink,
+        })))
     }
 
     fn lease(&self) -> Option<Lease> {
-        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pool = self.0.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let slots = match pool.idle.pop() {
             Some(slots) => slots,
             None if pool.allocated < MAX_SECTIONS => {
                 pool.allocated += 1;
-                QuerySlots::new(&self.device)
+                QuerySlots::new(&self.0.device)
             }
             None => return None,
         };
         Some(Lease {
             slots: Some(slots),
-            pool: Arc::clone(&self.pool),
+            pool: Arc::downgrade(&self.0.pool),
         })
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn with_period_scaled(&self, factor: f64) -> Self {
-        Self {
-            period_ns: self.period_ns * factor,
-            ..self.clone()
-        }
+        Self(Arc::new(ClockInner {
+            device: self.0.device.clone(),
+            queue: self.0.queue.clone(),
+            period_ns: self.0.period_ns * factor,
+            pool: Arc::clone(&self.0.pool),
+            sink: Arc::clone(&self.0.sink),
+        }))
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn allocated_sections(&self) -> usize {
-        self.pool.lock().unwrap().allocated
+        self.0.pool.lock().unwrap().allocated
     }
 }
 
 struct Recording {
-    clock: GpuPassClock,
+    clock: Weak<ClockInner>,
     lease: Lease,
     section: GpuSection,
     tick: u64,
@@ -397,11 +409,11 @@ impl PassTimer {
             return Self::off();
         };
         let Some(lease) = clock.lease() else {
-            (clock.sink)(Err(section));
+            (clock.0.sink)(Err(section));
             return Self::off();
         };
         Self(Some(Box::new(Recording {
-            clock: clock.clone(),
+            clock: Arc::downgrade(&clock.0),
             lease,
             section,
             tick: trace::NONE,
@@ -455,10 +467,13 @@ impl Recording {
             opened,
         } = self;
         let host_ns = opened.elapsed().as_nanos() as u64;
+        let Some(live) = clock.upgrade() else {
+            return;
+        };
         let queries = passes.len() as u32 * 2;
         let bytes = u64::from(queries) * SAMPLE_BYTES;
         let slots = lease.slots();
-        let mut encoder = clock
+        let mut encoder = live
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-pass-timing-resolve"),
@@ -474,19 +489,28 @@ impl Recording {
         let readback = slots.readback.clone();
         encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, 0..bytes, move |mapped| {
             let slots = lease.slots();
-            let ticks: Vec<u64> = mapped
-                .ok()
-                .and_then(|()| slots.readback.slice(0..bytes).get_mapped_range().ok())
-                .map(|view| {
-                    let (samples, _) = view.as_chunks();
-                    samples.iter().copied().map(u64::from_le_bytes).collect()
-                })
-                // A failed map is a lost device; its passes report as missing.
-                .unwrap_or_else(|| vec![0; queries as usize]);
-            slots.readback.unmap();
-            let decoded = decode(&passes, &ticks, clock.period_ns, slots.newest_tick);
-            slots.newest_tick = ticks.iter().copied().fold(slots.newest_tick, u64::max);
+            // A destroyed or lost device fails the map, or releases the buffer between the
+            // map and this callback. Unmapping it then would raise a validation error.
+            let ticks: Option<Vec<u64>> = mapped.ok().and_then(|()| {
+                let view = slots.readback.slice(0..bytes).get_mapped_range().ok()?;
+                let (samples, _) = view.as_chunks();
+                let ticks = samples.iter().copied().map(u64::from_le_bytes).collect();
+                drop(view);
+                slots.readback.unmap();
+                Some(ticks)
+            });
+            let mut previous = [0; MAX_PASSES * 2];
+            let previous = &mut previous[..queries as usize];
+            if let Some(ticks) = &ticks {
+                previous.copy_from_slice(&slots.previous[..ticks.len()]);
+                slots.previous[..ticks.len()].copy_from_slice(ticks);
+            }
             drop(lease);
+            let Some(clock) = clock.upgrade() else {
+                return;
+            };
+            let ticks = ticks.unwrap_or_else(|| vec![0; queries as usize]);
+            let decoded = decode(&passes, &ticks, clock.period_ns, previous);
             static NEXT: AtomicU64 = AtomicU64::new(1);
             (clock.sink)(Ok(SectionTiming {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -499,7 +523,7 @@ impl Recording {
                 host_ns,
             }));
         });
-        clock.queue.submit([encoder.finish()]);
+        live.queue.submit([encoder.finish()]);
     }
 }
 
@@ -580,7 +604,7 @@ mod tests {
     const RASTER: [GpuPass; 2] = [GpuPass::HostReplay, GpuPass::Compose];
 
     fn section(ticks: &[u64], host_ns: u64) -> SectionTiming {
-        let decoded = decode(&RASTER, ticks, 1.0, 0);
+        let decoded = decode(&RASTER, ticks, 1.0, &[0; 4]);
         SectionTiming {
             id: 1,
             section: GpuSection::Raster,
@@ -608,7 +632,7 @@ mod tests {
 
     #[test]
     fn the_timestamp_period_scales_every_duration() {
-        let decoded = decode(&RASTER, &[10, 20, 20, 40], 83.333, 0);
+        let decoded = decode(&RASTER, &[10, 20, 20, 40], 83.333, &[0; 4]);
         assert_eq!(decoded.passes[1].sample, Ok((833, 1_667)));
         assert_eq!(decoded.span_ns, Some(2_500));
     }
@@ -623,6 +647,16 @@ mod tests {
             ),
             (
                 [1_000, 1_600, 1_600, 0],
+                GpuPass::Compose,
+                SampleFault::Missing,
+            ),
+            (
+                [COUNTER_ERROR, 1_600, 1_600, 2_000],
+                GpuPass::HostReplay,
+                SampleFault::Missing,
+            ),
+            (
+                [1_000, 1_600, 1_600, COUNTER_ERROR],
                 GpuPass::Compose,
                 SampleFault::Missing,
             ),
@@ -647,32 +681,74 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_longer_than_its_command_buffer_fails_the_check() {
-        // Raster outlives the last pass's end.
-        let outside = section(&[1_000, 9_000, 1_600, 2_000], 50_000);
-        assert_eq!(
-            outside.check(),
-            Err(TimingFault::Pass {
-                pass: GpuPass::HostReplay,
-                fault: SampleFault::OutsideSection
-            })
-        );
-        // Consistent samples that claim more time than the host saw go by.
-        assert_eq!(
-            section(&[1_000, 9_000, 9_000, 9_500], 5_000).check(),
-            Err(TimingFault::ExceedsHost {
-                span_ns: 8_500,
-                host_ns: 5_000
-            })
-        );
+    fn passes_may_finish_out_of_encoding_order() {
+        // The pass encoded last runs inside the first, then entirely before it.
+        for (ticks, span, busy) in [
+            ([1_000, 9_000, 1_600, 2_000], 8_000, 8_000),
+            ([5_000, 9_000, 1_000, 2_000], 8_000, 5_000),
+        ] {
+            let timing = section(&ticks, 8_000);
+            assert_eq!(timing.check(), Ok(()), "{ticks:?}");
+            assert_eq!((timing.span_ns, timing.busy_ns), (Some(span), busy));
+        }
+    }
+
+    #[test]
+    fn a_section_longer_than_the_host_saw_fails_the_check() {
+        // Whichever pass claims the excess.
+        for ticks in [
+            [1_000, 9_500, 9_000, 9_400],
+            [1_000, 9_000, 9_000, 9_500],
+            [9_000, 9_500, 1_000, 2_000],
+        ] {
+            assert_eq!(
+                section(&ticks, 5_000).check(),
+                Err(TimingFault::ExceedsHost {
+                    span_ns: 8_500,
+                    host_ns: 5_000
+                }),
+                "{ticks:?}"
+            );
+        }
     }
 
     #[test]
     fn samples_left_by_the_previous_section_are_missing() {
-        let decoded = decode(&RASTER, &[5_000, 5_100, 1_000, 2_000], 1.0, 2_000);
-        assert_eq!(decoded.passes[0].sample, Ok((0, 100)));
-        assert_eq!(decoded.passes[1].sample, Err(SampleFault::Missing));
-        assert_eq!(decoded.span_ns, None);
+        let previous = [1_000, 1_600, 1_700, 2_000];
+        // The second pass wrote neither sample, only its start, then only its end.
+        for second in [[1_700, 2_000], [5_200, 2_000], [1_700, 5_300]] {
+            let ticks = [5_000, 5_100, second[0], second[1]];
+            let decoded = decode(&RASTER, &ticks, 1.0, &previous);
+            assert_eq!(decoded.passes[0].sample, Ok((0, 100)));
+            assert_eq!(decoded.passes[1].sample, Err(SampleFault::Missing));
+            assert_eq!(decoded.span_ns, Some(100));
+        }
+        let decoded = decode(&RASTER, &previous, 1.0, &previous);
+        assert_eq!((decoded.span_ns, decoded.busy_ns), (None, 0));
+    }
+
+    #[test]
+    fn a_counter_error_or_a_wrap_spoils_only_its_own_section() {
+        const WRAP: u64 = 1 << 36;
+        let after = [100, 200, 200, 400];
+        for (before, fault) in [
+            ([1_000, COUNTER_ERROR, 1_600, 2_000], SampleFault::Missing),
+            ([WRAP - 50, 20, 30, 60], SampleFault::NotIncreasing),
+        ] {
+            let spoiled = decode(&RASTER, &before, 1.0, &[0; 4]);
+            assert_eq!(spoiled.passes[0].sample, Err(fault));
+            let decoded = decode(&RASTER, &after, 1.0, &before);
+            assert_eq!(decoded.passes[0].sample, Ok((0, 100)));
+            assert_eq!(decoded.passes[1].sample, Ok((100, 200)));
+        }
+    }
+
+    #[test]
+    fn an_unusable_timestamp_period_is_refused() {
+        for period in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(usable_period(period), None, "{period}");
+        }
+        assert_eq!(usable_period(1.0), Some(1.0));
     }
 
     #[test]

@@ -39,7 +39,7 @@ struct Rig {
 }
 
 /// `armed` stands in for an armed trace when the device is requested.
-fn rig(armed: bool) -> Rig {
+fn open_device(armed: bool) -> (wgpu::AdapterInfo, wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: crate::HeadlessBackend::AnyNative.wgpu_backends(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -50,7 +50,11 @@ fn rig(armed: bool) -> Rig {
         ..Default::default()
     }))
     .unwrap();
-    let info = adapter.get_info();
+    (adapter.get_info(), device, queue)
+}
+
+fn rig(armed: bool) -> Rig {
+    let (info, device, queue) = open_device(armed);
     let timeout = crate::device::adapter_selection::poll_timeout_for_device_type(info.device_type);
     let renderer = TrianglePipelineRenderer::from_shared_device_with_token(
         device.clone(),
@@ -124,6 +128,53 @@ fn drain(device: &wgpu::Device, timeout: Duration) {
             })
             .unwrap();
     }
+}
+
+/// Submit a section of one timed clear. `done` is dropped when the queue retires it.
+fn submit_timed_clear(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    clock: &GpuPassClock,
+    done: impl Send + 'static,
+) {
+    let target = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut timer = PassTimer::begin(Some(clock), GpuSection::Raster);
+    let samples = timer.pass(GpuPass::SpanClear);
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: samples.render(),
+        occlusion_query_set: None,
+        multiview_mask: None,
+    }));
+    timer.finish(&mut encoder);
+    encoder.on_submitted_work_done(move || drop(done));
+    queue.submit([encoder.finish()]);
 }
 
 /// Overlapping opaque rectangles, so every pixel is shaded several times.
@@ -383,6 +434,192 @@ fn required_host_every_4x_pass_reports_time_within_its_command_buffer() {
     assert!(clock.allocated_sections() <= expected().len());
 }
 
+/// The status reduction and the compose share no data, so the device may run them at
+/// once and finish the one encoded last first.
+#[test]
+fn required_host_status_reduce_overlapping_compose_stays_inside_its_section() {
+    const FRAMES: usize = 30;
+    // `host_draw`'s LOD-tile, TEXEL0 and TEXEL1 flags, over tiles no draw has bound.
+    const UNBOUND_LOD_TILES: u32 = 1 << 2 | 1 << 3 | 1 << 4;
+    let Some((mut rig, clock, reports)) = timed_rig() else {
+        return;
+    };
+    rig.time_with(Some(clock));
+    let solid = replay();
+    let mut checked = replay();
+    checked.states[0].words[0] |= UNBOUND_LOD_TILES;
+    let tables = detail::tables(&rig.native, rig.key, SCALE, PresentationComposeMode::Direct);
+    let tables = tables.unwrap();
+    let scratch = rig
+        .renderer
+        .create_motion_scratch_span(HOST, PresentationMsaa::X4, 0)
+        .unwrap();
+    for (path, section, raster) in [
+        (
+            "host replay",
+            GpuSection::Raster,
+            &[GpuPass::HostReplay][..],
+        ),
+        (
+            "triangle runs",
+            GpuSection::Raster,
+            &[GpuPass::SeedClear, GpuPass::TriangleRun],
+        ),
+        (
+            "motion scratch",
+            GpuSection::MotionScratch,
+            &[GpuPass::HostReplay],
+        ),
+    ] {
+        let mut compose_first = 0;
+        for frame in 0..FRAMES {
+            let prepared = rig.composer.prepare(rig.native.rgba8(), &tables, SCALE);
+            let mut fence = None;
+            let append = |encoder: &mut _, color: &_| {
+                fence = Some(rig.composer.encode(encoder, color, &prepared));
+            };
+            let fidelity = PresentationFidelity::default();
+            let msaa = PresentationMsaa::X4;
+            if section == GpuSection::Raster {
+                let seed = GeometrySpanSeed::Uniform([0, 0, 0, 255]);
+                rig.renderer.begin_geometry_span(rig.key, HOST, seed);
+            }
+            match path {
+                "host replay" => rig
+                    .renderer
+                    .draw_host_replay_resident(&checked, msaa, None, fidelity, append),
+                "triangle runs" => rig.renderer.draw_presentation_resident_with_policy(
+                    &solid.fixtures,
+                    msaa,
+                    None,
+                    fidelity,
+                    ReadbackPolicy::SyncDiagnostic,
+                    append,
+                ),
+                _ => rig.renderer.draw_motion_scratch_resident(
+                    &scratch,
+                    &solid,
+                    wgpu::Color::BLACK,
+                    None,
+                    fidelity,
+                    true,
+                    append,
+                ),
+            }
+            .unwrap();
+            fence.unwrap().retire().unwrap();
+            rig.renderer.reset_geometry_span();
+            drain(rig.renderer.device(), rig.timeout);
+
+            let timing = reports.try_recv().unwrap().unwrap();
+            assert!(reports.try_recv().is_err(), "one section per frame");
+            assert_eq!(timing.section, section);
+            assert_eq!(timing.check(), Ok(()), "{path} frame {frame}: {timing:?}");
+            let passes: Vec<_> = timing.passes.iter().map(|p| p.pass).collect();
+            let tail = [GpuPass::StatusReduce, GpuPass::Compose];
+            assert_eq!(passes, [raster, &tail].concat(), "{path}");
+            let ends: Vec<u64> = timing
+                .passes
+                .iter()
+                .map(|p| p.sample.unwrap())
+                .map(|(start, duration)| {
+                    assert!(duration > 0, "{path} frame {frame}: {timing:?}");
+                    start + duration
+                })
+                .collect();
+            let span = timing.span_ns.unwrap();
+            // Start, duration and span each round to a nanosecond.
+            assert!(ends.iter().max().unwrap().abs_diff(span) <= 1, "{timing:?}");
+            let [.., reduce, compose] = ends[..] else {
+                unreachable!()
+            };
+            compose_first += usize::from(compose < reduce);
+        }
+        println!("{path}: compose ended before status reduce in {compose_first}/{FRAMES} frames");
+    }
+}
+
+/// The error handler is shared by the device, the queue and every buffer, so it outlives
+/// them only if something leaks.
+#[test]
+fn required_host_a_section_in_flight_does_not_keep_its_device_alive() {
+    // Torn down with the timed pass unpolled, then with its resolve waiting to map.
+    for polls in 0..2 {
+        let (info, device, queue) = open_device(true);
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return;
+        }
+        let sink = Arc::new(|_: Report| ());
+        let sink_alive = Arc::downgrade(&sink);
+        let clock = GpuPassClock::new(&device, &queue, sink).unwrap();
+        let errors = Arc::new(|error: wgpu::Error| panic!("{error}"));
+        let device_alive = Arc::downgrade(&errors);
+        device.on_uncaptured_error(errors);
+        let submitted = Arc::new(());
+        let submission_alive = Arc::downgrade(&submitted);
+        submit_timed_clear(&device, &queue, &clock, submitted);
+        for _ in 0..polls {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(30)),
+                })
+                .unwrap();
+        }
+        drop(clock);
+        drop(queue);
+        drop(device);
+        let alive = [
+            ("submission", submission_alive.strong_count()),
+            ("sink", sink_alive.strong_count()),
+            ("device", device_alive.strong_count()),
+        ];
+        assert!(
+            alive.iter().all(|(_, count)| *count == 0),
+            "after {polls} polls: {alive:?}"
+        );
+    }
+}
+
+#[test]
+fn required_host_destroying_the_device_under_a_section_raises_no_error() {
+    // Destroyed with the timed pass unpolled, then with its resolve waiting to map.
+    for polls in 0..2 {
+        let (info, device, queue) = open_device(true);
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return;
+        }
+        let (sender, reports) = mpsc::channel();
+        let sink = Arc::new(move |report| {
+            let _ = sender.send(report);
+        });
+        let clock = GpuPassClock::new(&device, &queue, sink).unwrap();
+        let (sender, errors) = mpsc::channel();
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            let _ = sender.send(error.to_string());
+        }));
+        submit_timed_clear(&device, &queue, &clock, ());
+        for _ in 0..polls {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(30)),
+                })
+                .unwrap();
+        }
+        device.destroy();
+        let report = (0..5_000).find_map(|_| {
+            let _ = device.poll(wgpu::PollType::Poll);
+            reports.recv_timeout(Duration::from_millis(1)).ok()
+        });
+        let _ = device.poll(wgpu::PollType::Poll);
+        let errors: Vec<String> = errors.try_iter().collect();
+        assert!(errors.is_empty(), "after {polls} polls: {errors:?}");
+        let timing = report.expect("a destroyed device still retires its work");
+        println!("after {polls} polls: {:?}", timing.unwrap().check());
+    }
+}
+
 /// The live check must be able to fail: once on a pass whose samples the device never
 /// writes, once on durations longer than the command buffer was observed to take.
 #[test]
@@ -392,20 +629,30 @@ fn required_host_live_sections_fail_on_an_unwritten_pass_and_an_impossible_durat
     };
     // Vulkan would wait forever for the unwritten queries.
     if rig.info.backend == wgpu::Backend::Metal {
-        let device = rig.renderer.device();
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let mut timer = PassTimer::begin(Some(&clock), GpuSection::PostProcess);
-        let _never_opened = timer.pass(GpuPass::Crt);
-        timer.finish(&mut encoder);
-        rig.renderer.queue().submit([encoder.finish()]);
-        drain(device, rig.timeout);
-        assert_eq!(
-            reports.try_recv().unwrap().unwrap().check(),
-            Err(TimingFault::Pass {
-                pass: GpuPass::Crt,
-                fault: SampleFault::Missing
-            })
-        );
+        let (device, queue) = (rig.renderer.device(), rig.renderer.queue());
+        // First on a fresh query set, then on slots holding an earlier pass's samples.
+        for reused in [false, true] {
+            if reused {
+                submit_timed_clear(device, queue, &clock, ());
+                drain(device, rig.timeout);
+                assert_eq!(reports.try_recv().unwrap().unwrap().check(), Ok(()));
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut timer = PassTimer::begin(Some(&clock), GpuSection::PostProcess);
+            let _never_opened = timer.pass(GpuPass::Crt);
+            timer.finish(&mut encoder);
+            queue.submit([encoder.finish()]);
+            drain(device, rig.timeout);
+            assert_eq!(
+                reports.try_recv().unwrap().unwrap().check(),
+                Err(TimingFault::Pass {
+                    pass: GpuPass::Crt,
+                    fault: SampleFault::Missing
+                }),
+                "reused: {reused}"
+            );
+        }
+        assert_eq!(clock.allocated_sections(), 1);
     }
     rig.time_with(Some(clock.with_period_scaled(100_000.0)));
     rig.present();
