@@ -15,7 +15,7 @@ use super::join_modal::{
     invite_layout, parse_preview, preview_error_message, JoinModalState, PreviewResult,
 };
 use super::model::{
-    BuildCenterUi, BuildConcurrency, BuildQueueUi, BuildTrialUi, ControllerPreset, CouchCommand,
+    BuildCenterUi, BuildConcurrency, BuildQueueUi, BuildTrialUi, CouchCommand,
     CouchGame, CouchHomeSnapshot, EngineMode, EnginePillTone, EngineStatusPill, GameAspect,
     GameAudioChange, GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet,
     LatencyPresetChoice, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeSetupState,
@@ -39,6 +39,11 @@ use super::widgets::{
     FormMenuRowOptions, FormSegmentedOptions, FormSliderOptions, FormTextInputOptions,
     FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
 };
+use crate::controls::glyphs::{
+    paint_n64_button_badge, paint_ps_shape, PsShape, PS_CIRCLE_RED, PS_CROSS_BLUE, PS_SQUARE_PINK,
+};
+use crate::controls::model::{visible_couch_presets_for_profile, ControllerProfile};
+use crate::model::N64Button;
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
 const TOP_BAR_COMPACT: f32 = 46.0;
@@ -211,6 +216,13 @@ pub(super) struct HomeState {
     pub free_games_modal: FreeGamesModalState,
     /// Per-frame dual-input focus graph across top bar, filter, library, and lobby zones.
     pub focus: FocusGraph,
+    /// True when any top-bar widget (tab, Search, Add ROM, Profile chip) owns
+    /// focus this frame; suppresses the Library shelf cover focus ring so only
+    /// one focus ring is ever shown.
+    pub top_bar_owns_focus: bool,
+    /// Tracks which launch card stage (`Some(false)` = building, `Some(true)` =
+    /// stopped) already applied its initial focus transition.
+    launch_focus_stage: Option<bool>,
 }
 
 impl HomeState {
@@ -356,7 +368,7 @@ pub(super) fn collect_library_genres(games: &[CouchGame<'_>]) -> Vec<String> {
             genres.push(trimmed.to_owned());
         }
     }
-    genres.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    genres.sort_by_key(|a| a.to_ascii_lowercase());
     genres
 }
 
@@ -586,6 +598,10 @@ pub(super) fn draw_home(
         commands,
     );
 
+    if snapshot.launch.is_none() {
+        state.launch_focus_stage = None;
+    }
+
     let showing_overlay_card = snapshot.launch.is_some()
         || snapshot.mod_profile_preview.is_some()
         || snapshot.game_settings.is_some()
@@ -620,7 +636,13 @@ pub(super) fn draw_home(
                         ui.set_width(overlay_w);
                         draw_notices(ui, snapshot.error.or(notice), snapshot.status);
                         if let Some(launch) = &snapshot.launch {
-                            draw_launch(ui, launch, commands);
+                            draw_launch(
+                                ui,
+                                launch,
+                                &mut state.launch_focus_stage,
+                                &mut state.focus,
+                                commands,
+                            );
                         } else if let Some(preview) = &snapshot.mod_profile_preview {
                             draw_mod_profile_preview(ui, preview, &mut state.focus, commands);
                         } else if let Some(settings) = &snapshot.game_settings {
@@ -698,6 +720,14 @@ pub(super) fn draw_home(
                 state,
                 &mut filter_zone,
             );
+            let filter_focused_id = ui.ctx().memory(|m| m.focused());
+            let filter_owns_focus = filter_focused_id.is_some_and(|fid| {
+                filter_zone.controls().iter().any(|c| c.id == fid)
+            }) || state
+                .focus
+                .active_control()
+                .filter(|_| state.focus.show_focus_ring())
+                .is_some_and(|cid| filter_zone.controls().iter().any(|c| c.id == cid));
             if filter_changed {
                 visible = filtered_indices(
                     snapshot.games,
@@ -776,6 +806,7 @@ pub(super) fn draw_home(
                         snapshot,
                         game,
                         state,
+                        filter_owns_focus,
                         &mut filter_zone,
                         commands,
                     );
@@ -975,13 +1006,18 @@ fn draw_top_bar(
             );
             ui.painter()
                 .rect_filled(underline, CornerRadius::same(1), CTA_BG);
-        } else if resp.has_focus() {
-            let underline = Rect::from_min_max(
-                Pos2::new(tab_rect.left(), rect.bottom() - 2.0),
-                Pos2::new(tab_rect.right(), rect.bottom()),
+        }
+        if resp.has_focus() {
+            let ring_rect = Rect::from_center_size(
+                tab_rect.center(),
+                Vec2::new(tab_rect.width() + 16.0, (rect.height() - 14.0).max(26.0)),
             );
-            ui.painter()
-                .rect_filled(underline, CornerRadius::same(1), TEXT_SECONDARY);
+            ui.painter().rect_stroke(
+                ring_rect,
+                CornerRadius::same(8),
+                Stroke::new(2.0, HOME_FOCUS_RING),
+                StrokeKind::Outside,
+            );
         }
 
         if nav_enabled && resp.clicked() {
@@ -1149,6 +1185,16 @@ fn draw_top_bar(
         });
     }
 
+    let focused_id = ui.ctx().memory(|m| m.focused());
+    let egui_top_focus = focused_id.is_some_and(|fid| {
+        top_zone.controls().iter().any(|c| c.id == fid)
+    });
+    let mirrored_top_focus = state
+        .focus
+        .active_control()
+        .filter(|_| state.focus.show_focus_ring())
+        .is_some_and(|cid| top_zone.controls().iter().any(|c| c.id == cid));
+    state.top_bar_owns_focus = egui_top_focus || mirrored_top_focus;
     state.focus.register_zone(top_zone);
     open_profile_picker
 }
@@ -1192,11 +1238,6 @@ fn draw_filter_row(
 
     row_ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 7.0 };
-
-        let show_bumpers = snapshot.glyph_set.is_gamepad();
-        if show_bumpers {
-            paint_bumper_hint(ui, snapshot.glyph_set.cap_label(UiAction::PrevTab), compact);
-        }
 
         let all_active = state.filter == LibraryFilter::All && !state.recent_only;
         let all_resp = library_filter_pill(ui, "All", all_active, compact);
@@ -1250,10 +1291,6 @@ fn draw_filter_row(
             }
         }
 
-        if show_bumpers {
-            paint_bumper_hint(ui, snapshot.glyph_set.cap_label(UiAction::NextTab), compact);
-        }
-
         if !state.search_query.trim().is_empty() && ui.available_width() > reserve_right + 48.0 {
             let clear = library_filter_pill(ui, "Clear", false, compact);
             zone.register_with_rect(clear.id, clear.rect);
@@ -1293,25 +1330,6 @@ fn draw_filter_row(
     });
 
     changed
-}
-
-fn paint_bumper_hint(ui: &mut Ui, label: &str, compact: bool) {
-    let font = mono_semibold(if compact { 9.0 } else { 10.0 });
-    let color = Color32::from_rgb(0x72, 0x7B, 0x8E);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let pad_x = if compact { 5.0 } else { 6.0 };
-    let pad_y = if compact { 2.5 } else { 3.5 };
-    let size = Vec2::new(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(if compact { 4 } else { 5 }),
-        Color32::from_rgb(0x13, 0x16, 0x20),
-        Stroke::new(1.0, HAIRLINE),
-        StrokeKind::Inside,
-    );
-    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
-    ui.painter().galley(pos.min, galley, color);
 }
 
 fn library_filter_pill(ui: &mut Ui, label: &str, active: bool, compact: bool) -> egui::Response {
@@ -1656,12 +1674,14 @@ fn draw_library_grid(
 
             if let Some(target_rect) = selected_cover_rect {
                 let animated = state.animate_focus_ring(ui.ctx(), target_rect);
-                ui.painter().rect_stroke(
-                    animated,
-                    CornerRadius::same(cover_radius + 2),
-                    Stroke::new(2.0, HOME_FOCUS_RING),
-                    StrokeKind::Outside,
-                );
+                if !state.top_bar_owns_focus {
+                    ui.painter().rect_stroke(
+                        animated,
+                        CornerRadius::same(cover_radius + 2),
+                        Stroke::new(2.0, HOME_FOCUS_RING),
+                        StrokeKind::Outside,
+                    );
+                }
             }
             ui.add_space(12.0);
         });
@@ -1676,6 +1696,7 @@ fn draw_launch_dock(
     snapshot: &CouchHomeSnapshot<'_>,
     game: &CouchGame<'_>,
     state: &mut HomeState,
+    filter_owns_focus: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -1735,6 +1756,7 @@ fn draw_launch_dock(
 
     let mut options_anchor = Rect::NOTHING;
     let mut actions_left_x = inner.right();
+    let mut dock_owns_focus = false;
 
     // Right actions cluster (measured right-to-left)
     let mut right_ui = child_at(ui, inner);
@@ -1742,6 +1764,7 @@ fn draw_launch_dock(
         ui.spacing_mut().item_spacing.x = btn_gap;
 
         let opt_resp = dock_secondary_button(ui, "Options", btn_h, btn_radius, compact);
+        dock_owns_focus |= opt_resp.has_focus();
         zone.register_with_rect(opt_resp.id, opt_resp.rect);
         options_anchor = opt_resp.rect;
         if opt_resp.clicked() {
@@ -1753,6 +1776,7 @@ fn draw_launch_dock(
         actions_left_x = actions_left_x.min(opt_resp.rect.left());
 
         let saves_resp = dock_secondary_button(ui, "Saves", btn_h, btn_radius, compact);
+        dock_owns_focus |= saves_resp.has_focus();
         zone.register_with_rect(saves_resp.id, saves_resp.rect);
         if saves_resp.clicked() {
             state.options_open = false;
@@ -1767,6 +1791,7 @@ fn draw_launch_dock(
         } else {
             dock_play_button(ui, "Locate ROM...", btn_h, btn_radius, compact)
         };
+        dock_owns_focus |= play_resp.has_focus();
         zone.register_with_rect(play_resp.id, play_resp.rect);
         if play_resp.clicked() {
             state.options_open = false;
@@ -1837,7 +1862,7 @@ fn draw_launch_dock(
         }
     };
     let runtime_label = if !game.available {
-        "Path unavailable"
+        "Game file not found"
     } else {
         engine_pill.label.as_str()
     };
@@ -1922,16 +1947,9 @@ fn draw_launch_dock(
         meta_resp.on_hover_text(detail);
     }
 
-    // Input-adaptive legend directly below the floating dock
-    let legend_top = dock_rect.bottom() + if compact { 6.0 } else { 11.0 };
-    let legend_bottom = (rect.bottom() - if compact { 4.0 } else { 14.0 }).max(legend_top + 16.0);
-    let legend_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + pad_x, legend_top),
-        Pos2::new(rect.right() - pad_x, legend_bottom),
-    );
-    draw_adaptive_legend(ui, legend_rect, snapshot.glyph_set, compact);
-
-    // Focused game Options popover (rename title, edit genre, saves, cover, online, native build)
+    // Focused game Options popover (rename title, edit genre, saves, cover, online, native build).
+    // Rendered before the adaptive legend so same-frame popover open/close and
+    // text-input focus transitions are reflected immediately in the legend.
     if state.options_open {
         draw_focused_game_options_popover(
             ui,
@@ -1942,6 +1960,26 @@ fn draw_launch_dock(
             commands,
         );
     }
+
+    // Input-adaptive legend directly below the floating dock.
+    let chrome_owns_focus = state.top_bar_owns_focus || filter_owns_focus || dock_owns_focus;
+    let editing_text =
+        ui.ctx().text_edit_focused() || state.focus.trap_guard().is_editing();
+    let legend_top = dock_rect.bottom() + if compact { 4.0 } else { 8.0 };
+    let legend_bottom = (rect.bottom() - if compact { 3.0 } else { 8.0 }).max(legend_top + 25.0);
+    let legend_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_x, legend_top),
+        Pos2::new(rect.right() - pad_x, legend_bottom),
+    );
+    draw_adaptive_legend(
+        ui,
+        legend_rect,
+        snapshot.glyph_set,
+        game.available,
+        chrome_owns_focus,
+        state.options_open,
+        editing_text,
+    );
 }
 
 fn paint_meta_dot(ui: &mut Ui) {
@@ -2028,88 +2066,203 @@ fn dock_secondary_button(
     response
 }
 
-fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compact: bool) {
-    let label_font = ui_regular(if compact { 10.5 } else { 11.5 });
-    let label_color = Color32::from_rgb(0x72, 0x7B, 0x8E);
-    let cap_font = mono_medium(if compact { 9.5 } else { 10.5 });
-    let gp_font = mono_semibold(if compact { 9.0 } else { 10.0 });
+fn draw_adaptive_legend(
+    ui: &mut Ui,
+    rect: Rect,
+    glyph_set: InputGlyphSet,
+    game_available: bool,
+    chrome_owns_focus: bool,
+    options_open: bool,
+    editing_text: bool,
+) {
+    let label_font = ui_regular(14.0);
+    let label_color = TEXT_MUTED;
+    let cap_font = mono_medium(14.0);
+    let gp_font = mono_semibold(14.0);
+    // 25 pt badges keep N64 internal text >= 12 pt (25 * 0.48 = 12.0) while
+    // all keycap/bumper labels use 14 pt mono matching legend typography.
+    let badge_h = 25.0;
 
     enum Token<'a> {
         Keycap(&'a str),
         GamepadCircle(&'a str),
+        PsShapeBadge(PsShape),
+        N64Badge(N64Button),
         Bumper(&'a str),
         Text(&'a str),
         Dot,
     }
 
-    let tokens: Vec<Token<'static>> = match glyph_set {
-        InputGlyphSet::KeyboardMouse => vec![
-            Token::Keycap("Enter"),
-            Token::Text("Play"),
-            Token::Dot,
-            Token::Keycap("S"),
-            Token::Text("Saves"),
-            Token::Dot,
-            Token::Keycap("O"),
-            Token::Text("Options"),
-        ],
-        InputGlyphSet::StandardAbxy => vec![
-            Token::GamepadCircle("A"),
-            Token::Text("Play"),
-            Token::Dot,
-            Token::GamepadCircle("X"),
-            Token::Text("Options"),
-            Token::Dot,
-            Token::Bumper("LB"),
-            Token::Text("/"),
-            Token::Bumper("RB"),
-            Token::Text("Genre"),
-        ],
-        InputGlyphSet::ShapeButtons => vec![
-            Token::GamepadCircle("Cross"),
-            Token::Text("Play"),
-            Token::Dot,
-            Token::GamepadCircle("Square"),
-            Token::Text("Options"),
-            Token::Dot,
-            Token::Bumper("L1"),
-            Token::Text("/"),
-            Token::Bumper("R1"),
-            Token::Text("Genre"),
-        ],
-        InputGlyphSet::ClassicSixButton => vec![
-            Token::GamepadCircle("A"),
-            Token::Text("Play"),
-            Token::Dot,
-            Token::GamepadCircle("C"),
-            Token::Text("Options"),
-            Token::Dot,
-            Token::Bumper("L"),
-            Token::Text("/"),
-            Token::Bumper("R"),
-            Token::Text("Genre"),
-        ],
-    };
+    // While a text input holds keyboard focus (Search or Options Display Title/Genre),
+    // the first Esc/Back exits editing rather than closing the popover, and single-letter
+    // shortcuts type text. While the Game Options popover is open (and not editing), it
+    // owns activation and Back and swallows shelf shortcuts.
+    let mut tokens: Vec<Token<'static>> = Vec::with_capacity(10);
+    if editing_text {
+        match glyph_set {
+            InputGlyphSet::KeyboardMouse => {
+                if options_open {
+                    tokens.extend([
+                        Token::Keycap("Enter"),
+                        Token::Text("Save"),
+                        Token::Dot,
+                    ]);
+                }
+                tokens.extend([Token::Keycap("Esc"), Token::Text("Done Editing")]);
+            }
+            InputGlyphSet::StandardAbxy => {
+                tokens.extend([Token::GamepadCircle("B"), Token::Text("Done Editing")]);
+            }
+            InputGlyphSet::ShapeButtons => {
+                tokens.extend([
+                    Token::PsShapeBadge(PsShape::Circle),
+                    Token::Text("Done Editing"),
+                ]);
+            }
+            InputGlyphSet::ClassicSixButton => {
+                tokens.extend([
+                    Token::N64Badge(N64Button::B),
+                    Token::Text("Done Editing"),
+                ]);
+            }
+        }
+    } else if options_open {
+        match glyph_set {
+            InputGlyphSet::KeyboardMouse => {
+                tokens.extend([
+                    Token::Keycap("Enter"),
+                    Token::Text("Select"),
+                    Token::Dot,
+                    Token::Keycap("Esc"),
+                    Token::Text("Close"),
+                ]);
+            }
+            InputGlyphSet::StandardAbxy => {
+                tokens.extend([
+                    Token::GamepadCircle("A"),
+                    Token::Text("Select"),
+                    Token::Dot,
+                    Token::GamepadCircle("B"),
+                    Token::Text("Close"),
+                ]);
+            }
+            InputGlyphSet::ShapeButtons => {
+                tokens.extend([
+                    Token::PsShapeBadge(PsShape::Cross),
+                    Token::Text("Select"),
+                    Token::Dot,
+                    Token::PsShapeBadge(PsShape::Circle),
+                    Token::Text("Close"),
+                ]);
+            }
+            InputGlyphSet::ClassicSixButton => {
+                tokens.extend([
+                    Token::N64Badge(N64Button::A),
+                    Token::Text("Select"),
+                    Token::Dot,
+                    Token::N64Badge(N64Button::B),
+                    Token::Text("Close"),
+                ]);
+            }
+        }
+    } else {
+        // Only advertise "Play" when shelf activation will actually launch the game;
+        // advertise "Select" when chrome/bar/dock owns focus; omit when shelf points
+        // at an unavailable ROM (shelf activation is a no-op until Locate ROM is used).
+        let primary_label: Option<&'static str> = if chrome_owns_focus {
+            Some("Select")
+        } else if game_available {
+            Some("Play")
+        } else {
+            None
+        };
+
+        match glyph_set {
+            InputGlyphSet::KeyboardMouse => {
+                if let Some(primary) = primary_label {
+                    tokens.push(Token::Keycap("Enter"));
+                    tokens.push(Token::Text(primary));
+                    tokens.push(Token::Dot);
+                }
+                tokens.extend([
+                    Token::Keycap("S"),
+                    Token::Text("Saves"),
+                    Token::Dot,
+                    Token::Keycap("O"),
+                    Token::Text("Options"),
+                ]);
+            }
+            InputGlyphSet::StandardAbxy => {
+                if let Some(primary) = primary_label {
+                    tokens.push(Token::GamepadCircle("A"));
+                    tokens.push(Token::Text(primary));
+                    tokens.push(Token::Dot);
+                }
+                tokens.extend([
+                    Token::GamepadCircle("X"),
+                    Token::Text("Options"),
+                    Token::Dot,
+                    Token::Bumper("LB"),
+                    Token::Text("/"),
+                    Token::Bumper("RB"),
+                    Token::Text("Switch Tab"),
+                ]);
+            }
+            InputGlyphSet::ShapeButtons => {
+                if let Some(primary) = primary_label {
+                    tokens.push(Token::PsShapeBadge(PsShape::Cross));
+                    tokens.push(Token::Text(primary));
+                    tokens.push(Token::Dot);
+                }
+                tokens.extend([
+                    Token::PsShapeBadge(PsShape::Square),
+                    Token::Text("Options"),
+                    Token::Dot,
+                    Token::Bumper("L1"),
+                    Token::Text("/"),
+                    Token::Bumper("R1"),
+                    Token::Text("Switch Tab"),
+                ]);
+            }
+            InputGlyphSet::ClassicSixButton => {
+                if let Some(primary) = primary_label {
+                    tokens.push(Token::N64Badge(N64Button::A));
+                    tokens.push(Token::Text(primary));
+                    tokens.push(Token::Dot);
+                }
+                tokens.extend([
+                    Token::N64Badge(N64Button::CLeft),
+                    Token::Text("Options"),
+                    Token::Dot,
+                    Token::Bumper("L"),
+                    Token::Text("/"),
+                    Token::Bumper("R"),
+                    Token::Text("Switch Tab"),
+                ]);
+            }
+        }
+    }
 
     // Measure total width so the legend stays cleanly centered under the dock.
-    let gap = if compact { 6.0 } else { 7.0 };
+    let gap = 7.0;
     let widths: Vec<f32> = tokens
         .iter()
         .map(|tok| match tok {
             Token::Keycap(s) | Token::Bumper(s) => {
                 ui.painter()
-                    .layout_no_wrap((*s).to_owned(), cap_font.clone(), label_color)
+                    .layout_no_wrap((*s).to_owned(), cap_font.clone(), TEXT_SECONDARY)
                     .size()
                     .x
-                    + 12.0
+                    + 14.0
             }
             Token::GamepadCircle(s) => (ui
                 .painter()
                 .layout_no_wrap((*s).to_owned(), gp_font.clone(), CTA_FG)
                 .size()
                 .x
-                + 9.0)
-                .max(if compact { 16.0 } else { 17.0 }),
+                + 12.0)
+                .max(badge_h),
+            Token::PsShapeBadge(_) | Token::N64Badge(_) => badge_h,
             Token::Text(s) => ui
                 .painter()
                 .layout_no_wrap((*s).to_owned(), label_font.clone(), label_color)
@@ -2126,13 +2279,12 @@ fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compa
     for (tok, w) in tokens.into_iter().zip(widths) {
         match tok {
             Token::Keycap(s) => {
-                let h = if compact { 16.0 } else { 18.0 };
-                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, badge_h));
                 ui.painter().rect(
                     r,
-                    CornerRadius::same(4),
-                    Color32::from_rgb(0x15, 0x19, 0x23),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                    CornerRadius::same(5),
+                    SURFACE_ELEVATED,
+                    Stroke::new(1.0, HAIRLINE_STRONG),
                     StrokeKind::Inside,
                 );
                 ui.painter().text(
@@ -2140,17 +2292,16 @@ fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compa
                     Align2::CENTER_CENTER,
                     s,
                     cap_font.clone(),
-                    Color32::from_rgb(0xAA, 0xB3, 0xC4),
+                    TEXT_SECONDARY,
                 );
             }
             Token::Bumper(s) => {
-                let h = if compact { 15.0 } else { 17.0 };
-                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, badge_h));
                 ui.painter().rect(
                     r,
-                    CornerRadius::same(4),
-                    Color32::from_rgb(0x13, 0x16, 0x20),
-                    Stroke::new(1.0, HAIRLINE),
+                    CornerRadius::same(6),
+                    RAIL_CARD_BG,
+                    Stroke::new(1.0, HAIRLINE_STRONG),
                     StrokeKind::Inside,
                 );
                 ui.painter().text(
@@ -2158,19 +2309,38 @@ fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compa
                     Align2::CENTER_CENTER,
                     s,
                     gp_font.clone(),
-                    label_color,
+                    TEXT_SECONDARY,
                 );
             }
             Token::GamepadCircle(s) => {
-                let h = if compact { 16.0 } else { 17.0 };
-                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, badge_h));
                 ui.painter().rect_filled(
                     r,
-                    CornerRadius::same((h * 0.5) as u8),
-                    Color32::from_rgb(0xCB, 0xD4, 0xE4),
+                    CornerRadius::same((badge_h * 0.5) as u8),
+                    CTA_BG,
                 );
                 ui.painter()
                     .text(r.center(), Align2::CENTER_CENTER, s, gp_font.clone(), CTA_FG);
+            }
+            Token::PsShapeBadge(shape) => {
+                let center = Pos2::new(x + w * 0.5, cy);
+                let color = match shape {
+                    PsShape::Cross => PS_CROSS_BLUE,
+                    PsShape::Square => PS_SQUARE_PINK,
+                    PsShape::Circle => PS_CIRCLE_RED,
+                    PsShape::Triangle => READY,
+                };
+                ui.painter().circle(
+                    center,
+                    badge_h * 0.5 - 0.5,
+                    SURFACE_ELEVATED,
+                    Stroke::new(1.2, color.gamma_multiply(0.8)),
+                );
+                paint_ps_shape(ui.painter(), center, 5.5, shape, color);
+            }
+            Token::N64Badge(button) => {
+                let center = Pos2::new(x + w * 0.5, cy);
+                paint_n64_button_badge(ui.painter(), center, badge_h, button);
             }
             Token::Text(s) => {
                 ui.painter().text(
@@ -2182,11 +2352,8 @@ fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compa
                 );
             }
             Token::Dot => {
-                ui.painter().circle_filled(
-                    Pos2::new(x + w * 0.5, cy),
-                    1.5,
-                    Color32::from_rgb(0x46, 0x4E, 0x5F),
-                );
+                ui.painter()
+                    .circle_filled(Pos2::new(x + w * 0.5, cy), 1.5, TEXT_MUTED);
             }
         }
         x += w + gap;
@@ -3022,7 +3189,7 @@ fn draw_settings_display_section(
         settings_row_divider(ui);
         if let Some(picked) = draw_settings_segmented_row(
             ui,
-            "Anti-Aliasing",
+            "Smooth edges",
             settings.msaa,
             &[
                 (crate::MsaaMode::Off, "Off"),
@@ -3139,6 +3306,18 @@ fn draw_settings_audio_section(
     });
 }
 
+fn home_settings_controller_profile(snapshot: &CouchHomeSnapshot<'_>) -> ControllerProfile {
+    if let Some(inspector) = snapshot.controls_inspector.as_ref() {
+        return inspector.ports[0].effective_profile;
+    }
+    match snapshot.glyph_set {
+        InputGlyphSet::ClassicSixButton => ControllerProfile::NsoN64,
+        InputGlyphSet::ShapeButtons => ControllerProfile::PlayStation,
+        InputGlyphSet::StandardAbxy => ControllerProfile::Xbox,
+        InputGlyphSet::KeyboardMouse => ControllerProfile::Keyboard,
+    }
+}
+
 fn draw_settings_controllers_section(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
@@ -3167,15 +3346,16 @@ fn draw_settings_controllers_section(
         });
 
         settings_row_divider(ui);
+        // Pass the true stored `controller_preset` (never a clamped fallback) so
+        // an NSO N64 pad with a hidden dual-stick preset stored can still click
+        // "Original N64" and emit SelectControllerPreset(ClassicSixButton).
+        let profile = home_settings_controller_profile(snapshot);
+        let preset_choices = visible_couch_presets_for_profile(profile);
         if let Some(picked) = draw_settings_segmented_row(
             ui,
             "Layout Preset",
             settings.controller_preset,
-            &[
-                (ControllerPreset::ModernDualStick, "Modern"),
-                (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
-                (ControllerPreset::Keyboard, "Keyboard"),
-            ],
+            preset_choices,
             compact,
             zone,
         ) {
@@ -3256,7 +3436,7 @@ fn draw_settings_controllers_section(
         if let Some(next) = form_toggle_row(
             ui,
             "settings-host-rumble",
-            "Host haptic rumble",
+            "Controller rumble",
             settings.rumble_enabled,
             FormToggleOptions::default().with_fill(Some(SURFACE)),
             Some(zone),
@@ -3440,9 +3620,7 @@ fn draw_settings_library_section(
             "Fetch Box Art Automatically",
             snapshot.auto_fetch_art,
             FormToggleOptions::default()
-                .with_subtitle(Some(
-                    "Matches exact ROM hashes locally against fn64.app/art/index.json.",
-                ))
+                .with_subtitle(Some("Finds box art for your games."))
                 .with_fill(Some(SURFACE)),
             Some(zone),
         ) {
@@ -4276,7 +4454,18 @@ fn format_build_elapsed(elapsed: std::time::Duration) -> String {
     format!("{}:{:02}", total_secs / 60, total_secs % 60)
 }
 
-fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCommand>) {
+fn draw_launch(
+    ui: &mut Ui,
+    launch: &LaunchCard<'_>,
+    launch_focus_stage: &mut Option<bool>,
+    focus: &mut FocusGraph,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let mut zone = FocusZone::new(FocusZoneId::HOME_LAUNCH);
+    let mut initial_focus = None;
+    let is_stopped = matches!(launch.stage, LaunchStage::Stopped { .. });
+    let stage_changed = *launch_focus_stage != Some(is_stopped);
+    *launch_focus_stage = Some(is_stopped);
     let size = (ui.available_width() * 0.058).clamp(28.0, 68.0);
     ui.add_space((ui.available_height() * 0.24).clamp(12.0, 220.0));
     ui.vertical_centered(|ui| {
@@ -4295,7 +4484,7 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                     NativeStatus::Queued | NativeStatus::Discovering => "Preparing...",
                     NativeStatus::Compiling => "Compiling...",
                     NativeStatus::Linking => "Linking...",
-                    NativeStatus::TrialQueued | NativeStatus::Trying => "Verifying native build...",
+                    NativeStatus::TrialQueued | NativeStatus::Trying => "Verifying game...",
                     _ => "Preparing...",
                 };
                 let (track, _) = ui.allocate_exact_size(
@@ -4318,17 +4507,20 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                         .color(TEXT_MUTED),
                 );
                 ui.label(
-                    RichText::new(
-                        "Compiling Native AOT once for smooth gameplay. Future launches start immediately.",
-                    )
-                    .color(TEXT_SECONDARY),
+                    RichText::new("Getting this game ready. Only happens once.")
+                        .font(ui_regular(13.0))
+                        .color(TEXT_SECONDARY),
                 );
             }
             LaunchStage::Stopped { reason } => {
                 ui.label(
                     RichText::new("Native build could not finish for this game.").color(ALERT),
                 );
-                ui.label("Try again or launch with Compatibility Fallback.");
+                ui.label(
+                    RichText::new("Try again or play in compatibility mode.")
+                        .font(ui_regular(13.0))
+                        .color(TEXT_SECONDARY),
+                );
                 ui.collapsing("Details", |ui| {
                     ui.label(reason);
                 });
@@ -4337,26 +4529,47 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
         ui.add_space(16.0);
         match launch.stage {
             LaunchStage::Building { .. } => {
-                if secondary_button(ui, "Cancel").clicked() {
+                let cancel = secondary_button(ui, "Cancel");
+                paint_focus_ring(ui, &cancel);
+                zone.register_with_rect(cancel.id, cancel.rect);
+                initial_focus = Some(cancel.id);
+                if cancel.clicked() {
                     commands.push(CouchCommand::CancelLaunch);
                 }
             }
             LaunchStage::Stopped { .. } => {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if secondary_button(ui, "Back").clicked() {
+                    let back = secondary_button(ui, "Back");
+                    paint_focus_ring(ui, &back);
+                    zone.register_with_rect(back.id, back.rect);
+                    if back.clicked() {
                         commands.push(CouchCommand::CancelLaunch);
                     }
-                    if primary_button(ui, "Try Again").clicked() {
+                    let retry = primary_button(ui, "Try Again");
+                    paint_focus_ring(ui, &retry);
+                    zone.register_with_rect(retry.id, retry.rect);
+                    initial_focus = Some(retry.id);
+                    if stage_changed {
+                        retry.request_focus();
+                    }
+                    if retry.clicked() {
                         commands.push(CouchCommand::RetryLaunch);
                     }
-                    if secondary_button(ui, "Compatibility Fallback").clicked() {
+                    let compat = secondary_button(ui, "Play in compatibility mode");
+                    paint_focus_ring(ui, &compat);
+                    zone.register_with_rect(compat.id, compat.rect);
+                    if compat.clicked() {
                         commands.push(CouchCommand::PlayOnDynamic);
                     }
                 });
             }
         }
     });
+    if let Some(id) = initial_focus {
+        zone = zone.with_initial_focus(id);
+    }
+    focus.register_zone(zone);
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -5916,9 +6129,7 @@ fn draw_create_room_panel(
                 RoomPrivacy::Unlisted => {
                     "6-char code - Hidden from public directory."
                 }
-                RoomPrivacy::Public => {
-                    "Listed in the hash-only public lobby so players with this ROM can join."
-                }
+                RoomPrivacy::Public => "Anyone with this game can join.",
             };
             ui.horizontal(|ui| {
                 ui.set_width(avail_w);
@@ -6281,73 +6492,151 @@ fn draw_lobby_room_card(
     }
 }
 
+#[derive(Clone, Copy)]
+enum LobbyLegendCap {
+    Select,
+    SwitchTab,
+    Back,
+    Key(&'static str),
+}
+
+fn paint_lobby_legend_cap(ui: &mut Ui, glyph_set: InputGlyphSet, cap: LobbyLegendCap) {
+    let badge_h = 25.0;
+    match (glyph_set, cap) {
+        (_, LobbyLegendCap::Key(label)) => {
+            let font = mono_medium(14.0);
+            let w = (ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), TEXT_SECONDARY)
+                .size()
+                .x
+                + 14.0)
+                .max(28.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, badge_h), Sense::hover());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(5),
+                SURFACE_ELEVATED,
+                Stroke::new(1.0, HAIRLINE_STRONG),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, label, font, TEXT_SECONDARY);
+        }
+        (InputGlyphSet::ShapeButtons, LobbyLegendCap::Select) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            ui.painter().circle(
+                rect.center(),
+                badge_h * 0.5 - 0.5,
+                SURFACE_ELEVATED,
+                Stroke::new(1.2, PS_CROSS_BLUE.gamma_multiply(0.8)),
+            );
+            paint_ps_shape(ui.painter(), rect.center(), 5.5, PsShape::Cross, PS_CROSS_BLUE);
+        }
+        (InputGlyphSet::ShapeButtons, LobbyLegendCap::Back) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            ui.painter().circle(
+                rect.center(),
+                badge_h * 0.5 - 0.5,
+                SURFACE_ELEVATED,
+                Stroke::new(1.2, PS_CIRCLE_RED.gamma_multiply(0.8)),
+            );
+            paint_ps_shape(ui.painter(), rect.center(), 5.5, PsShape::Circle, PS_CIRCLE_RED);
+        }
+        (InputGlyphSet::ClassicSixButton, LobbyLegendCap::Select) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            paint_n64_button_badge(ui.painter(), rect.center(), badge_h, N64Button::A);
+        }
+        (InputGlyphSet::ClassicSixButton, LobbyLegendCap::Back) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            paint_n64_button_badge(ui.painter(), rect.center(), badge_h, N64Button::B);
+        }
+        (set, LobbyLegendCap::SwitchTab) => {
+            let label = format!(
+                "{}/{}",
+                set.cap_label(UiAction::PrevTab),
+                set.cap_label(UiAction::NextTab)
+            );
+            let font = mono_semibold(14.0);
+            let w = (ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), TEXT_SECONDARY)
+                .size()
+                .x
+                + 14.0)
+                .max(40.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, badge_h), Sense::hover());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(6),
+                SURFACE_ELEVATED,
+                Stroke::new(1.0, HAIRLINE_STRONG),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, label, font, TEXT_SECONDARY);
+        }
+        (_, LobbyLegendCap::Select) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            ui.painter().circle(
+                rect.center(),
+                badge_h * 0.5 - 0.5,
+                RAISED,
+                Stroke::new(1.2, READY.gamma_multiply(0.8)),
+            );
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, "A", mono_semibold(14.0), TEXT);
+        }
+        (_, LobbyLegendCap::Back) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(badge_h), Sense::hover());
+            ui.painter().circle(
+                rect.center(),
+                badge_h * 0.5 - 0.5,
+                RAISED,
+                Stroke::new(1.2, ALERT.gamma_multiply(0.8)),
+            );
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, "B", mono_semibold(14.0), TEXT);
+        }
+    }
+}
+
 fn draw_lobby_footer_legend(ui: &mut Ui, glyph_set: InputGlyphSet) {
-    let hints: [(&str, &str); 4] = if glyph_set.is_gamepad() {
-        [
-            ("A", "Join Room"),
-            ("Y", "Create Room"),
-            ("X", "Filter"),
-            ("RB", "Refresh"),
+    let hints: Vec<(LobbyLegendCap, &str)> = if glyph_set.is_gamepad() {
+        vec![
+            (LobbyLegendCap::Select, "Select"),
+            (LobbyLegendCap::SwitchTab, "Switch Tab"),
+            (LobbyLegendCap::Back, "Back"),
         ]
     } else {
-        [
-            ("Enter", "Join Room"),
-            ("C", "Create Room"),
-            ("Ctrl/Cmd+V", "Paste Link"),
-            ("R", "Refresh"),
+        vec![
+            (LobbyLegendCap::Key("Enter"), "Select"),
+            (LobbyLegendCap::Key("C"), "Create Room"),
+            (LobbyLegendCap::Key("Ctrl/Cmd+V"), "Paste Link"),
+            (LobbyLegendCap::Key("R"), "Refresh"),
         ]
     };
-    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    let painter = ui.painter();
-    let cap_font = mono_medium(10.0);
-    let lbl_font = ui_regular(11.5);
-    let mut widths = Vec::with_capacity(hints.len());
-    for (cap, lbl) in hints {
-        let cw = (painter
-            .layout_no_wrap(cap.to_owned(), cap_font.clone(), TEXT_SECONDARY)
-            .size()
-            .x
-            + 12.0)
-            .max(22.0);
-        let lw = painter
-            .layout_no_wrap(lbl.to_owned(), lbl_font.clone(), TEXT_MUTED)
-            .size()
-            .x;
-        widths.push((cw, lw));
-    }
-    let gap = 16.0;
-    let total_w: f32 = widths.iter().map(|(cw, lw)| cw + 6.0 + lw).sum::<f32>()
-        + gap * (hints.len().saturating_sub(1) as f32);
-    let mut x = row_rect.center().x - total_w * 0.5;
-    let cy = row_rect.center().y;
-    for (idx, ((cap, lbl), (cw, lw))) in hints.into_iter().zip(widths).enumerate() {
-        let cap_rect = Rect::from_center_size(Pos2::new(x + cw * 0.5, cy), Vec2::new(cw, 19.0));
-        painter.rect(
-            cap_rect,
-            CornerRadius::same(5),
-            Color32::from_rgb(0x16, 0x1A, 0x24),
-            Stroke::new(1.0, HAIRLINE_STRONG),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            cap_rect.center(),
-            Align2::CENTER_CENTER,
-            cap,
-            cap_font.clone(),
-            TEXT_SECONDARY,
-        );
-        painter.text(
-            Pos2::new(cap_rect.right() + 6.0, cy),
-            Align2::LEFT_CENTER,
-            lbl,
-            lbl_font.clone(),
-            TEXT_MUTED,
-        );
-        x += cw + 6.0 + lw;
-        if idx + 1 < hints.len() {
-            painter.circle_filled(Pos2::new(x + gap * 0.5, cy), 1.2, TEXT_MUTED);
-            x += gap;
+
+    let draw_hints = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        for (idx, (cap, lbl)) in hints.iter().copied().enumerate() {
+            if idx > 0 {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 25.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 1.5, TEXT_MUTED);
+            }
+            paint_lobby_legend_cap(ui, glyph_set, cap);
+            ui.label(
+                RichText::new(lbl)
+                    .font(ui_regular(14.0))
+                    .color(TEXT_MUTED),
+            );
         }
+    };
+    if ui.available_width() >= 480.0 {
+        ui.horizontal(draw_hints);
+    } else {
+        ui.horizontal_wrapped(draw_hints);
     }
 }
 
@@ -6544,7 +6833,8 @@ mod tests {
         assert_eq!(state.grid_columns(), 3);
         assert!(find_label(&gp_out, "LB").is_some());
         assert!(find_label(&gp_out, "RB").is_some());
-        assert!(find_label(&gp_out, "Genre").is_some());
+        assert!(find_label(&gp_out, "Switch Tab").is_some());
+        assert!(find_label(&gp_out, "Genre").is_none());
         assert!(find_label(&gp_out, "Enter").is_none());
         // Saves stays visible and focusable on the Launch Dock for gamepad users too.
         assert_eq!(text_occurrences(&gp_out, "Saves"), 1);

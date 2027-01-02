@@ -1161,7 +1161,7 @@ fn a_waiting_game_shows_its_build_and_fallback_only_on_failure() {
         "Try Again",
         "Play Now",
         "Instant Play",
-        "Compatibility Fallback",
+        "Play in compatibility mode",
     ] {
         assert!(
             label(&frame, hidden).is_none(),
@@ -1188,7 +1188,7 @@ fn a_waiting_game_shows_its_build_and_fallback_only_on_failure() {
     assert!(label(&frame, "Instant Play").is_none());
     for (text, command) in [
         ("Try Again", CouchCommand::RetryLaunch),
-        ("Compatibility Fallback", CouchCommand::PlayOnDynamic),
+        ("Play in compatibility mode", CouchCommand::PlayOnDynamic),
         ("Back", CouchCommand::CancelLaunch),
     ] {
         click(&mut ui, &frame, text);
@@ -1265,7 +1265,7 @@ fn small_windows_keep_the_launch_buttons_visible() {
     s1.full_output.textures_delta.clear();
     let mut s_frame = stopped_ui.run_home(size, 1.0, &stopped);
     s_frame.full_output.textures_delta.clear();
-    for text in ["Back", "Try Again", "Compatibility Fallback"] {
+    for text in ["Back", "Try Again", "Play in compatibility mode"] {
         let (unclipped, clip) = find_unclipped_text_rect(&s_frame, text)
             .unwrap_or_else(|| panic!("missing {text:?}"));
         assert!(
@@ -1524,7 +1524,8 @@ fn the_host_sees_every_seat_and_can_arrange_them() {
             }),
         ),
         ("Copy Invite Link", Some(CouchCommand::CopyRoomLink)),
-        ("Leave", Some(CouchCommand::LeaveRoom)),
+        // Header Leave Room arms confirmation on first press and emits LeaveRoom on second.
+        ("Leave Room", None),
         // Blocked while a seated member lacks the game.
         ("Start Match (2 Players)", None),
     ] {
@@ -1537,6 +1538,15 @@ fn the_host_sees_every_seat_and_can_arrange_them() {
         let commands = home_frame(&mut ui, &snapshot).commands;
         assert_eq!(commands, Vec::from_iter(expected), "{text}");
     }
+    // Re-arm and confirm Leave Room via 2-press guard.
+    click(&mut ui, &expanded, "Leave Room");
+    let armed_leave = home_frame(&mut ui, &snapshot);
+    assert!(armed_leave.commands.is_empty());
+    click(&mut ui, &armed_leave, "Confirm Leave");
+    assert_eq!(
+        home_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::LeaveRoom]
+    );
     // Host can toggle own Ready state in lobby (Room Protocol v5).
     click(&mut ui, &expanded, "Ready Up");
     assert_eq!(
@@ -2305,7 +2315,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
     // Disconnected path shows Locate ROM... and cannot be launched via Play or gamepad Activate.
     assert!(ui.select_game("/Volumes/External/gamma.z64"));
     let disconnected_frame = home_frame(&mut ui, &snap);
-    assert!(label(&disconnected_frame, "Path unavailable").is_some());
+    assert!(label(&disconnected_frame, "Game file not found").is_some());
     assert!(label(&disconnected_frame, "Locate ROM...").is_some());
     assert!(home_frame(&mut ui, &snap).commands.is_empty());
     ui.handle_gamepad_nav(GamepadNavEvent::Activate);
@@ -3493,7 +3503,8 @@ fn room_moderation_and_local_voice_actions_target_the_right_peer() {
                         muted: !muted,
                     }],
                 ),
-                ("Kick", vec![CouchCommand::KickPeer { member: 17 }]),
+                ("Kick", vec![]),
+                ("Confirm Kick", vec![CouchCommand::KickPeer { member: 17 }]),
                 ("Ban", vec![]),
                 ("Confirm Ban", vec![CouchCommand::BanPeer { member: 17 }]),
             ] {
@@ -3678,7 +3689,7 @@ fn player_screens_render_without_middot_separators() {
     );
     let mut ui = CouchUi::new();
     ui.select_home_tab(HomeTab::Multiplayer);
-    check(home_frame(&mut ui, &snap), "Join Room");
+    check(home_frame(&mut ui, &snap), "Create Room");
     ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
     check(game_frame(&mut ui, &game()), "Resume");
@@ -4435,7 +4446,7 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
     let gp_frame = home_frame(&mut ui, &gp_snap);
     assert!(label(&gp_frame, "LB").is_some());
     assert!(label(&gp_frame, "RB").is_some());
-    assert!(label(&gp_frame, "Genre").is_some());
+    assert!(label(&gp_frame, "Switch Tab").is_some());
     assert!(label(&gp_frame, "Enter").is_none());
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Up)); // Filter Row: All
     home_frame(&mut ui, &gp_snap);
@@ -5293,7 +5304,7 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
         home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetStickDeadzonePercent(16)]
     );
-    click(&mut ui, &frame, "Host haptic rumble");
+    click(&mut ui, &frame, "Controller rumble");
     assert_eq!(
         home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetRumbleEnabled(false)]
@@ -5739,7 +5750,7 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
         "Hamlet Kart",
         "E2EE",
         "K7M9P2",
-        "L3",
+        "Leave Room",
         "Muted",
         "Push-to-Talk",
         "Open Mic",
@@ -5765,7 +5776,7 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
     let mut tv_kb_frame = tv_kb.run_home((1280, 720), 1.0, &snap);
     tv_kb_frame.full_output.textures_delta.clear();
     for desktop_control in [
-        "Leave",
+        "Leave Room",
         "Change Game",
         "Host Cheats: Off",
         "Invite",
@@ -6469,7 +6480,7 @@ fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
                 }
 
                 if !glyph_set.is_gamepad() {
-                    for ctrl in ["Leave", "Invite", "Send"] {
+                    for ctrl in ["Leave Room", "Invite", "Send"] {
                         assert!(
                             label(&frame, ctrl).is_some(),
                             "{ctx}: KB/mouse missing {ctrl:?}"
@@ -7531,7 +7542,7 @@ fn build_first_native_aot_ui_hides_instant_play_and_fits_all_ui_scales_unclipped
                 LaunchStage::Stopped {
                     reason: "unsupported instruction",
                 },
-                vec!["Back", "Try Again", "Compatibility Fallback"],
+                vec!["Back", "Try Again", "Play in compatibility mode"],
             ),
         ] {
             let launch_snap = launch(stage);
@@ -7697,7 +7708,7 @@ fn first_run_launch_card_takes_priority_over_ftue_onboarding() {
     assert!(label(&frame, "Native build could not finish for this game.").is_some());
     for (btn, expected) in [
         ("Try Again", CouchCommand::RetryLaunch),
-        ("Compatibility Fallback", CouchCommand::PlayOnDynamic),
+        ("Play in compatibility mode", CouchCommand::PlayOnDynamic),
         ("Back", CouchCommand::CancelLaunch),
     ] {
         click(&mut stopped_ui, &frame, btn);
