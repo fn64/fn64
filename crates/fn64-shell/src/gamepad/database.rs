@@ -124,7 +124,7 @@ pub const fn classify_vid_pid(vendor_id: u16, product_id: u16) -> Option<Control
         | (0x2F24, 0x00F4 | 0x00F5)
         | (0x2E24, 0x200B | 0x0BFF)
         | (0x0079, 0x1879 | 0x954E)
-        | (0x2DC8, 0x9002 | 0x3830 | 0x2869)
+        | (0x2DC8, 0x9002 | 0x3830 | 0x2869 | 0x3019)
         | (0x0925, 0x1700)
         | (0x1740, 0x057F) => Some(ControllerFamily::ClassicSixButton),
         // Shape-button dual-stick pads

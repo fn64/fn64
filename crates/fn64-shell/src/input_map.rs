@@ -1262,6 +1262,53 @@ impl InputConfig {
         Cow::Owned(map)
     }
 
+    /// Effective map for 0-based `port` when a real N64 controller drives it,
+    /// named by the glyph layout of [`fn64_ui::ControllerProfile::NsoN64`].
+    ///
+    /// The player's own bindings win. What belongs to other pads does not
+    /// carry over: a built-in preset a secondary port merely inherits from P1,
+    /// and the spare face buttons **Modern** adds as extra C-buttons. As on
+    /// other pads, an unbound C direction falls back to the hardware C input.
+    pub fn effective_n64_pad_map_for_port(
+        &self,
+        port: usize,
+    ) -> BTreeMap<N64Button, gilrs::Button> {
+        use fn64_ui::BuiltInPreset;
+        use gilrs::Button as GB;
+        let native = crate::input_presets::nso_n64_gamepad_map();
+        let mut map = self.effective_gamepad_map_for_port(port).into_owned();
+        let own_map = PlayerPort::from_zero_based(port).is_none_or(|player| {
+            self.port_gamepads.contains_key(&player)
+                || self
+                    .active_game_profile()
+                    .is_some_and(|game| game.port_gamepads.contains_key(&player))
+        });
+        let built_in = |preset| map == crate::input_presets::gamepad_map_for_builtin(preset);
+        if !own_map && BuiltInPreset::ALL.into_iter().any(built_in) {
+            return native;
+        }
+        if map.get(&N64Button::CDown) == Some(&GB::East)
+            && map.get(&N64Button::CLeft) == Some(&GB::North)
+            && !map.contains_key(&N64Button::CUp)
+            && !map.contains_key(&N64Button::CRight)
+        {
+            map.remove(&N64Button::CDown);
+            map.remove(&N64Button::CLeft);
+        }
+        for c in [
+            N64Button::CUp,
+            N64Button::CDown,
+            N64Button::CLeft,
+            N64Button::CRight,
+        ] {
+            let host = native[&c];
+            if !map.contains_key(&c) && !map.values().any(|&bound| bound == host) {
+                map.insert(c, host);
+            }
+        }
+        map
+    }
+
     pub fn effective_deadzone(&self) -> f32 {
         self.active_game_profile()
             .and_then(|p| p.deadzone)

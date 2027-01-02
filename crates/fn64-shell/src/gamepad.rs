@@ -14,6 +14,7 @@
 //!   pinning cardinal axes across a wide wedge.
 
 use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use fn64_ui::couch::{ControllerFamily, RemapListeningState};
@@ -349,7 +350,7 @@ pub fn detect_controller_profile(
     let layout = Layout::detect(map_name, has_button);
 
     // 1. NSO N64 / Brawler64 / 8BitDo 64 / USB N64 controllers (1:1 native layout)
-    if (vid == 0x057E && pid == 0x2019)
+    if n64_pads::N64PadModel::identify(uuid, device_name).is_some()
         || matches!(layout, Layout::N64 | Layout::DigitalC)
         || lower_name.contains("n64")
         || lower_name.contains("brawler64")
@@ -475,7 +476,9 @@ pub fn detect_controller_family(
     let vid = u16::from_le_bytes([uuid[4], uuid[5]]);
     let pid = u16::from_le_bytes([uuid[8], uuid[9]]);
     let layout = Layout::detect(map_name, has_button);
-    if (vid == 0x057E && pid == 0x2019) || matches!(layout, Layout::N64 | Layout::DigitalC) {
+    if n64_pads::N64PadModel::from_ids(vid, pid).is_some()
+        || matches!(layout, Layout::N64 | Layout::DigitalC)
+    {
         return ControllerFamily::ClassicSixButton;
     }
     match vid {
@@ -489,6 +492,7 @@ pub fn detect_controller_family(
 
 pub mod calibration;
 pub mod database;
+pub mod n64_pads;
 
 /// Stateful per-port Schmitt-trigger tracker converting right-stick axes into
 /// digital N64 C-buttons with configurable threshold, hysteresis, and axis
@@ -721,7 +725,7 @@ impl Layout {
 
 fn mapped_buttons(
     layout: Layout,
-    bindings: &std::collections::BTreeMap<N64Button, Button>,
+    bindings: &BTreeMap<N64Button, Button>,
     pressed: impl Fn(Button) -> bool,
 ) -> u16 {
     let mut bits = 0;
@@ -756,6 +760,151 @@ fn mapped_buttons(
         }
     }
     bits
+}
+
+/// Every button gilrs can name.
+const NAMED_BUTTONS: [Button; 19] = [
+    Button::South,
+    Button::East,
+    Button::West,
+    Button::North,
+    Button::C,
+    Button::Z,
+    Button::LeftTrigger,
+    Button::RightTrigger,
+    Button::LeftTrigger2,
+    Button::RightTrigger2,
+    Button::Start,
+    Button::Select,
+    Button::Mode,
+    Button::LeftThumb,
+    Button::RightThumb,
+    Button::DPadUp,
+    Button::DPadDown,
+    Button::DPadLeft,
+    Button::DPadRight,
+];
+
+/// Mask of [`fn64_ui::PhysicalButton::bit`]s for the named buttons held.
+fn named_buttons(pressed: impl Fn(Button) -> bool) -> u32 {
+    NAMED_BUTTONS
+        .into_iter()
+        .filter(|&button| pressed(button))
+        .filter_map(physical_button_from_gilrs)
+        .fold(0, |held, control| held | control.bit())
+}
+
+/// How one connected pad's controls reach the N64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PadKind {
+    /// A known N64 pad, read through its own button numbering.
+    N64Direct(n64_pads::N64PadModel),
+    /// A pad read through gilrs names. `n64` marks a real N64 controller.
+    Named { layout: Layout, n64: bool },
+}
+
+impl PadKind {
+    fn detect(pad: &gilrs::Gamepad<'_>) -> Self {
+        if let Some(model) = n64_pads::direct_model(pad) {
+            return Self::N64Direct(model);
+        }
+        let layout = Layout::detect(pad.map_name(), |b| pad.button_code(b).is_some());
+        Self::Named {
+            layout,
+            n64: layout != Layout::Standard || n64_pads::identify(pad).is_some(),
+        }
+    }
+
+    const fn is_n64(self) -> bool {
+        match self {
+            Self::N64Direct(_) => true,
+            Self::Named { n64, .. } => n64,
+        }
+    }
+}
+
+/// One pad's state at one instant, detached from gilrs so that port
+/// resolution can be tested without hardware.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PadSample {
+    kind: PadKind,
+    /// [`fn64_ui::PhysicalButton::bit`]s, in the N64 glyph layout for
+    /// [`PadKind::N64Direct`] and by gilrs name otherwise.
+    held: u32,
+    left_stick: (f32, f32),
+    right_stick: (f32, f32),
+}
+
+impl PadSample {
+    fn new(kind: PadKind, raw: n64_pads::RawSnapshot, left_stick: (f32, f32)) -> Self {
+        let (held, right_stick) = match kind {
+            PadKind::N64Direct(model) => {
+                let held = model.held(&raw);
+                (held, n64_pads::c_stick(held))
+            }
+            PadKind::Named { .. } => (raw.named, raw.right_stick),
+        };
+        Self {
+            kind,
+            held,
+            left_stick,
+            right_stick,
+        }
+    }
+
+    fn read(pad: &gilrs::Gamepad<'_>) -> Self {
+        Self::new(
+            PadKind::detect(pad),
+            n64_pads::snapshot(pad),
+            (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)),
+        )
+    }
+
+    fn is_pressed(&self, button: Button) -> bool {
+        n64_pads::button_held(self.held, button)
+    }
+
+    /// `(buttons, stick_x, stick_y)` for `port` in `set_controller_state` units.
+    fn resolve(
+        &self,
+        port: usize,
+        config: &InputConfig,
+        tracker: &mut RightStickTracker,
+    ) -> (u16, i8, i8) {
+        let buttons = match self.kind {
+            PadKind::N64Direct(_) => {
+                n64_pads::mapped_buttons(&config.effective_n64_pad_map_for_port(port), self.held)
+            }
+            PadKind::Named { layout, .. } => {
+                let map = config.effective_gamepad_map_for_port(port);
+                let (cx, cy) = self.right_stick;
+                // Right stick -> C-buttons with configurable threshold,
+                // hysteresis, and axis invert. Additive with any C bindings.
+                mapped_buttons(layout, &map, |b| self.is_pressed(b))
+                    | tracker.update(cx, cy, config.effective_right_stick())
+            }
+        };
+        let (sx, sy) = calibration::scale_n64_stick(
+            self.left_stick.0,
+            self.left_stick.1,
+            calibration::StickTuning::for_pad(config, self.kind.is_n64()),
+        );
+        (buttons, sx, sy)
+    }
+
+    fn menu_chord(&self) -> bool {
+        (self.is_pressed(Button::Start) && self.is_pressed(Button::Select))
+            || (self.kind.is_n64() && n64_pads::menu_chord(|b| self.is_pressed(b)))
+    }
+
+    fn menu_button_held(&self) -> bool {
+        let buttons: &[Button] = if matches!(self.kind, PadKind::N64Direct(_)) {
+            &n64_pads::MENU_BUTTONS
+        } else {
+            &[Button::South, Button::East, Button::Start, Button::Select]
+        };
+        buttons.iter().any(|&button| self.is_pressed(button))
+    }
 }
 
 /// Hold duration for Start+Select chord to toggle the settings overlay without
@@ -937,8 +1086,8 @@ struct UiNavTracker {
 }
 
 impl UiNavTracker {
-    fn update_chord(&mut self, start_held: bool, select_held: bool, now: Instant) -> bool {
-        if start_held && select_held {
+    fn update_chord(&mut self, chord_held: bool, now: Instant) -> bool {
+        if chord_held {
             let started = *self.chord_started.get_or_insert(now);
             if !self.chord_fired && now.saturating_duration_since(started) >= OVERLAY_CHORD_HOLD {
                 self.chord_fired = true;
@@ -1011,6 +1160,9 @@ pub struct Gamepads {
     right_sticks: [Cell<RightStickTracker>; 4],
     rumble_effects: [Option<Effect>; 4],
     rumble_failed: [bool; 4],
+    /// Last observed controls of each directly read N64 pad. gilrs reports
+    /// their C-buttons as axis motion, so presses are found by comparison.
+    n64_held: HashMap<GamepadId, u32>,
 }
 
 impl Gamepads {
@@ -1060,6 +1212,7 @@ impl Gamepads {
             right_sticks: std::array::from_fn(|_| Cell::new(RightStickTracker::default())),
             rumble_effects: [None, None, None, None],
             rumble_failed: [false; 4],
+            n64_held: HashMap::new(),
         }
     }
 
@@ -1136,30 +1289,46 @@ impl Gamepads {
         });
         self.sticks.select(player);
         while let Some(Event { id, event, .. }) = calibration::next_event(gilrs, &mut self.sticks) {
-            match event {
-                EventType::ButtonPressed(button, _) => {
-                    let (_, swapped_from) = self.ports.note_input(id);
-                    if let Some(old_slot) = swapped_from {
-                        // Swap cached rumble state with the promoted slot.
-                        if let Some(e) = self.rumble_effects[0].take() {
-                            let _ = e.stop();
-                        }
-                        if let Some(e) = self.rumble_effects[old_slot].take() {
-                            let _ = e.stop();
-                        }
-                        self.rumble_failed[0] = false;
-                        self.rumble_failed[old_slot] = false;
-                        self.test_rumble_until[0] = None;
-                        self.test_rumble_until[old_slot] = None;
-                        self.right_sticks[0].set(RightStickTracker::default());
-                        self.right_sticks[old_slot].set(RightStickTracker::default());
-                        self.last_rumble_mask &= !(1u8 | (1u8 << old_slot));
-                    }
-                    self.last_pressed = Some(button);
-                    if let Some(nav) = button_to_ui_nav(button) {
-                        self.pending_nav.push(nav);
-                    }
+            let direct = gilrs.connected_gamepad(id).and_then(|pad| {
+                n64_pads::direct_model(&pad).map(|model| model.held(&n64_pads::snapshot(&pad)))
+            });
+            let (named, n64) = match (direct, event) {
+                (Some(held), _) => {
+                    let before = self.n64_held.insert(id, held).unwrap_or(0);
+                    (None, Some(n64_pads::newly_pressed(held, before)))
                 }
+                (None, EventType::ButtonPressed(button, _)) => (Some(button), None),
+                (None, _) => (None, None),
+            };
+            let nav_for: fn(Button) -> Option<GamepadNavEvent> = if direct.is_some() {
+                n64_pads::ui_nav
+            } else {
+                button_to_ui_nav
+            };
+            for button in named.into_iter().chain(n64.into_iter().flatten()) {
+                let (_, swapped_from) = self.ports.note_input(id);
+                if let Some(old_slot) = swapped_from {
+                    // Swap cached rumble state with the promoted slot.
+                    if let Some(e) = self.rumble_effects[0].take() {
+                        let _ = e.stop();
+                    }
+                    if let Some(e) = self.rumble_effects[old_slot].take() {
+                        let _ = e.stop();
+                    }
+                    self.rumble_failed[0] = false;
+                    self.rumble_failed[old_slot] = false;
+                    self.test_rumble_until[0] = None;
+                    self.test_rumble_until[old_slot] = None;
+                    self.right_sticks[0].set(RightStickTracker::default());
+                    self.right_sticks[old_slot].set(RightStickTracker::default());
+                    self.last_rumble_mask &= !(1u8 | (1u8 << old_slot));
+                }
+                self.last_pressed = Some(button);
+                if let Some(nav) = nav_for(button) {
+                    self.pending_nav.push(nav);
+                }
+            }
+            match event {
                 EventType::Connected => {
                     crate::diagnostics_export::record(crate::diagnostics_export::Event::PadConnected);
                     let pad = gilrs.gamepad(id);
@@ -1184,6 +1353,7 @@ impl Gamepads {
                     }
                 }
                 EventType::Disconnected => {
+                    self.n64_held.remove(&id);
                     crate::diagnostics_export::record(crate::diagnostics_export::Event::PadDisconnected);
                     if let Some(port) = self.ports.remove(id) {
                         println!("[fn64-shell] gamepad disconnected from P{}", port + 1);
@@ -1205,12 +1375,9 @@ impl Gamepads {
         let current = self.p1_pad().map(|pad| (pad.id().into(), pad.uuid()));
         self.sticks.select(current);
         if self.suppress_p1_until_nav_release {
-            let nav_still_held = self.p1_pad().is_some_and(|pad| {
-                pad.is_pressed(Button::South)
-                    || pad.is_pressed(Button::East)
-                    || pad.is_pressed(Button::Start)
-                    || pad.is_pressed(Button::Select)
-            });
+            let nav_still_held = self
+                .p1_pad()
+                .is_some_and(|pad| PadSample::read(&pad).menu_button_held());
             if !nav_still_held {
                 self.suppress_p1_until_nav_release = false;
             }
@@ -1218,22 +1385,18 @@ impl Gamepads {
     }
 
     /// Drain edge-triggered gamepad navigation events for `fn64-ui` (including
-    /// the 1.0 s Start+Select overlay toggle chord and left-stick navigation).
+    /// the 1.0 s Start+Select overlay toggle chord, L+Start on an N64 pad, and
+    /// left-stick navigation).
     pub fn poll_ui_nav(&mut self, now: Instant, overlay_open: bool) -> Vec<GamepadNavEvent> {
         let mut out = Vec::new();
-        let (start_held, select_held, sx, sy) = match self.p1_pad() {
-            Some(pad) => (
-                pad.is_pressed(Button::Start),
-                pad.is_pressed(Button::Select),
-                pad.value(Axis::LeftStickX),
-                pad.value(Axis::LeftStickY),
-            ),
-            None => (false, false, 0.0, 0.0),
+        let (chord_held, (sx, sy)) = match self.p1_pad() {
+            Some(pad) => {
+                let sample = PadSample::read(&pad);
+                (sample.menu_chord(), sample.left_stick)
+            }
+            None => (false, (0.0, 0.0)),
         };
-        if self
-            .nav_tracker
-            .update_chord(start_held, select_held, now)
-        {
+        if self.nav_tracker.update_chord(chord_held, now) {
             out.push(GamepadNavEvent::ToggleOverlay);
         }
         if overlay_open {
@@ -1454,36 +1617,21 @@ impl Gamepads {
             return (0, 0, 0);
         };
 
-        let suppress_start = port == 0 && pad.is_pressed(Button::Select);
-        let layout = Layout::detect(pad.map_name(), |b| pad.button_code(b).is_some());
-        let effective_map = config.effective_gamepad_map_for_port(port);
-        let mut buttons = mapped_buttons(layout, &effective_map, |b| pad.is_pressed(b));
-        if suppress_start {
+        let sample = PadSample::read(&pad);
+        let mut tracker = self.right_sticks[port].get();
+        let (mut buttons, sx, sy) = sample.resolve(port, config, &mut tracker);
+        self.right_sticks[port].set(tracker);
+        if port == 0 && sample.is_pressed(Button::Select) {
             buttons &= !BTN_START;
         }
-
-        // Right stick -> C-buttons with configurable threshold, hysteresis, and
-        // axis invert. Additive with any C bindings in the map.
-        let cx = pad.value(Axis::RightStickX);
-        let cy = pad.value(Axis::RightStickY);
-        let mut tracker = self.right_sticks[port].get();
-        buttons |= tracker.update(cx, cy, config.effective_right_stick());
-        self.right_sticks[port].set(tracker);
-
-        let (sx, sy) = map_n64_stick(
-            pad.value(Axis::LeftStickX),
-            pad.value(Axis::LeftStickY),
-            config.effective_deadzone(),
-            config.effective_stick_sensitivity(),
-            config.effective_octagonal_gate(),
-        );
         (buttons, sx, sy)
     }
 
     /// True when the P1 pad has `button` currently held -- used by the overlay
     /// to preview bindings consistently with P1 gameplay.
     pub fn is_pressed(&self, button: Button) -> bool {
-        self.p1_pad().is_some_and(|p| p.is_pressed(button))
+        self.p1_pad()
+            .is_some_and(|pad| PadSample::read(&pad).is_pressed(button))
     }
 
     /// Human name of the P1 pad, for the overlay header.
@@ -1497,7 +1645,7 @@ impl Gamepads {
         let Some(pad) = self.p1_pad() else {
             return ControllerFamily::Unknown;
         };
-        detect_controller_family(pad.uuid(), pad.map_name(), |b| pad.button_code(b).is_some())
+        pad_family(&pad)
     }
 
     /// Build a live P1 [`calibration::OwnedLivePadPreview`] snapshot for FTUE
@@ -1521,9 +1669,7 @@ impl Gamepads {
         };
         let connected = pad.is_some();
         let family = match pad {
-            Some(p) => detect_controller_family(p.uuid(), p.map_name(), |b| {
-                p.button_code(b).is_some()
-            }),
+            Some(p) => pad_family(&p),
             None => ControllerFamily::Unknown,
         };
         let name = pad
@@ -1557,7 +1703,10 @@ impl Gamepads {
             preset,
             raw_stick,
             buttons_mask,
-            calibration::StickTuning::from_config(config),
+            calibration::StickTuning::for_pad(
+                config,
+                pad.is_some_and(|p| PadKind::detect(&p).is_n64()),
+            ),
         )
     }
 
@@ -1598,9 +1747,7 @@ impl Gamepads {
         } else {
             self.pad_for_port(port)
         };
-        pad.map_or((0.0, 0.0), |p| {
-            (p.value(Axis::RightStickX), p.value(Axis::RightStickY))
-        })
+        pad.map_or((0.0, 0.0), |p| PadSample::read(&p).right_stick)
     }
 
     /// Bitmask of currently pressed [`fn64_ui::PhysicalButton`]s on 0-based `port`.
@@ -1614,36 +1761,12 @@ impl Gamepads {
         let Some(p) = pad else {
             return 0;
         };
-        const ALL_GILRS: [Button; 19] = [
-            Button::South,
-            Button::East,
-            Button::West,
-            Button::North,
-            Button::C,
-            Button::Z,
-            Button::LeftTrigger,
-            Button::RightTrigger,
-            Button::LeftTrigger2,
-            Button::RightTrigger2,
-            Button::Start,
-            Button::Select,
-            Button::Mode,
-            Button::LeftThumb,
-            Button::RightThumb,
-            Button::DPadUp,
-            Button::DPadDown,
-            Button::DPadLeft,
-            Button::DPadRight,
-        ];
-        let mut mask = 0u32;
-        for btn in ALL_GILRS {
-            if p.is_pressed(btn) {
-                if let Some(phys) = physical_button_from_gilrs(btn) {
-                    mask |= phys.bit();
-                }
-            }
+        let sample = PadSample::read(&p);
+        let mut mask = sample.held;
+        if matches!(sample.kind, PadKind::N64Direct(_)) {
+            return mask;
         }
-        let (rx, ry) = (p.value(Axis::RightStickX), p.value(Axis::RightStickY));
+        let (rx, ry) = sample.right_stick;
         if ry > 0.35 {
             mask |= fn64_ui::PhysicalButton::RightStickUp.bit();
         }
@@ -1682,6 +1805,13 @@ impl Drop for Gamepads {
     }
 }
 
+fn pad_family(pad: &gilrs::Gamepad<'_>) -> ControllerFamily {
+    if PadKind::detect(pad).is_n64() {
+        return ControllerFamily::ClassicSixButton;
+    }
+    detect_controller_family(pad.uuid(), pad.map_name(), |b| pad.button_code(b).is_some())
+}
+
 fn button_to_ui_nav(button: Button) -> Option<GamepadNavEvent> {
     match button {
         Button::DPadUp => Some(GamepadNavEvent::Up),
@@ -1699,8 +1829,8 @@ fn button_to_ui_nav(button: Button) -> Option<GamepadNavEvent> {
 
 /// Radial deadzone + sensitivity curve + optional N64 octagonal-gate projection.
 ///
-/// Delegates to [`calibration::scale_n64_stick`] so gameplay and live UI
-/// previews share one exact math implementation.
+/// Round-stick shorthand for [`calibration::scale_n64_stick`].
+#[cfg(test)]
 pub fn map_n64_stick(
     x: f32,
     y: f32,
@@ -1714,12 +1844,17 @@ pub fn map_n64_stick(
         calibration::StickTuning {
             deadzone,
             sensitivity,
-            octagonal_gate,
+            gate: if octagonal_gate {
+                calibration::StickGate::ProjectOctagon
+            } else {
+                calibration::StickGate::Circular
+            },
         },
     )
 }
 
 /// Radial deadzone + linear circular rescale (legacy compatibility helper).
+#[cfg(test)]
 pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
     map_n64_stick(x, y, deadzone, 1.0, false)
 }
@@ -1946,14 +2081,14 @@ mod tests {
     fn ui_nav_chord_requires_one_second_hold_and_fires_once() {
         let mut tracker = UiNavTracker::default();
         let t0 = Instant::now();
-        assert!(!tracker.update_chord(true, true, t0));
-        assert!(!tracker.update_chord(true, true, t0 + Duration::from_millis(900)));
-        assert!(tracker.update_chord(true, true, t0 + Duration::from_secs(1)));
-        assert!(!tracker.update_chord(true, true, t0 + Duration::from_secs(2)));
+        assert!(!tracker.update_chord(true, t0));
+        assert!(!tracker.update_chord(true, t0 + Duration::from_millis(900)));
+        assert!(tracker.update_chord(true, t0 + Duration::from_secs(1)));
+        assert!(!tracker.update_chord(true, t0 + Duration::from_secs(2)));
         // Releasing resets the chord so it can fire again later.
-        assert!(!tracker.update_chord(false, true, t0 + Duration::from_secs(3)));
-        assert!(!tracker.update_chord(true, true, t0 + Duration::from_secs(4)));
-        assert!(tracker.update_chord(true, true, t0 + Duration::from_secs(5)));
+        assert!(!tracker.update_chord(false, t0 + Duration::from_secs(3)));
+        assert!(!tracker.update_chord(true, t0 + Duration::from_secs(4)));
+        assert!(tracker.update_chord(true, t0 + Duration::from_secs(5)));
     }
 
     #[test]

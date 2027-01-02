@@ -28,6 +28,10 @@ struct Calibration {
 }
 
 const NSO_N64: [u8; 16] = 0x030000007e0500001920000001000000_u128.to_be_bytes();
+// Windows.Gaming.Input has no device version, so gilrs leaves it zero. The
+// range below was measured on macOS; both backends pass the same 16-bit HID
+// axes to gilrs, and no Windows measurement exists yet.
+const NSO_N64_WINDOWS: [u8; 16] = 0x030000007e0500001920000000000000_u128.to_be_bytes();
 
 // gilrs 0.11.2 axis_value maps 0..=65535 with odd-span correction and
 // positive Y up on macOS. See README "Controller calibration" for measurements.
@@ -63,13 +67,25 @@ pub const N64_STICK_MAX: i8 = STICK_FULL;
 /// gate (`68 / 80 = 0.85`).
 pub const N64_OCTAGON_DIAGONAL_RATIO: f32 = fn64_ui::input_visualizer::N64_OCTAGON_DIAGONAL_RATIO;
 
+/// What to do with a stick that reaches the edge of its travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickGate {
+    /// Keep a round stick round (45° tops out near `±57`).
+    Circular,
+    /// Stretch a round stick onto the N64 octagon (45° reaches `±68`).
+    ProjectOctagon,
+    /// The stick sits in a real octagonal gate. Keep its direction and
+    /// proportions, since stretching it again would bend the diagonals.
+    NativeOctagon,
+}
+
 /// Tuning parameters driving radial deadzone, response curve sensitivity, and
 /// authentic N64 octagonal-gate outer-range scaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StickTuning {
     pub deadzone: f32,
     pub sensitivity: f32,
-    pub octagonal_gate: bool,
+    pub gate: StickGate,
 }
 
 impl Default for StickTuning {
@@ -77,17 +93,26 @@ impl Default for StickTuning {
         Self {
             deadzone: 0.15,
             sensitivity: 1.0,
-            octagonal_gate: true,
+            gate: StickGate::ProjectOctagon,
         }
     }
 }
 
 impl StickTuning {
-    pub fn from_config(config: &InputConfig) -> Self {
+    /// Tuning for one pad. The player's octagonal-gate setting concerns round
+    /// sticks only, so an N64 pad ignores it.
+    pub fn for_pad(config: &InputConfig, n64_pad: bool) -> Self {
+        let gate = if n64_pad {
+            StickGate::NativeOctagon
+        } else if config.effective_octagonal_gate() {
+            StickGate::ProjectOctagon
+        } else {
+            StickGate::Circular
+        };
         Self {
             deadzone: config.effective_deadzone(),
             sensitivity: config.effective_stick_sensitivity(),
-            octagonal_gate: config.effective_octagonal_gate(),
+            gate,
         }
         .sanitized()
     }
@@ -106,7 +131,7 @@ impl StickTuning {
         Self {
             deadzone,
             sensitivity,
-            octagonal_gate: self.octagonal_gate,
+            gate: self.gate,
         }
     }
 }
@@ -146,17 +171,20 @@ pub fn scale_n64_stick(raw_x: f32, raw_y: f32, tuning: StickTuning) -> (i8, i8) 
     if !mag.is_finite() || mag <= clean.deadzone || mag == 0.0 {
         return (0, 0);
     }
-    let norm_mag = ((mag - clean.deadzone) / (1.0 - clean.deadzone)).clamp(0.0, 1.0);
-    let curved = norm_mag.powf(1.0 / clean.sensitivity);
-    let ux = raw_x / mag;
-    let uy = raw_y / mag;
-
-    let (mx, my) = if clean.octagonal_gate {
-        let (gx, gy) = project_octagonal_gate(ux, uy);
-        (gx * curved, gy * curved)
-    } else {
-        (ux * curved, uy * curved)
+    let (ux, uy) = (raw_x / mag, raw_y / mag);
+    // `edge` is full output in this direction and `reach` is the raw
+    // deflection that produces it.
+    let (edge, reach) = match clean.gate {
+        StickGate::Circular => ((ux, uy), 1.0),
+        StickGate::ProjectOctagon => (project_octagonal_gate(ux, uy), 1.0),
+        StickGate::NativeOctagon => {
+            let edge = project_octagonal_gate(ux, uy);
+            (edge, edge.0.hypot(edge.1))
+        }
     };
+    let norm_mag = ((mag - clean.deadzone) / (reach - clean.deadzone)).clamp(0.0, 1.0);
+    let curved = norm_mag.powf(1.0 / clean.sensitivity);
+    let (mx, my) = (edge.0 * curved, edge.1 * curved);
 
     let full = f32::from(N64_STICK_MAX);
     let to_n64 = |v: f32| {
@@ -385,7 +413,7 @@ impl Session {
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.range)
-            .or_else(|| seed(id).filter(|_| cfg!(target_os = "macos")))
+            .or_else(|| seed(id).filter(|_| cfg!(any(windows, target_os = "macos"))))
     }
 
     fn observe(&mut self, pad: usize, id: Guid, axis: Axis, value: f32) {
@@ -557,7 +585,9 @@ fn save(config: &mut InputConfig, profile: Profile) -> bool {
 }
 
 fn seed(id: [u8; 16]) -> Option<Calibration> {
-    (id == NSO_N64).then_some(NSO_RANGE)
+    [NSO_N64, NSO_N64_WINDOWS]
+        .contains(&id)
+        .then_some(NSO_RANGE)
 }
 
 impl Calibration {
@@ -729,6 +759,28 @@ mod tests {
                 let (a, b) = (i32::from(sx.abs()), i32::from(sy.abs()));
                 assert!(17 * a.max(b) + 3 * a.min(b) <= 17 * 80 + 10);
             }
+        }
+    }
+
+    #[test]
+    fn measured_travel_fills_a_native_gate_on_both_guids() {
+        let config = InputConfig::default();
+        for id in [NSO_N64, NSO_N64_WINDOWS] {
+            let native = |rx, ry| {
+                scale_n64_stick(
+                    calibrated(id, Axis::LeftStickX, x(rx)),
+                    calibrated(id, Axis::LeftStickY, y(ry)),
+                    StickTuning::for_pad(&config, true),
+                )
+            };
+            assert_eq!(native(32288, 31471), (0, 0));
+            assert_eq!(native(10608, 31471), (-80, 0));
+            assert_eq!(native(53536, 31471), (80, 0));
+            assert_eq!(native(32288, 8655), (0, 80));
+            assert_eq!(native(32288, 54719), (0, -80));
+            // 85% of the measured travel on both axes is the notch.
+            assert_eq!(native(50349, 12078), (68, 68));
+            assert_eq!(native(0, 65535), (-68, -68));
         }
     }
 
@@ -941,7 +993,7 @@ mod tests {
         let tuning = StickTuning {
             deadzone: 0.15,
             sensitivity: 1.0,
-            octagonal_gate: true,
+            gate: StickGate::ProjectOctagon,
         };
 
         // Zero NaN or infinity leaks on garbage coordinates or tuning.
@@ -956,7 +1008,7 @@ mod tests {
         let nan_tuning = StickTuning {
             deadzone: f32::NAN,
             sensitivity: f32::INFINITY,
-            octagonal_gate: true,
+            gate: StickGate::ProjectOctagon,
         };
         assert_eq!(scale_n64_stick(1.0, 0.0, nan_tuning), (80, 0));
 
@@ -982,7 +1034,7 @@ mod tests {
             let t = StickTuning {
                 deadzone: 0.12,
                 sensitivity: sens,
-                octagonal_gate: true,
+                gate: StickGate::ProjectOctagon,
             };
             let mut prev_card = 0i8;
             let mut prev_diag = 0i8;
@@ -1010,7 +1062,7 @@ mod tests {
         let tuning = StickTuning {
             deadzone: 0.10,
             sensitivity: 1.0,
-            octagonal_gate: true,
+            gate: StickGate::ProjectOctagon,
         };
         let d = std::f32::consts::FRAC_1_SQRT_2;
         let owned = build_owned_live_pad_preview(
