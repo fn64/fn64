@@ -1272,7 +1272,7 @@ fn resident_4x_service_time() {
         } else if tick == 135 {
             let (lo, hi) = reference.as_ref().unwrap();
             assert!(lo == native.rgba8() && hi == high.rgba8());
-            assert!(hi.chunks_exact(4).any(|p| p[0] > 240));
+            assert!(hi.as_chunks::<4>().0.iter().any(|p| p[0] > 240));
         }
     }
     assert!(memory == guest.memory);

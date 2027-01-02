@@ -4900,19 +4900,10 @@ mod game {
                 && self.video.geometry_control.is_some()
                 && (presented_post_vi.is_some() || reuse_owned_rgba || reuse_resident_post_vi)
             {
-                let completed = presented_post_vi
-                    .as_ref()
-                    .and_then(|_| self.geometry_playback.due())
-                    .and_then(|due| {
-                        self.video
-                            .geometry_control
-                            .as_ref()?
-                            .take_completed_for_within(due, std::time::Duration::from_millis(2))
-                    });
-                if let Some(control) = &self.video.geometry_control {
+                let completed = self.video.geometry_control.as_ref().and_then(|control| {
                     self.geometry_playback
-                        .sync_raster_revision(control.raster_revision());
-                }
+                        .poll_due(control, presented_post_vi.is_some())
+                });
                 self.geometry_playback.select(
                     presented_post_vi.as_ref().map(|field| {
                         (field, self.last_presented_post_vi_generation.unwrap().get())

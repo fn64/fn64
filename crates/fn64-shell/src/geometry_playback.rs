@@ -292,7 +292,23 @@ impl GeometryPlayback {
         self.current_fallback
     }
 
-    pub fn due(&self) -> Option<&PresentedPostViField> {
+    /// A worker can still be rendering the due field when the next VI arrives.
+    /// Never delay guest execution or audio DMA for that optional result.
+    pub fn poll_due(
+        &mut self,
+        control: &PresentationGeometryControl,
+        advancing: bool,
+    ) -> Option<PresentedPostViField> {
+        let completed = if advancing {
+            self.due().and_then(|due| control.take_completed_for(due))
+        } else {
+            None
+        };
+        self.sync_raster_revision(control.raster_revision());
+        completed
+    }
+
+    fn due(&self) -> Option<&PresentedPostViField> {
         self.pending
             .as_ref()
             .filter(|f| f.refusal.is_none())
@@ -564,10 +580,19 @@ pub(crate) mod tests {
         field
     }
     fn complete(field: &PresentedPostViField) -> PresentedPostViField {
+        complete_at_scale(field, 2)
+    }
+    fn complete_at_scale(field: &PresentedPostViField, scale: u32) -> PresentedPostViField {
         let mut copy = field.share_native_field();
-        copy.set_presentation_geometry(Ok(
-            PresentationGeometry::rgba8888(0, 2, 6, 4, vec![1; 96]).unwrap()
-        ));
+        let (w, h) = (field.width() * scale, field.height() * scale);
+        copy.set_presentation_geometry(Ok(PresentationGeometry::rgba8888(
+            0,
+            scale,
+            w,
+            h,
+            vec![1; (w * h * 4) as usize],
+        )
+        .unwrap()));
         copy
     }
     fn rejected(
@@ -870,7 +895,7 @@ pub(crate) mod tests {
     /// Exercise the emulation thread, playout, frame mailbox and offline AI DMA
     /// capture. The renderer test separately stalls the real GPU worker.
     #[test]
-    fn stalled_window_65ms_preserves_guest_fields_and_audio_dma_order() {
+    fn stalled_window_65ms_missing_4x_preserves_guest_fields_and_audio_dma_order() {
         use crate::emulation_session::EmulationSession;
         use crate::flight_recorder::video::OfflineAudioCaptureBackend;
         use fn64_audio::{AudioBackend, AudioConfig, GuestPcm16};
@@ -882,16 +907,31 @@ pub(crate) mod tests {
         let (release, blocked) = mpsc::sync_channel(1);
         let timeout = Duration::from_secs(5);
         let session = EmulationSession::<(), _, (), _>::spawn(Arc::new(|_| {}), move |mut emu| {
+            let control = PresentationGeometryControl::default();
+            control.set_scale(Some(fn64_render_wgpu::PresentationGeometryScale::X4));
             let mut playback = GeometryPlayback::default();
+            let select = |playback: &mut GeometryPlayback, current: &PresentedPostViField, completed| {
+                playback.select(
+                    Some((current, current.presentation().noise_seed / 10)),
+                    completed,
+                    4,
+                    1,
+                    CameraAspect::Original,
+                    10,
+                )
+            };
             let (mut audio, capture) = OfflineAudioCaptureBackend::new(TvType::Ntsc);
             let config = AudioConfig::new(32_000, 2);
             audio.create(&config).unwrap();
             let mut previous = field(0);
-            choose(&mut playback, &previous, None);
+            select(&mut playback, &previous, None);
             emu.announce_ready(());
             for ordinal in 1..=4 {
                 let next = field(ordinal * 10);
-                let choice = choose(&mut playback, &next, None);
+                assert!(playback.due().unwrap().same_native_field(&previous));
+                let completed = playback.poll_due(&control, true);
+                assert!(completed.is_none());
+                let choice = select(&mut playback, &next, completed);
                 if ordinal > 1 {
                     assert!(matches!(choice, FrameChoice::Buffered(ref f) if f.same_native_field(&previous)));
                 }
@@ -911,12 +951,13 @@ pub(crate) mod tests {
                 }).unwrap();
                 previous = next;
             }
+            assert_eq!(playback.late, 4);
             assert_eq!(capture.unattributed_chunks(), 0);
             finished.send(capture.snapshot_segments()).unwrap();
             blocked.recv_timeout(timeout).unwrap();
             for i in 1..=PRIME {
                 let next = field(previous.presentation().noise_seed + 10);
-                let choice = choose(&mut playback, &next, Some(complete(&previous)));
+                let choice = select(&mut playback, &next, Some(complete_at_scale(&previous, 4)));
                 assert_eq!(enhanced(&choice), i == PRIME);
                 previous = next;
             }

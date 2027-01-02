@@ -16,14 +16,14 @@ use fn64_render::{RenderError, ResidentPresentationImage};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Four ready slots, one presenter staging slot, and one image in flight;
-/// anything beyond is allocated unpooled rather than overwritten while a
-/// holder may sample it. Motion interpolation uses [`GpuComposer::try_acquire_pooled`]
-/// which refuses busy pools instead of overflowing.
+/// Four ready slots, one presenter staging slot and one writer. Saturation
+/// refuses the optional generation on both ordinary and motion paths.
 pub(super) const POOLED_OUTPUTS: usize = 6;
 
-/// Refusal returned by bounded-pool motion compose when all pooled output
-/// textures are occupied or an auxiliary VRAM budget limit would be exceeded.
+/// Six 32 MiB RGBA images plus headroom for native input, axes and masks.
+/// The separate motion budget still takes precedence on motion requests.
+const ORDINARY_COMPOSE_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ComposePoolError {
     PoolBusy,
@@ -230,10 +230,7 @@ impl StorageBuffer {
     fn growth(&self, bytes: usize, limits: &wgpu::Limits) -> Result<u64, ComposePoolError> {
         let size = (bytes as u64)
             .checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
-            .filter(|&n| {
-                n <= limits.max_buffer_size
-                    && n <= u64::from(limits.max_storage_buffer_binding_size)
-            })
+            .filter(|&n| n <= limits.max_buffer_size && n <= limits.max_storage_buffer_binding_size)
             .ok_or(ComposePoolError::AdapterLimitExceeded)?;
         Ok(size.saturating_sub(self.byte_len()))
     }
@@ -422,9 +419,8 @@ impl GpuComposer {
         Ok(image)
     }
 
-    /// Bounded-pool variant of [`Self::prepare_visible`] for 120 Hz motion
-    /// replay: checks `aux_budget_cap` and refuses a saturated output pool
-    /// instead of allocating unpooled overflow.
+    /// Admit all retained resources and pending growth before submitting uploads.
+    /// Motion replay includes external scratch usage in its tighter budget.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_visible_pooled(
         &mut self,
@@ -619,18 +615,6 @@ impl GpuComposer {
         }).cloned()
     }
 
-    fn acquire(&mut self, width: u32, height: u32) -> Arc<GpuComposedImage> {
-        self.retain_outputs(width, height);
-        if let Some(image) = self.idle_output(width, height) {
-            return image;
-        }
-        let image = self.create_output(width, height);
-        if self.pool.len() < POOLED_OUTPUTS {
-            self.pool.push(Arc::clone(&image));
-        }
-        image
-    }
-
     fn create_output(&self, width: u32, height: u32) -> Arc<GpuComposedImage> {
         Arc::new(GpuComposedImage {
             texture: self.device.create_texture(&wgpu::TextureDescriptor {
@@ -657,6 +641,26 @@ impl GpuComposer {
         })
     }
 
+    /// Incompatible resident scanout is a temporary HD-only gap. Calling
+    /// `rgba8` on it would synchronously read the native image back to the host.
+    pub(super) fn native_input<'a>(
+        &self,
+        native: &'a fn64_render::PresentedPostViField,
+        tables: &ComposeTables,
+    ) -> Option<NativeComposeInput<'a>> {
+        let Some(resident) = native.resident_image() else {
+            return Some(NativeComposeInput::HostBytes(native.rgba8()));
+        };
+        let image = resident.as_any().downcast_ref::<GpuComposedImage>()?;
+        let texture = image.texture();
+        (image.device_token() == self.device_token
+            && image.device() == &self.device
+            && texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && (tables.native_width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            && (texture.width(), texture.height()) == (tables.native_width, tables.native_height))
+            .then_some(NativeComposeInput::ResidentTexture(texture))
+    }
+
     #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn prepare(
         &mut self,
@@ -672,6 +676,7 @@ impl GpuComposer {
             None,
             false,
         )
+        .expect("test field fits the ordinary compose pool")
     }
 
     /// Upload the native field (or schedule a zero-readback GPU-to-GPU copy
@@ -688,16 +693,16 @@ impl GpuComposer {
         visible: std::ops::Range<u32>,
         cpu_overlay_mask: Option<&[u32]>,
         color_32bit: bool,
-    ) -> PreparedCompose {
-        let output = self.acquire(tables.output_width * scale, tables.native_height * scale);
-        self.upload(
+    ) -> Result<PreparedCompose, ComposePoolError> {
+        self.prepare_visible_pooled(
             native_input,
             tables,
             scale,
             visible,
             cpu_overlay_mask,
             color_32bit,
-            output,
+            0,
+            ORDINARY_COMPOSE_BYTES,
         )
     }
 
@@ -954,7 +959,10 @@ impl GpuComposer {
 
 #[cfg(all(test, feature = "host-gpu-tests"))]
 mod tests {
-    use super::super::detail;
+    use super::super::{
+        detail, worker, PresentationFallbackDiagnostic, PresentationGeometryControl,
+        PresentationGeometryScale, PublishedGeometry, Refusal,
+    };
     use super::*;
     use crate::{ColorTargetExtent, ColorTargetFormat, ColorTargetKey};
     use fn64_render::{PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState};
@@ -1426,12 +1434,111 @@ mod tests {
         assert_eq!(staged, cropped);
     }
 
+    fn ordinary_job(
+        control: &PresentationGeometryControl,
+        native: &PresentedPostViField,
+        key: ColorTargetKey,
+        generation: u64,
+    ) -> worker::Job {
+        worker::Job {
+            epoch: control.0.epoch(),
+            native: native.share_native_field(),
+            geometry: PublishedGeometry {
+                key,
+                generation,
+                endpoint_key: worker::MotionEndpointKey::Bank(generation),
+                scale: PresentationGeometryScale::X4,
+                mode: PresentationComposeMode::Direct,
+                seed: Arc::new(super::super::uniform_seed_bytes_for_rgba(
+                    key,
+                    [255, 0, 0, 255],
+                )),
+                cleared_by_rdp: true,
+                lineage: Default::default(),
+                draws: Default::default(),
+                widescreen: None,
+            },
+            cpu_overlay_dirty: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_compose_refuses_a_seventh_reader_and_recovers_on_release() {
+        let control = PresentationGeometryControl::default();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        let (native, key) = field(&scenes()[0]);
+        let mut render = super::super::worker_renderer(Arc::clone(&control.0));
+        let mut run = |generation| {
+            let job = ordinary_job(&control, &native, key, generation);
+            let (output, submission) = render(worker::WorkerTask::Ordinary(job));
+            let worker::WorkerOutput::Ordinary(field) = output else {
+                panic!("expected ordinary output")
+            };
+            assert_eq!(submission.is_some(), field.presentation_geometry().is_ok());
+            if let Some(fence) = submission {
+                fence.retire().unwrap();
+            }
+            field
+        };
+        let mut held: Vec<_> = (1..=POOLED_OUTPUTS as u64).map(&mut run).collect();
+        assert!(held.iter().all(|f| f.presentation_geometry().is_ok()));
+        let refused = run(7);
+        assert!(refused.same_native_field(&native));
+        assert_eq!(
+            refused.presentation_geometry().unwrap_err(),
+            Refusal::Superseded
+        );
+        assert_eq!(
+            control.last_fallback_diagnostic(),
+            Some(PresentationFallbackDiagnostic::WorkerSuperseded)
+        );
+        held.pop();
+        assert_eq!(run(8).presentation_geometry().unwrap().scale(), 4);
+    }
+
+    #[test]
+    fn ordinary_compose_refuses_incompatible_resident_without_readback() {
+        #[derive(Debug)]
+        struct ForeignImage;
+        impl ResidentPresentationImage for ForeignImage {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn read_rgba8(&self) -> Result<Vec<u8>, RenderError> {
+                panic!("ordinary compose attempted a host readback")
+            }
+        }
+
+        let control = PresentationGeometryControl::default();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        let (native, key) = field(&scenes()[0]);
+        let resident = PresentedPostViField::resident(
+            native.presentation(),
+            native.width(),
+            native.height(),
+            Arc::new(ForeignImage),
+        )
+        .unwrap();
+        let job = ordinary_job(&control, &resident, key, 1);
+        let mut render = super::super::worker_renderer(Arc::clone(&control.0));
+        let (output, submission) = render(worker::WorkerTask::Ordinary(job));
+        let worker::WorkerOutput::Ordinary(field) = output else {
+            panic!("expected ordinary output")
+        };
+        assert!(submission.is_none());
+        assert!(field.same_native_field(&resident));
+        assert_eq!(
+            field.presentation_geometry().unwrap_err(),
+            Refusal::UnsupportedScanout
+        );
+        assert_eq!(
+            control.last_fallback_diagnostic(),
+            Some(PresentationFallbackDiagnostic::ScanoutUnsupportedScaleOrMode)
+        );
+    }
+
     #[test]
     fn presentation_worker_stall_65ms_coalesces_pending_generations() {
-        use super::super::{
-            worker, PresentationGeometryControl, PresentationGeometryScale, PublishedGeometry,
-        };
-        use fn64_render::PresentationGeometryUnavailable as Refusal;
         use std::sync::mpsc;
         use std::time::Instant;
 
@@ -1451,26 +1558,7 @@ mod tests {
             .unwrap();
             field.set_presentation_geometry(Err(Refusal::Pending));
             shared
-                .submit(worker::Job {
-                    epoch: shared.epoch(),
-                    native: field.share_native_field(),
-                    geometry: PublishedGeometry {
-                        key,
-                        generation,
-                        endpoint_key: worker::MotionEndpointKey::Bank(generation),
-                        scale: PresentationGeometryScale::X4,
-                        mode: PresentationComposeMode::Direct,
-                        seed: Arc::new(super::super::uniform_seed_bytes_for_rgba(
-                            key,
-                            [255, 0, 0, 255],
-                        )),
-                        cleared_by_rdp: true,
-                        lineage: Default::default(),
-                        draws: Default::default(),
-                        widescreen: None,
-                    },
-                    cpu_overlay_dirty: None,
-                })
+                .submit(ordinary_job(&control, &field, key, generation))
                 .unwrap();
             field
         };
@@ -1492,6 +1580,13 @@ mod tests {
             Submission::retire,
         ).unwrap();
         entered.recv_timeout(timeout).unwrap();
+        // The job is pinned in the running slot. A 2 ms wait per take would
+        // cost at least 64 ms here, even on a completely idle host.
+        let start = Instant::now();
+        for _ in 0..32 {
+            assert!(control.take_completed_for(&first).is_none());
+        }
+        assert!(start.elapsed() < Duration::from_millis(48));
         // The running job cannot publish until every producer probe completes.
         // Replacing the pending slot must never wait for that job to return.
         let mut previous = first;
@@ -1518,6 +1613,37 @@ mod tests {
         assert_eq!(control.unretired_reuses(), 0);
         assert_eq!(control.ready_overwrites(), 0);
         shared.close();
+    }
+
+    #[test]
+    fn ordinary_compose_refuses_over_budget_before_any_growth() {
+        let (device, queue, timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, timeout);
+        let (field, key) = field(&scenes()[0]);
+        let mut tables = detail::tables(&field, key, 4, PresentationComposeMode::Direct).unwrap();
+        // An 8192-square RGBA8 output alone would consume the entire 256 MiB.
+        // Only the admission dimensions are needed: no upload may be attempted.
+        tables.output_width = 2048;
+        tables.native_height = 2048;
+        let base = composer.aux_resident_bytes();
+        let result = composer.prepare_visible(
+            NativeComposeInput::HostBytes(field.rgba8()),
+            &tables,
+            4,
+            0..field.width(),
+            None,
+            false,
+        );
+        assert!(matches!(
+            result,
+            Err(ComposePoolError::AuxBudgetExceeded {
+                requested: ORDINARY_COMPOSE_BYTES,
+                cap: ORDINARY_COMPOSE_BYTES,
+                ..
+            })
+        ));
+        assert!(composer.pool.is_empty());
+        assert_eq!(composer.aux_resident_bytes(), base);
     }
 
     #[test]
@@ -1858,25 +1984,29 @@ mod tests {
                     &geometry,
                 );
                 let visible = 0..tables.native_width;
-                let prepared_host = composer.prepare_visible(
-                    NativeComposeInput::HostBytes(field.rgba8()),
-                    &tables,
-                    scale,
-                    visible.clone(),
-                    Some(&overlay_mask),
-                    false,
-                );
+                let prepared_host = composer
+                    .prepare_visible(
+                        NativeComposeInput::HostBytes(field.rgba8()),
+                        &tables,
+                        scale,
+                        visible.clone(),
+                        Some(&overlay_mask),
+                        false,
+                    )
+                    .unwrap();
                 composer.submit(&raster, &prepared_host);
                 let expected = prepared_host.output.read_rgba8().unwrap();
 
-                let prepared_resident = composer.prepare_visible(
-                    NativeComposeInput::ResidentTexture(&resident_native),
-                    &tables,
-                    scale,
-                    visible,
-                    Some(&overlay_mask),
-                    false,
-                );
+                let prepared_resident = composer
+                    .prepare_visible(
+                        NativeComposeInput::ResidentTexture(&resident_native),
+                        &tables,
+                        scale,
+                        visible,
+                        Some(&overlay_mask),
+                        false,
+                    )
+                    .unwrap();
                 composer.submit(&raster, &prepared_resident);
                 let actual = prepared_resident.output.read_rgba8().unwrap();
                 assert_eq!(

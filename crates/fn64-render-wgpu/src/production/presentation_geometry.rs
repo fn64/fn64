@@ -157,6 +157,15 @@ impl PresentationFallbackDiagnostic {
         }
     }
 
+    fn from_compose(error: gpu_compose::ComposePoolError) -> Self {
+        use gpu_compose::ComposePoolError;
+        match error {
+            ComposePoolError::PoolBusy => Self::WorkerSuperseded,
+            ComposePoolError::AdapterLimitExceeded => Self::ScanoutExtentTooLarge,
+            ComposePoolError::AuxBudgetExceeded { .. } => Self::GpuRenderFailed,
+        }
+    }
+
     fn from_loss(loss: Option<replay::Loss>) -> Self {
         match loss {
             None => Self::HistoryPacketUnprepared,
@@ -2891,6 +2900,13 @@ fn worker_renderer(
                     pipeline.poll_timeout(),
                 )
             });
+            let refuse = |diagnostic: PresentationFallbackDiagnostic| {
+                shared.record_fallback(diagnostic);
+                diagnostic.refusal()
+            };
+            let native_input = composer.native_input(&native, &tables).ok_or_else(|| {
+                refuse(PresentationFallbackDiagnostic::ScanoutUnsupportedScaleOrMode)
+            })?;
             let native_overlay_mask = cpu_overlay_dirty.as_deref().map(|dirty| {
                 detail::build_native_overlay_mask(
                     &tables,
@@ -2899,31 +2915,17 @@ fn worker_renderer(
                     dirty,
                 )
             });
-            let resident_native = native
-                .resident_image()
-                .and_then(|img| img.as_any().downcast_ref::<GpuComposedImage>())
-                .filter(|img| {
-                    img.device_token() == pipeline.device_token()
-                        && img.device() == pipeline.device()
-                        && img.texture().usage().contains(wgpu::TextureUsages::COPY_SRC)
-                        && (tables.native_width * 4)
-                            .is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                        && (img.texture().width(), img.texture().height())
-                            == (tables.native_width, tables.native_height)
-                });
-            let native_input = match resident_native {
-                Some(img) => gpu_compose::NativeComposeInput::ResidentTexture(img.texture()),
-                None => gpu_compose::NativeComposeInput::HostBytes(native.rgba8()),
-            };
             let fidelity = stamp_fidelity(epoch.scale);
-            let prepared = composer.prepare_visible(
-                native_input,
-                &tables,
-                scale,
-                visible,
-                native_overlay_mask.as_deref(),
-                fidelity.color_32bit,
-            );
+            let prepared = composer
+                .prepare_visible(
+                    native_input,
+                    &tables,
+                    scale,
+                    visible,
+                    native_overlay_mask.as_deref(),
+                    fidelity.color_32bit,
+                )
+                .map_err(|error| refuse(PresentationFallbackDiagnostic::from_compose(error)))?;
             let msaa = stamp_msaa(epoch.scale);
             let bytes = attachment_bytes(extent, msaa);
             // If motion scratch attachments plus retained banks would exceed
