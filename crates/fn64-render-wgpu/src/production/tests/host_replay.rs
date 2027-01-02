@@ -1076,7 +1076,9 @@ impl CustomGuest {
             .publish_raw_dpc(self.session.seal_publication(committed, ready).unwrap());
     }
 
-    fn present(&mut self) -> (Image, Image) {
+    fn try_present(
+        &mut self,
+    ) -> Result<(Image, Image), fn64_render::PresentationGeometryUnavailable> {
         let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
         fn64_runtime::RdramViewMut::from_storage(&mut storage)
             .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &self.memory);
@@ -1113,15 +1115,18 @@ impl CustomGuest {
             .wait_for_field(
                 &native,
                 self.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
-            )
-            .unwrap();
+            )?;
         let high = field.presentation_geometry().expect("a replayed field");
         let high_img = Image {
             width: high.width(),
             height: high.height(),
             rgba: high.rgba8().to_vec(),
         };
-        (native_img, high_img)
+        Ok((native_img, high_img))
+    }
+
+    fn present(&mut self) -> (Image, Image) {
+        self.try_present().unwrap()
     }
 }
 
@@ -3530,4 +3535,316 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
         // Unpainted background witness.
         assert_eq!(fast_img.at(4, 124), [0, 0, 255], "background witness");
     }
+}
+
+/// Regression test for `#1504` R3: with `hd_texture_params.enabled != 0u`
+/// (mipmapped RGBA8 HD texture pack override), point-sampled `EdgeSmooth`
+/// `ALPHA_COMPARE` cutout quads (`Full`), opaque `COPY` quads (`OpaqueSprite`),
+/// and bilinear quads (`SingleTileOpaqueFast`) must replace the TMEM sentinel,
+/// discard transparent pixels cleanly, and match the status-checked `fs_host`
+/// path bit-for-bit at both MSAA Off and 4× MSAA.
+#[test]
+fn hd_texture_override_edge_smooth_alpha_cutout_matches_status_path_at_4x_msaa() {
+    use crate::texture_pack::{encode_rgba8_png, TextureHash, TexturePackConfig};
+
+    const TEX_ADDR: u32 = 0x4000;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+    const MAGENTA_5551: u16 = 0xf83f;
+    const BLUE_FILL: u32 = 0x003f_003f;
+
+    let (w, h) = (32u32, 32u32);
+
+    // Compute the exact TextureHash for the 8x8 solid-magenta RGBA16 tile so
+    // the texture pack overrides it with a 32x32 HD RGBA8 ring with a smooth
+    // anti-aliased alpha edge crossing 0.5 (exercising `ALPHA_COMPARE` discard).
+    let mut tmem = crate::TmemGpuProjection {
+        bytes: [0; 4096],
+        validity_words: [u32::MAX; crate::tmem::TMEM_VALIDITY_WORDS],
+    };
+    for row in 0..8usize {
+        for col in 0..8usize {
+            let off = row * 16 + col * 2;
+            tmem.bytes[off..off + 2].copy_from_slice(&MAGENTA_5551.to_be_bytes());
+        }
+    }
+    let tile = crate::tmem::TileBindingParams {
+        tmem_word_address: 0,
+        line_words: 2,
+        mask_s: 0,
+        shift_s: 0,
+        mode_s_mirror: 0,
+        mode_s_clamp: 0,
+        mask_t: 0,
+        shift_t: 0,
+        mode_t_mirror: 0,
+        mode_t_clamp: 0,
+        low_s: 0,
+        low_t: 0,
+        high_s: 7 * 4,
+        high_t: 7 * 4,
+        bound: 1,
+        format: 0,
+        pixel_size: 2,
+        palette: 0,
+        lut_mode: 0,
+        reserved_zero: 0,
+    };
+    let (decoded, _) = crate::texture_pack::decode_tmem_tile(&tmem, tile).expect("decode tile");
+    let hash = TextureHash::from_decoded(&decoded);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "fn64-hd-edge-cutout-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let override_dir = temp_root.join("overrides");
+    let dump_dir = temp_root.join("dumps");
+    std::fs::create_dir_all(&override_dir).unwrap();
+
+    let mut hd_rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // Smooth ring: opaque orange-gold on [5..12], transparent hole < 5 & outside > 12.
+            let alpha_f = if dist < 6.0 {
+                ((dist - 4.0) / 2.0).clamp(0.0, 1.0)
+            } else {
+                ((13.0 - dist) / 2.0).clamp(0.0, 1.0)
+            };
+            let off = (y * 32 + x) * 4;
+            hd_rgba[off] = 240;
+            hd_rgba[off + 1] = (100 + y * 4) as u8;
+            hd_rgba[off + 2] = 20;
+            hd_rgba[off + 3] = (alpha_f * 255.0).round() as u8;
+        }
+    }
+    let png_bytes = encode_rgba8_png(32, 32, &hd_rgba).unwrap();
+    std::fs::write(override_dir.join(format!("{hash}.png")), png_bytes).unwrap();
+
+    let build_scene = |fb_addr: u32, z_addr: u32, bind_mip1: bool| -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), z_addr]);
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0xfffc_fffc));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+        words.extend(set_fill_color(BLUE_FILL));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+        words.extend([word(0x3e, 0), z_addr]);
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+
+        words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+        words.extend(load_sync());
+        words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 0]);
+        words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+        if bind_mip1 {
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 1 << 24]);
+            words.extend(set_tile_size_words(1, 7 * 4, 7 * 4));
+        }
+        // Bind tiles 2 and 3 to the same 8x8 TMEM image for 2-cycle TEXEL1 sampling
+        // without affecting whether tile 1 is bound for `lod_tri` (`level = 1`).
+        for tile in [2u32, 3] {
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), tile << 24]);
+            words.extend(set_tile_size_words(tile, 7 * 4, 7 * 4));
+        }
+        words.extend(COMBINE_TEXEL0);
+        words.extend([word(0x39, 0), 0x0000_0080]); // alpha compare threshold 0.5
+
+        // 1) Point-sampled ALPHA_COMPARE cutout quad (`Full` under EdgeSmooth) at [0..16, 0..16].
+        words.extend(crate::wire_words::set_other_mode_bits(ONE_CYCLE, 0, 1));
+        words.extend([
+            word(0x24, ((16 * 4) << 12) | (16 * 4)),
+            0,
+            0,
+            (0x0200 << 16) | 0x0200,
+        ]);
+
+        // 2) Point-sampled opaque COPY quad (`OpaqueSprite` under EdgeSmooth) at [16..24, 0..8].
+        words.extend(crate::wire_words::set_other_mode_bits(2, 0, 0));
+        words.extend([
+            word(0x24, ((23 * 4) << 12) | (7 * 4)),
+            (16 * 4) << 12,
+            0,
+            (0x1000 << 16) | 0x0400,
+        ]);
+
+        // 3) Bilinear quad (`SingleTileOpaqueFast`) at [0..16, 16..32].
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            BILINEAR_HIGH,
+            0,
+        ));
+        words.extend([
+            word(0x24, ((16 * 4) << 12) | (32 * 4)),
+            16 * 4,
+            0,
+            (0x0200 << 16) | 0x0200,
+        ]);
+
+        // 4) 2-cycle TEXEL1 quad (`host_texel1` with Authentic fast path) at [16..24, 8..16].
+        let combine_two_cycle_texel1 = crate::wire_words::set_combine(
+            0x00ff_ffff,
+            (15 << 28)
+                | (15 << 24)
+                | (7 << 21)
+                | (7 << 18)
+                | (2 << 15)
+                | (7 << 12)
+                | (2 << 9)
+                | (7 << 3),
+        );
+        words.extend(combine_two_cycle_texel1);
+        words.extend(crate::wire_words::set_other_mode_bits(
+            TWO_CYCLE,
+            BILINEAR_HIGH,
+            0,
+        ));
+        words.extend([
+            word(0x24, ((24 * 4) << 12) | (16 * 4)),
+            (2 << 24) | ((16 * 4) << 12) | (8 * 4),
+            0,
+            (0x0400 << 16) | 0x0400,
+        ]);
+        words.extend(COMBINE_TEXEL0);
+
+        // 5) Magnified LOD triangle (`level = 1`) to toggle `needs_status_check` when tile 1 is unbound.
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            (1 << 16) | BILINEAR_HIGH,
+            0,
+        ));
+        let mut lod_tri = crate::wire_words::EdgeWords {
+            lft: true,
+            level: 1,
+            yh: crate::wire_words::line(16),
+            ym: crate::wire_words::line(20),
+            yl: crate::wire_words::line(24),
+            xh: crate::wire_words::px(20),
+            xm: crate::wire_words::px(28),
+            xl: crate::wire_words::px(28),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x0a)
+        .to_vec();
+        lod_tri.extend(crate::wire_words::coefficient_halves(
+            [1 << 21, 0, 16_384 << 16, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ));
+        words.extend(lod_tri);
+        words
+    };
+
+    let run = |bind_mip1: bool, msaa: PresentationMsaa| -> (Image, u32) {
+        let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X4);
+        // Use a test-unique color target address so parallel tests never
+        // collide on the recorded variant mask.
+        guest.fb_addr = 0x0007_2000;
+        let control = guest.backend.presentation_geometry_control();
+        control.set_msaa(msaa);
+        control.set_sprite_filter(PresentationSpriteFilter::EdgeSmooth);
+        let loaded = control
+            .configure_texture_pack(TexturePackConfig {
+                override_dir: override_dir.clone(),
+                dump_dir: dump_dir.clone(),
+                overrides_enabled: true,
+                dump_enabled: false,
+                rom_sha: None,
+            })
+            .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(control
+            .texture_pack()
+            .wait_for_boot_staging(Duration::from_secs(5)));
+
+        for texel in 0..(8 * 8usize) {
+            let off = TEX_ADDR as usize + texel * 2;
+            guest.memory[off..off + 2].copy_from_slice(&MAGENTA_5551.to_be_bytes());
+        }
+        let words = build_scene(guest.fb_addr, guest.z_addr, bind_mip1);
+        guest.submit(words.clone());
+        // First present triggers async PNG decode, which bumps scene_epoch on
+        // completion and may legitimately return `Err(Superseded)`.
+        match guest.try_present() {
+            Ok(_) | Err(fn64_render::PresentationGeometryUnavailable::Superseded) => {}
+            Err(other) => panic!(
+                "unexpected prime-pass refusal: {other:?} (diagnostic={:?})",
+                control.last_fallback_diagnostic()
+            ),
+        }
+        assert!(control
+            .texture_pack()
+            .wait_for_pending_overrides(Duration::from_secs(5)));
+        assert!(
+            control.texture_pack().loader_decode_count() >= 1,
+            "HD texture override PNG must have been decoded before the verified pass"
+        );
+        let _ = crate::targets::take_recorded_host_color_variants_mask(guest.fb_addr);
+        guest.submit(words);
+        let img = guest.present().1;
+        let variants_mask =
+            crate::targets::take_recorded_host_color_variants_mask(guest.fb_addr);
+        (img, variants_mask)
+    };
+
+    for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+        let (fast_img, fast_mask) = run(true, msaa);
+        let (status_img, status_mask) = run(false, msaa);
+        assert_ne!(
+            fast_mask, 0,
+            "HD-overridden fast replay ({msaa:?}) must execute color-only host variants"
+        );
+        assert_eq!(
+            status_mask, 0,
+            "HD-overridden status replay ({msaa:?}) must execute fs_host"
+        );
+        assert_eq!(
+            fast_img.rgba, status_img.rgba,
+            "HD-overridden EdgeSmooth cutout/COPY/bilinear/TEXEL1 replay must match fs_host bit-for-bit ({msaa:?})"
+        );
+        // Center of the transparent ring hole [0..64, 0..64] at (32, 32) must
+        // discard to blue background, while the ring body at (32, 16) must show
+        // the orange-gold HD override (never the magenta TMEM sentinel).
+        assert_eq!(
+            fast_img.at(32, 32),
+            [0, 0, 255],
+            "HD override alpha-cutout hole must discard to blue ({msaa:?})"
+        );
+        let ring_px = fast_img.at(32, 16);
+        assert!(
+            ring_px[0] > 200 && ring_px[1] > 100 && ring_px[2] < 60,
+            "HD override cutout ring must render orange-gold (not magenta TMEM sentinel): got {ring_px:?} ({msaa:?})"
+        );
+        // COPY (`OpaqueSprite`) at [64..96, 0..32] and bilinear (`SingleTileOpaqueFast`)
+        // at [0..64, 64..128] must also render the orange-gold HD override.
+        let copy_px = fast_img.at(80, 8);
+        assert!(
+            copy_px[0] > 200 && copy_px[1] > 100 && copy_px[2] < 60,
+            "HD override COPY ring must render orange-gold: got {copy_px:?} ({msaa:?})"
+        );
+        let bilin_px = fast_img.at(32, 80);
+        assert!(
+            bilin_px[0] > 200 && bilin_px[1] > 100 && bilin_px[2] < 60,
+            "HD override bilinear ring must render orange-gold: got {bilin_px:?} ({msaa:?})"
+        );
+        // 2-cycle TEXEL1 at [64..96, 32..64] reads TMEM tile 3 (magenta) directly.
+        assert_eq!(
+            fast_img.at(80, 40),
+            [255, 0, 255],
+            "2-cycle TEXEL1 path must sample TMEM tile 3 cleanly ({msaa:?})"
+        );
+        let img = &fast_img;
+        let no_magenta = (0..64)
+            .flat_map(|y| (0..64).map(move |x| img.at(x, y)))
+            .all(|[r, g, b]| !(r > 200 && g < 30 && b > 200));
+        assert!(no_magenta, "HD override must never leak magenta TMEM sentinel ({msaa:?})");
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

@@ -580,108 +580,11 @@ const HOST_FIDELITY_COMPACT_WGSL: &str = r#"fn host_sample_tmem_single(coord: ve
     return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
 }"#;
 
-const HOST_ANISO_TEXEL1_ORIG_WGSL: &str = r#"fn host_sample_tmem_fidelity(
-    uv: vec2<f32>,
-    duv_dx: vec2<f32>,
-    duv_dy: vec2<f32>,
-    filter_mode: u32,
-    max_aniso: u32,
-) -> TmemSampleResult {
-    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
-    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
-    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
-    if !is_rect && max_aniso > 1u {
-        let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
-        let jx = duv_dx * texel_scale;
-        let jy = duv_dy * texel_scale;
-        let len_x = length(jx);
-        let len_y = length(jy);
-        let major_len = max(len_x, len_y);
-        let minor_len = min(len_x, len_y);
-        if major_len > 1.0 && major_len > minor_len * 1.25 {
-            let major_duv = select(duv_dy, duv_dx, len_x >= len_y);
-            let ratio = clamp(major_len / max(minor_len, 1.0e-4), 1.0, f32(max_aniso));
-            let taps = clamp(u32(ceil(ratio)), 2u, max_aniso);
-            var sum = vec4<f32>(0.0);
-            var status = TMEM_SAMPLE_STATUS_OK;
-            for (var k = 0u; k < taps; k = k + 1u) {
-                let offset = (f32(k) + 0.5) / f32(taps) - 0.5;
-                let tap = host_sample_tmem_single(coord + major_duv * offset, is_point, filter_mode);
-                sum += tap.color;
-                status = sprite_status(status, tap.status);
-            }
-            return TmemSampleResult(status, sum / f32(taps));
-        }
-    }
-    return host_sample_tmem_single(coord, is_point, filter_mode);
-}
-
-fn host_texel1(
-    uv: vec2<f32>,
-    duv_dx: vec2<f32>,
-    duv_dy: vec2<f32>,
-    filter_mode: u32,
-    max_aniso: u32,
-) -> TmemSampleResult {
-    if filter_mode != HOST_TEX_FILTER_AUTHENTIC || max_aniso > 1u {
-        return host_sample_tmem_fidelity(uv, duv_dx, duv_dy, filter_mode, max_aniso);
-    }
-    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
-    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
-    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
-    if is_point {
-        return sample_committed_rgba16_point_bound(raw.x, raw.y);
-    }
-    return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
-}"#;
-
-const HOST_ANISO_TEXEL1_COMPACT_WGSL: &str = r#"fn host_sample_tmem_fidelity(
-    uv: vec2<f32>,
-    duv_dx: vec2<f32>,
-    duv_dy: vec2<f32>,
-    filter_mode: u32,
-    max_aniso: u32,
-) -> TmemSampleResult {
-    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
-    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
-    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
-    var taps = 1u;
-    var major_duv = vec2<f32>(0.0);
-    if !is_rect && max_aniso > 1u {
-        let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
-        let jx = duv_dx * texel_scale;
-        let jy = duv_dy * texel_scale;
-        let len_x = length(jx);
-        let len_y = length(jy);
-        let major_len = max(len_x, len_y);
-        let minor_len = min(len_x, len_y);
-        if major_len > 1.0 && major_len > minor_len * 1.25 {
-            major_duv = select(duv_dy, duv_dx, len_x >= len_y);
-            let ratio = clamp(major_len / max(minor_len, 1.0e-4), 1.0, f32(max_aniso));
-            taps = clamp(u32(ceil(ratio)), 2u, max_aniso);
-        }
-    }
-    var sum = vec4<f32>(0.0);
-    var status = TMEM_SAMPLE_STATUS_OK;
-    for (var k = 0u; k < taps; k = k + 1u) {
-        let offset = (f32(k) + 0.5) / f32(taps) - 0.5;
-        let tap = host_sample_tmem_single(coord + major_duv * offset, is_point, filter_mode);
-        sum += tap.color;
-        status = sprite_status(status, tap.status);
-    }
-    return TmemSampleResult(status, sum / f32(taps));
-}
-
-fn host_texel1(
-    uv: vec2<f32>,
-    duv_dx: vec2<f32>,
-    duv_dy: vec2<f32>,
-    filter_mode: u32,
-    max_aniso: u32,
-) -> TmemSampleResult {
-    return host_sample_tmem_fidelity(uv, duv_dx, duv_dy, filter_mode, max_aniso);
-}"#;
-
+// Keep `host_sample_tmem_fidelity` and `host_texel1`'s Authentic fast path
+// intact: folding `host_texel1` into an unconditional `for (k = 0..taps)` loop
+// with `sum / f32(taps)` perturbs Metal AGX codegen inside `fs_host_eval` by
+// ~1 ULP on `textureSample(hd_override_texture, ...)` gradients, flipping
+// 4x MSAA `ALPHA_COMPARE` samples right at mipmapped HD-override cutout edges.
 fn compact_host_fragment_tail(tail: &str) -> String {
     let replace_once = |source: String, from: &str, to: &str| {
         assert_eq!(
@@ -696,12 +599,7 @@ fn compact_host_fragment_tail(tail: &str) -> String {
         HOST_BILINEAR_ORIG_WGSL,
         HOST_BILINEAR_LOOP_WGSL,
     );
-    let tail = replace_once(tail, HOST_FIDELITY_ORIG_WGSL, HOST_FIDELITY_COMPACT_WGSL);
-    replace_once(
-        tail,
-        HOST_ANISO_TEXEL1_ORIG_WGSL,
-        HOST_ANISO_TEXEL1_COMPACT_WGSL,
-    )
+    replace_once(tail, HOST_FIDELITY_ORIG_WGSL, HOST_FIDELITY_COMPACT_WGSL)
 }
 
 fn apply_host_tmem_transforms(source: String) -> String {

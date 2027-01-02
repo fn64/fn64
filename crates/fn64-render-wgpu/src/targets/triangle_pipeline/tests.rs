@@ -545,6 +545,12 @@ fn prepared_triangle_and_compact_sprite_wgsl_modules_validate_under_naga() {
                 "{name} must evaluate alpha-only combiner in sprite_kept"
             );
         }
+        if name.starts_with("host_") {
+            assert!(
+                source.contains("if filter_mode != HOST_TEX_FILTER_AUTHENTIC || max_aniso > 1u"),
+                "{name} must preserve host_texel1 Authentic fast path to keep Metal HD-override gradients bit-identical"
+            );
+        }
         if name == "host_sprite_edge" {
             let start = source
                 .find("fn sprite_edge(")
