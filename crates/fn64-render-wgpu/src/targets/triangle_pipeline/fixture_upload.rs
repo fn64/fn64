@@ -27,7 +27,7 @@ use super::params::{
     TMEM_VALIDITY_BUFFER_SIZE,
 };
 use super::presentation::rect_presentation_uv_bounds;
-use super::{RasterVertex, TriangleFixture};
+use super::{RasterVertex, TriangleFixture, TrianglePipelineError};
 use crate::tmem::{TileBindingParams, TmemGpuProjection, TILE_BINDING_PARAMS_BYTES};
 
 pub(super) const DRAWS_PER_PAGE: usize = 128;
@@ -305,6 +305,15 @@ struct HostPage {
     groups: Box<[Option<(u32, wgpu::BindGroup)>]>,
 }
 
+/// Separate from the retained color/depth attachment budget. Include idle
+/// pages and round every growth request to the GPU allocation granularity.
+#[derive(Clone, Copy)]
+struct HostUploadCapacity(u64);
+
+impl HostUploadCapacity {
+    const DEFAULT: Self = Self(256 * 1024 * 1024);
+}
+
 pub(super) struct FixtureUpload {
     pages: Vec<FixturePage>,
     pool: TmemPool,
@@ -420,6 +429,56 @@ impl FixtureUpload {
         self.pool.flush(layout, device, queue);
     }
 
+    /// The previous submission has retired on the worker. On pressure,
+    /// recycle older TMEM entries before refusing the new optional field.
+    /// Preserve generations and GPU page identity for cached bind groups.
+    fn admit_host_upload(
+        &mut self,
+        layout: &FixtureLayout,
+        vertex_capacity: u64,
+        capacity: HostUploadCapacity,
+    ) -> Result<(), TrianglePipelineError> {
+        let mut live = self.resident_bytes();
+        let old_vertices = self.host_vertices.as_ref().map_or(0, wgpu::Buffer::size);
+        live = live.saturating_add(vertex_capacity.saturating_sub(old_vertices));
+        for (i, batch) in self.host_batches.chunks(DRAWS_PER_PAGE).enumerate() {
+            let page = self.pages.get(i);
+            let slots = batch
+                .len()
+                .next_power_of_two()
+                .max(page.map_or(0, |p| p.entries.len())) as u64;
+            let bytes = (layout.stride + layout.host_stride) * slots;
+            let old = page.map_or(0, |p| {
+                p.buffer.size() + p.host.as_ref().map_or(0, |h| h.buffer.size())
+            });
+            live = live.saturating_add(bytes.saturating_sub(old));
+        }
+        // At most one new projection per batch. A field whose projections
+        // all differ must still fit even with a completely cold cache.
+        let page_bytes = layout.pool_stride * DRAWS_PER_PAGE as u64;
+        let held = self.pool.buffers.len();
+        let projected = |entries: usize| {
+            let growth = entries.div_ceil(DRAWS_PER_PAGE).saturating_sub(held);
+            live.saturating_add(page_bytes.saturating_mul(growth as u64))
+        };
+        let batches = self.host_batches.len();
+        let used = self.pool.entries.len() - self.pool.free.len();
+        if projected(used.saturating_add(batches)) > capacity.0 {
+            let requested = projected(batches);
+            if requested > capacity.0 {
+                return Err(TrianglePipelineError::PresentationUploadBudget {
+                    requested,
+                    cap: capacity.0,
+                });
+            }
+            self.pool.entries.clear();
+            self.pool.free.clear();
+            self.pool.buckets.clear();
+            self.pool.mirror.clear();
+        }
+        Ok(())
+    }
+
     /// Coalesce consecutive identical-state non-rect host draws into
     /// multi-triangle vertex runs, uploading one fixture/host-block slot per
     /// merged batch and one contiguous vertex buffer for the entire pass.
@@ -430,7 +489,7 @@ impl FixtureUpload {
         fixtures: &[TriangleFixture],
         states: &[HostDrawState],
         row_stride_words: u32,
-    ) {
+    ) -> Result<(), TrianglePipelineError> {
         self.host_batches.clear();
         self.host_vertex_scratch.clear();
         let mut vertex_cursor = 0u32;
@@ -458,14 +517,17 @@ impl FixtureUpload {
             self.host_batches.push((idx, vertex_cursor, added_vertices));
             vertex_cursor += added_vertices;
         }
-        if !self.host_vertex_scratch.is_empty() {
-            let needed = (self.host_vertex_scratch.len() as u64).next_multiple_of(4);
+        self.pool.begin_field();
+        let needed = self.host_vertex_scratch.len() as u64;
+        let size = needed.next_power_of_two().max(4096);
+        self.admit_host_upload(layout, size, HostUploadCapacity::DEFAULT)?;
+        if needed != 0 {
             if self
                 .host_vertices
                 .as_ref()
                 .is_none_or(|buf| buf.size() < needed)
             {
-                let size = needed.next_power_of_two().max(4096);
+                self.host_vertices = None;
                 self.host_vertices = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("fn64-host-replay-vertices"),
                     size,
@@ -479,7 +541,6 @@ impl FixtureUpload {
 
         let device = &gpu.device;
         let queue = &gpu.queue;
-        self.pool.begin_field();
         let mut previous: Option<(&TmemGpuProjection, u32)> = None;
         for (i, batch_chunk) in self.host_batches.chunks(DRAWS_PER_PAGE).enumerate() {
             if self
@@ -487,6 +548,7 @@ impl FixtureUpload {
                 .get(i)
                 .is_none_or(|p| p.nonreading_groups.len() < batch_chunk.len())
             {
+                self.pages.truncate(i);
                 let capacity = batch_chunk.len().next_power_of_two();
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("fn64-triangle-fixture-page"),
@@ -502,11 +564,7 @@ impl FixtureUpload {
                     nonreading_groups: vec![None; capacity].into_boxed_slice(),
                     host: None,
                 };
-                if i == self.pages.len() {
-                    self.pages.push(page);
-                } else {
-                    self.pages[i] = page;
-                }
+                self.pages.push(page);
             }
             let page = &mut self.pages[i];
             let stride = layout.stride as usize;
@@ -556,6 +614,7 @@ impl FixtureUpload {
             queue.write_buffer(&host.buffer, 0, &self.scratch);
         }
         self.pool.flush(layout, device, queue);
+        Ok(())
     }
 
     pub(super) fn host_batches(&self) -> &[(usize, u32, u32)] {
@@ -722,6 +781,101 @@ mod tests {
     fn mirror_entry<'a>(pool: &'a TmemPool, layout: &FixtureLayout, index: u32) -> &'a [u8] {
         let stride = layout.pool_stride as usize;
         &pool.mirror[index as usize * stride..][..stride]
+    }
+
+    #[cfg(feature = "host-gpu-tests")]
+    #[test]
+    fn host_upload_reuses_all_resident_buffers_after_warmup() {
+        use super::super::{
+            tests::covering_triangle_fixture, HostDepthCompare, EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
+        };
+
+        let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative);
+        let crate::TrianglePipelineDeviceOutcome::Ready(renderer) =
+            pollster::block_on(request.request()).unwrap()
+        else {
+            panic!("host GPU required")
+        };
+        let gpu = &renderer.gpu;
+        let layout = FixtureLayout::new(&gpu.device.limits());
+        let mut upload = FixtureUpload::new();
+        let mut fixtures = vec![covering_triangle_fixture(); DRAWS_PER_PAGE + 3];
+        for (i, fixture) in fixtures.iter_mut().enumerate() {
+            fixture.tmem = image(i as u8);
+        }
+        let states = vec![
+            HostDrawState {
+                scissor: [0, 0, 8, 8],
+                compare: HostDepthCompare::Nearer,
+                depth_write: true,
+                extra_triangle_count: 0,
+                extra_triangles: EMPTY_EXTRA_TRIANGLES,
+                tile_binding_override: None,
+                words: [0; HOST_WORDS],
+            };
+            fixtures.len()
+        ];
+        let buffers = |upload: &FixtureUpload| {
+            let mut all = upload.pool.buffers.clone();
+            all.push(upload.host_vertices.clone().unwrap());
+            for page in &upload.pages {
+                all.push(page.buffer.clone());
+                all.push(page.host.as_ref().unwrap().buffer.clone());
+            }
+            all
+        };
+        upload
+            .upload_host_batched(&layout, gpu, &fixtures, &states, 64)
+            .unwrap();
+        let handles = buffers(&upload);
+        assert_eq!(handles.len(), 7);
+        let bytes = handles.iter().map(wgpu::Buffer::size).sum::<u64>();
+        assert_eq!(upload.resident_bytes(), bytes);
+        assert!(bytes <= HostUploadCapacity::DEFAULT.0);
+        for _ in 0..10 {
+            let submission = gpu.queue.submit([]);
+            gpu.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(renderer.poll_timeout()),
+                })
+                .unwrap();
+            upload
+                .upload_host_batched(&layout, gpu, &fixtures, &states, 64)
+                .unwrap();
+            assert_eq!(buffers(&upload), handles);
+            assert_eq!(upload.resident_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn host_upload_budget_charges_rounded_pages_and_recycles_old_projections() {
+        let layout = layout();
+        let mut upload = FixtureUpload::new();
+        upload.host_batches.resize(DRAWS_PER_PAGE + 3, (0, 0, 3));
+        let total = 4096
+            + (DRAWS_PER_PAGE as u64 + 4) * (layout.stride + layout.host_stride)
+            + 2 * DRAWS_PER_PAGE as u64 * layout.pool_stride;
+        assert_eq!(
+            upload.admit_host_upload(&layout, 4096, HostUploadCapacity(total - 1)),
+            Err(TrianglePipelineError::PresentationUploadBudget {
+                requested: total,
+                cap: total - 1,
+            })
+        );
+        assert_eq!(upload.resident_bytes(), 0);
+        upload.pool.begin_field();
+        for i in 0..DRAWS_PER_PAGE {
+            upload.pool.intern(&layout, &image(i as u8));
+        }
+        upload.pool.dirty_pages.clear();
+        let generation = upload.pool.next_generation;
+        upload
+            .admit_host_upload(&layout, 4096, HostUploadCapacity(total))
+            .unwrap();
+        assert!(upload.pool.entries.is_empty());
+        assert_eq!(upload.pool.intern(&layout, &image(0)), 0);
+        assert_eq!(upload.pool.entries[0].generation, generation);
     }
 
     #[test]

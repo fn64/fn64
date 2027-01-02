@@ -1130,6 +1130,164 @@ impl CustomGuest {
     }
 }
 
+/// Serialized qualification sample. Time VI delivery through the final cropped
+/// device copy, including worker dispatch and GPU completion. No readback or
+/// guest packet construction is inside the sample, and every field rerasterizes.
+#[test]
+#[ignore = "run alone with --nocapture for process-wide pipeline and service measurements"]
+fn resident_4x_service_time() {
+    use crate::wire_words::{line, px, EdgeWords};
+    use std::time::Instant;
+
+    let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative);
+    let crate::TrianglePipelineDeviceOutcome::Ready(owner) =
+        pollster::block_on(request.request()).unwrap()
+    else {
+        panic!("host GPU required")
+    };
+    let (device, queue) = (owner.device(), owner.queue());
+    let mut guest = CustomGuest::new(320, 240, PresentationGeometryScale::X4);
+    let control = guest.backend.presentation_geometry_control();
+    assert!(control.attach_shared_device(
+        device.clone(),
+        queue.clone(),
+        owner.adapter_info().clone(),
+    ));
+    control.disable_raster_reuse();
+    control.set_msaa(PresentationMsaa::X4);
+    control.set_compose_mode(crate::PresentationComposeMode::Direct);
+    let mut packet = vec![word(SET_COLOR_IMAGE, (2 << 19) | 319), guest.fb_addr];
+    packet.extend(fill_cycle_other_mode(0));
+    packet.extend(set_fill_color(0x0001_0001));
+    packet.extend(fill_rectangle(0, 0, 319, 239));
+    packet.extend(set_other_mode(ONE_CYCLE, 0));
+    packet.extend([word(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+    for y in 0..8 {
+        for x in 0..10 {
+            packet.extend(set_prim_color(
+                0,
+                0,
+                if (x + i32::from(y)) % 2 == 0 {
+                    RED
+                } else {
+                    GREEN
+                },
+            ));
+            packet.extend(
+                EdgeWords {
+                    lft: true,
+                    yh: line(y * 30),
+                    ym: line(y * 30),
+                    yl: line(y * 30 + 30),
+                    xh: px(x * 32),
+                    xm: px(x * 32 + 32),
+                    xl: px(x * 32 + 32),
+                    dxldy: -px(32) / 30,
+                    ..EdgeWords::zeroed()
+                }
+                .words(0, 0x08),
+            );
+        }
+    }
+    guest.submit(packet);
+    let memory = guest.memory.clone();
+    let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    fn64_runtime::RdramViewMut::from_storage(&mut storage)
+        .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &memory);
+    let mut regs = [0; ViScanoutRegisters::WORD_COUNT];
+    regs[0] = 0x0202;
+    regs[1] = guest.fb_addr;
+    regs[2] = 320;
+    regs[9] = 320;
+    regs[10] = 480;
+    regs[12] = 1024;
+    regs[13] = 1024;
+    let crop = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("resident service crop"),
+        size: wgpu::Extent3d {
+            width: 1248,
+            height: 928,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mut samples = Vec::with_capacity(120);
+    let mut reference = None;
+    let mut pipelines = 0;
+    for tick in 0..136 {
+        if tick == 16 {
+            pipelines = crate::pipeline_timing::pipeline_totals().0;
+        }
+        let start = Instant::now();
+        guest
+            .backend
+            .present(PresentRequest::live(
+                ViPresentation {
+                    noise_seed: tick,
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(regs)),
+                    ..Default::default()
+                },
+                fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+            ))
+            .unwrap();
+        let PresentedPostViFieldAvailability::Ready(native) =
+            guest.backend.take_presented_post_vi_field()
+        else {
+            panic!("native field required")
+        };
+        let field = control
+            .wait_for_field(&native, owner.poll_timeout())
+            .unwrap();
+        let high = field.presentation_geometry().unwrap();
+        let image = high
+            .resident_image()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<crate::GpuComposedImage>()
+            .unwrap();
+        assert_eq!(image.device(), device);
+        assert_eq!((high.width(), high.height()), (1280, 960));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut src = image.texture().as_image_copy();
+        src.origin = wgpu::Origin3d { x: 16, y: 16, z: 0 };
+        encoder.copy_texture_to_texture(src, crop.as_image_copy(), crop.size());
+        let fence = queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(fence),
+                timeout: Some(owner.poll_timeout()),
+            })
+            .unwrap();
+        assert!(control.wait_until_worker_idle(owner.poll_timeout()));
+        if tick >= 16 {
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if tick == 0 {
+            reference = Some((native.rgba8().to_vec(), high.rgba8().to_vec()));
+        } else if tick == 135 {
+            let (lo, hi) = reference.as_ref().unwrap();
+            assert!(lo == native.rgba8() && hi == high.rgba8());
+            assert!(hi.chunks_exact(4).any(|p| p[0] > 240));
+        }
+    }
+    assert!(memory == guest.memory);
+    assert_eq!(control.unretired_reuses(), 0);
+    assert_eq!(crate::pipeline_timing::pipeline_totals().0, pipelines);
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "{} {:?} 4x MSAA 120 fields, p50={:.3} ms p95={:.3} ms, 0 pipeline builds",
+        owner.adapter_info().name,
+        owner.adapter_info().backend,
+        samples[59],
+        samples[113],
+    );
+}
+
 /// Both commands describe the same segment x + 3(y - 208) = 100 + 1/256.
 /// Only the left triangle extends above it.
 #[test]

@@ -103,4 +103,7 @@ pub enum TrianglePipelineError {
     PresentationStatusTooLarge { width: u32, height: u32 },
     #[error("presentation status readback ring is saturated; refused without blocking")]
     PresentationStatusRingBusy,
+    /// Optional host replay limit. The reference renderer has no GPU upload pool.
+    #[error("presentation replay needs {requested} upload bytes with a {cap}-byte cap")]
+    PresentationUploadBudget { requested: u64, cap: u64 },
 }

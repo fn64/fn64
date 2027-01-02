@@ -168,7 +168,7 @@ fn no_tmem_binding() -> (TmemGpuProjection, TileBindingParams) {
 // z = 0.5 for every vertex (a flat triangle, so depth is uniform across all
 // covered pixels regardless of wgpu's actual barycentric interpolation --
 // this sidesteps needing to hand-derive per-pixel interpolated Z).
-fn covering_triangle_fixture() -> TriangleFixture {
+pub(super) fn covering_triangle_fixture() -> TriangleFixture {
     let (tmem, tile_binding) = no_tmem_binding();
     TriangleFixture {
         vertices: [

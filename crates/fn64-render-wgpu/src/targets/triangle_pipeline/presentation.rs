@@ -6,7 +6,7 @@ use super::fixture_upload::FixtureLayout;
 use super::hd_textures::HdTextureGpuCache;
 use super::host_replay::{HostDrawState, HostPipelines, HostReplay};
 use super::params::validate_triangle_extent;
-use super::readback::{map_and_read, CALLBACK_TIMEOUT};
+use super::readback::map_and_read;
 use super::submit::{FixturePipelineKind, FixtureRunTargets, HdBindGroups};
 use super::{
     PresentationRaster, PresentationStatusCheck, PresentationStatusFailure, TriangleFixture,
@@ -235,6 +235,18 @@ struct StatusReadbackRing {
     next_slot: usize,
 }
 
+// A queue-wide Wait holds the device lock needed by a concurrent surface
+// present. Only the status map owns this dependency, including during resize.
+fn wait_for_status_map(
+    device: &wgpu::Device,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    timeout: std::time::Duration,
+) -> Result<(), TrianglePipelineError> {
+    crate::device::callback::poll_until(rx, timeout, |mode| device.poll(mode))
+        .map_err(|err| TrianglePipelineError::Readback(err.to_string()))?
+        .map_err(|err| TrianglePipelineError::Readback(err.to_string()))
+}
+
 impl StatusReadbackRing {
     fn new(device: &wgpu::Device) -> Self {
         let slots = std::array::from_fn(|i| StatusReadbackSlot {
@@ -326,24 +338,12 @@ impl StatusReadbackRing {
             return Ok(None);
         }
         *sync_wait_count += 1;
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(poll_timeout),
-            })
-            .map_err(|err| TrianglePipelineError::Readback(err.to_string()))?;
         let mut first_failure = None;
         for idx in 0..PRESENTATION_STATUS_RING_SLOTS {
             let slot = &mut self.slots[idx];
             let prev = std::mem::replace(&mut slot.state, StatusReadbackSlotState::Idle);
             if let StatusReadbackSlotState::Pending(rx) = prev {
-                let map_res = match rx.recv_timeout(CALLBACK_TIMEOUT) {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(err)) => Err(TrianglePipelineError::Readback(err.to_string())),
-                    Err(_) => Err(TrianglePipelineError::Readback(
-                        "status ring drain timeout".into(),
-                    )),
-                };
+                let map_res = wait_for_status_map(device, rx, poll_timeout);
                 if let Err(err) = map_res {
                     for rem in &mut self.slots[idx..] {
                         rem.state = StatusReadbackSlotState::Idle;
@@ -398,26 +398,10 @@ impl StatusReadbackRing {
         let idx = self.next_slot;
         self.next_slot = (idx + 1) % PRESENTATION_STATUS_RING_SLOTS;
         *sync_wait_count += 1;
-        if let Err(err) = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(poll_timeout),
-        }) {
-            for slot in &mut self.slots {
-                slot.state = StatusReadbackSlotState::Idle;
-                slot.buffer.unmap();
-            }
-            return Err(TrianglePipelineError::Readback(err.to_string()));
-        }
         let slot = &mut self.slots[idx];
         let prev = std::mem::replace(&mut slot.state, StatusReadbackSlotState::Idle);
         if let StatusReadbackSlotState::Pending(rx) = prev {
-            let map_res = match rx.recv_timeout(CALLBACK_TIMEOUT) {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err(TrianglePipelineError::Readback(err.to_string())),
-                Err(_) => Err(TrianglePipelineError::Readback(
-                    "status ring map timeout".into(),
-                )),
-            };
+            let map_res = wait_for_status_map(device, rx, poll_timeout);
             if let Err(err) = map_res {
                 slot.buffer.unmap();
                 return Err(err);
@@ -1510,7 +1494,7 @@ impl TrianglePipelineRenderer {
                 &replay.fixtures,
                 &replay.states,
                 padded_bytes_per_row / 4,
-            );
+            )?;
         } else {
             self.fixture_upload.clear_host_batches();
         }
@@ -1836,7 +1820,7 @@ impl TrianglePipelineRenderer {
                 fixtures,
                 states,
                 padded_bytes_per_row / 4,
-            );
+            )?;
         } else {
             self.fixture_upload.upload(
                 &layout,

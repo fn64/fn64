@@ -232,6 +232,14 @@ impl GeometryPlayback {
             .replace(revision)
             .is_some_and(|old| old != revision)
         {
+            // The worker can return a completion, then a texture upload can
+            // advance the revision before select. Keep the queued native
+            // pixels but disqualify the already-taken raster at this boundary.
+            if let Some(pending) = &mut self.pending {
+                pending
+                    .refusal
+                    .get_or_insert(PresentationGeometryUnavailable::SettingChanged);
+            }
             self.recovery.required = PRIME;
             self.recovery.raster_invalidated = true;
         }
@@ -826,6 +834,11 @@ pub(crate) mod tests {
         let OverrideLoadStatus::Ready(image) = pack.poll_or_request_override(&key) else {
             panic!("expected the loaded override");
         };
+        // The field offered before the upload cannot carry the new revision.
+        playback.sync_raster_revision(control.raster_revision());
+        tick += 10;
+        previous = field(tick);
+        assert!(!enhanced(&choose(&mut playback, &previous, None)));
         for i in 1..=PRIME {
             tick += 10;
             let next = field(tick);
@@ -851,6 +864,101 @@ pub(crate) mod tests {
             }
             previous = next;
         }
+    }
+
+    /// A latched consumer forces the same ordering independent of host load.
+    /// Exercise the emulation thread, playout, frame mailbox and offline AI DMA
+    /// capture. The renderer test separately stalls the real GPU worker.
+    #[test]
+    fn stalled_window_65ms_preserves_guest_fields_and_audio_dma_order() {
+        use crate::emulation_session::EmulationSession;
+        use crate::flight_recorder::video::OfflineAudioCaptureBackend;
+        use fn64_audio::{AudioBackend, AudioConfig, GuestPcm16};
+        use fn64_runtime::{AiDmaId, AiDmaRequest, AiDmaStart, EmulatedInstant, RdramAddr, TvType};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let (finished, progress) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        let session = EmulationSession::<(), _, (), _>::spawn(Arc::new(|_| {}), move |mut emu| {
+            let mut playback = GeometryPlayback::default();
+            let (mut audio, capture) = OfflineAudioCaptureBackend::new(TvType::Ntsc);
+            let config = AudioConfig::new(32_000, 2);
+            audio.create(&config).unwrap();
+            let mut previous = field(0);
+            choose(&mut playback, &previous, None);
+            emu.announce_ready(());
+            for ordinal in 1..=4 {
+                let next = field(ordinal * 10);
+                let choice = choose(&mut playback, &next, None);
+                if ordinal > 1 {
+                    assert!(matches!(choice, FrameChoice::Buffered(ref f) if f.same_native_field(&previous)));
+                }
+                emu.publish_frame(ordinal);
+                let id = AiDmaId::new(ordinal);
+                let pcm = [ordinal as i16; 1024];
+                audio.queue_dma(id, GuestPcm16::new(&pcm, config.channels)).unwrap();
+                audio.notify_dma_started(AiDmaStart {
+                    id,
+                    request: AiDmaRequest {
+                        dram_addr: RdramAddr::from_offset(0x1000),
+                        len: 2048,
+                        sample_rate_hz: 32_000,
+                    },
+                    started_at: EmulatedInstant::new(ordinal * 1_562_500),
+                    dacrate: 1_519,
+                }).unwrap();
+                previous = next;
+            }
+            assert_eq!(capture.unattributed_chunks(), 0);
+            finished.send(capture.snapshot_segments()).unwrap();
+            blocked.recv_timeout(timeout).unwrap();
+            for i in 1..=PRIME {
+                let next = field(previous.presentation().noise_seed + 10);
+                let choice = choose(&mut playback, &next, Some(complete(&previous)));
+                assert_eq!(enhanced(&choice), i == PRIME);
+                previous = next;
+            }
+            assert_eq!(playback.enhanced, 1);
+        }).unwrap();
+        session.wait_ready().unwrap();
+        std::thread::sleep(Duration::from_millis(65));
+        let segments = progress.recv_timeout(timeout).unwrap();
+        assert_eq!(segments.len(), 4);
+        for (ordinal, segment) in (1..=4).zip(segments) {
+            assert_eq!(segment.dma_id.get(), ordinal);
+            assert_eq!(segment.interleaved_i16, [ordinal as i16; 1024]);
+        }
+        assert_eq!(session.frames().published(), 4);
+        assert_eq!(session.frames().superseded(), 3);
+        assert_eq!(session.take_frame(), Some(4));
+        release.send(()).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn raster_revision_between_take_and_selection_discards_the_old_completion() {
+        let mut playback = GeometryPlayback::default();
+        playback.sync_raster_revision(1);
+        let mut previous = field(0);
+        choose(&mut playback, &previous, None);
+        for i in 1..=PRIME {
+            let next = field(u64::from(i) * 10);
+            choose(&mut playback, &next, Some(complete(&previous)));
+            previous = next;
+        }
+        let ready = complete(&previous);
+        playback.sync_raster_revision(2);
+        let next = field(previous.presentation().noise_seed + 10);
+        let choice = choose(&mut playback, &next, Some(ready));
+        assert!(matches!(choice, FrameChoice::Buffered(ref f)
+            if f.same_native_field(&previous) && f.presentation_geometry().is_err()));
+        assert_eq!(
+            playback.last_native_reason,
+            Some(PresentationGeometryUnavailable::SettingChanged)
+        );
+        assert_eq!(playback.recovery.required, PRIME);
     }
 
     #[test]
