@@ -3760,6 +3760,13 @@ impl CouchUi {
                     true,
                     false,
                 );
+                if self.drawer.confirm_leave_match && self.drawer.focus_stay_next_frame {
+                    if let Some(stay_id) = self.drawer.stay_button_id {
+                        if self.focus.set_active(zone_id, stay_id) {
+                            self.saved_focus_anchor = Some(stay_id);
+                        }
+                    }
+                }
                 if let Some((opener_zone, opener_id)) = self.popup_opener.take() {
                     if self.focus.active_control() != Some(opener_id)
                         && self.focus.set_active(opener_zone, opener_id)

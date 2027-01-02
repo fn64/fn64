@@ -339,6 +339,14 @@ fn leave_match_first_frame_shows_stay_focus_ring_and_handles_rapid_confirm() {
     let after_texts = frame_text_sizes(&r_after);
     r_after.full_output.textures_delta.clear();
     assert!(
+        rapid_ui.quick_drawer_open(),
+        "rapid second Activate must dismiss via Stay and keep Quick Drawer open"
+    );
+    assert!(
+        after_texts.iter().any(|(t, _)| t == "Resume"),
+        "Quick Drawer root must remain visible after Stay dismissal"
+    );
+    assert!(
         !after_texts
             .iter()
             .any(|(t, _)| t == "Leave this online match and return to Library?"),
@@ -365,7 +373,8 @@ fn leave_match_mouse_click_then_gamepad_confirm_dismisses_via_stay() {
     assert!(find_label_rect(&confirm, "Stay").is_some());
     confirm.full_output.textures_delta.clear();
 
-    // Now press Gamepad A / Confirm from Pointer mode -> must dismiss via Stay!
+    // Now press Gamepad A / Confirm from Pointer mode -> must dismiss via Stay
+    // AND keep the Quick Drawer open (never accidentally activating Resume)!
     let _ = ui.handle_gamepad_nav(GamepadNavEvent::Activate);
     let mut after = ui.run_game((1280, 720), 1.0, &snap);
     after.full_output.textures_delta.clear();
@@ -374,9 +383,21 @@ fn leave_match_mouse_click_then_gamepad_confirm_dismisses_via_stay() {
         "mouse->gamepad Confirm must select Stay, not emit {:?}",
         after.commands
     );
+    assert!(
+        ui.quick_drawer_open(),
+        "mouse->gamepad Confirm must activate Stay, not Resume (drawer closed unexpectedly)"
+    );
     let mut settled = ui.run_game((1280, 720), 1.0, &snap);
     let settled_texts = frame_text_sizes(&settled);
     settled.full_output.textures_delta.clear();
+    assert!(
+        ui.quick_drawer_open(),
+        "Quick Drawer must remain open after Stay dismissal"
+    );
+    assert!(
+        settled_texts.iter().any(|(t, _)| t == "Resume"),
+        "Quick Drawer root must stay visible after Stay dismissal: {settled_texts:?}"
+    );
     assert!(
         !settled_texts
             .iter()

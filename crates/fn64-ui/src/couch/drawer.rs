@@ -75,6 +75,7 @@ pub(super) struct DrawerState {
     pub confirm_leave_match: bool,
     pub focus_stay_next_frame: bool,
     pub leave_match_trigger_id: Option<egui::Id>,
+    pub stay_button_id: Option<egui::Id>,
     pub chat_input: String,
     pub cheat_input: String,
     pub save_cards: SaveCardsState,
@@ -91,6 +92,7 @@ impl DrawerState {
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
         self.leave_match_trigger_id = None;
+        self.stay_button_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -101,6 +103,7 @@ impl DrawerState {
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
         self.leave_match_trigger_id = None;
+        self.stay_button_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -110,6 +113,7 @@ impl DrawerState {
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
         self.leave_match_trigger_id = None;
+        self.stay_button_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -255,7 +259,8 @@ pub(super) fn draw_quick_drawer(
         });
 
         let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
-        if draw_resume_button(ui, focus_resume, glyph_set, compact, tight) {
+        let resume_activated = draw_resume_button(ui, focus_resume, glyph_set, compact, tight);
+        if resume_activated && !(state.confirm_leave_match && state.focus_stay_next_frame) {
             outcome.close_quick = true;
         }
 
@@ -265,6 +270,7 @@ pub(super) fn draw_quick_drawer(
             state.confirm_leave_match = false;
             state.focus_stay_next_frame = false;
             state.leave_match_trigger_id = None;
+            state.stay_button_id = None;
         }
         if state.confirm_leave_match && snapshot.in_match {
             ui.add_space(8.0);
@@ -292,9 +298,11 @@ pub(super) fn draw_quick_drawer(
                         }
                         let stay = form_secondary_button(ui, "Stay");
                         zone.register_with_rect(stay.id, stay.rect);
+                        state.stay_button_id = state.confirm_leave_match.then_some(stay.id);
                         let current_focus = ui.memory(|m| m.focused());
                         let focus_on_trigger_or_none = current_focus.is_none()
-                            || current_focus == state.leave_match_trigger_id;
+                            || current_focus == state.leave_match_trigger_id
+                            || current_focus == Some(ui.make_persistent_id("fn64-esc-rail-resume"));
                         let mut stay_activated = stay.clicked();
                         if state.focus_stay_next_frame {
                             if stay.has_focus() || !focus_on_trigger_or_none {
@@ -325,6 +333,7 @@ pub(super) fn draw_quick_drawer(
                             state.confirm_leave_match = false;
                             state.focus_stay_next_frame = false;
                             state.leave_match_trigger_id = None;
+                            state.stay_button_id = None;
                             state.focus_resume_next_frame = true;
                             confirm_handled_this_frame = true;
                             ui.ctx().memory_mut(|m| {
@@ -335,6 +344,8 @@ pub(super) fn draw_quick_drawer(
                         }
                     });
                 });
+        } else {
+            state.stay_button_id = None;
         }
 
         ui.add_space(if tight {
