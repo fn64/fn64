@@ -622,6 +622,7 @@ dependencies = [
  "fn64-rom-intake",
  "fn64-runtime",
  "fn64-save-format",
+ "rustix",
  "sha2",
  "thiserror 2.0.18",
 ]
