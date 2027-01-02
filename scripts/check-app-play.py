@@ -19,9 +19,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import dataclasses
 import hashlib
+import io
 import json
 import math
 import os
@@ -1158,16 +1160,22 @@ def compare_against_baseline(
     ):
         if cfg_key not in baseline:
             failures.append(f"baseline missing {cfg_key} (regenerate baseline)")
-        elif actual[cfg_key] != baseline[cfg_key]:
+        elif (
+            type(actual[cfg_key]) is not type(baseline[cfg_key])
+            or actual[cfg_key] != baseline[cfg_key]
+        ):
             failures.append(
                 f"baseline config mismatch on {cfg_key}: report has {actual[cfg_key]!r}, "
                 f"baseline has {baseline[cfg_key]!r}"
             )
     for host_key in ("platform", "gpu_backend"):
-        if host_key in baseline and str(actual[host_key]).lower() != str(baseline[host_key]).lower():
+        host = baseline.get(host_key)
+        if not isinstance(host, str) or not host.strip():
+            failures.append(f"baseline missing valid {host_key} (regenerate baseline)")
+        elif actual[host_key] != host:
             failures.append(
                 f"baseline {host_key} mismatch: report has {actual[host_key]!r}, "
-                f"baseline has {baseline[host_key]!r}"
+                f"baseline has {host!r}"
             )
 
     # 1a. Emulation-thread wall-time regression check (`p50`, `p95`, `mean`).
@@ -1559,7 +1567,10 @@ def run_suite(
                 scene_failures.append(f"missing play report at {report_path}")
             else:
                 try:
-                    report_obj = json.loads(report_path.read_text(encoding="utf-8"))
+                    report_obj = json.loads(
+                        report_path.read_text(encoding="utf-8"),
+                        object_pairs_hook=_unique_object_pairs,
+                    )
                     report_loaded = True
                 except Exception as exc:
                     scene_failures.append(f"unreadable JSON report {report_path}: {exc}")
@@ -2404,7 +2415,83 @@ def run_self_test() -> int:
         ), "CLI --verify-receipt unexpectedly accepted duplicate receipt entries!"
         print("[self-test] PASS (caught R2-1/R2-3/R2-4 dual-path window, baseline ROM/script/config, and duplicate receipt bypasses)")
 
-        total_cases = 0
+        # Exercise the same report bytes as live app output and a single-scene receipt.
+        strict_cases: list[tuple[str, str, dict[str, Any], str]] = []
+        entry = extract_baseline_entry(clean)
+        clean_raw = json.dumps(clean)
+        for key in ("platform", "gpu_backend"):
+            missing = entry.copy()
+            del missing[key]
+            for label, bad_entry in (
+                ("missing", missing),
+                ("null", {**entry, key: None}),
+                ("empty", {**entry, key: ""}),
+            ):
+                strict_cases.append(
+                    (f"{label} {key}", clean_raw, bad_entry, f"baseline missing valid {key}")
+                )
+            changed = {**entry, key: entry[key].upper()}
+            strict_cases.append(
+                (f"case-only {key}", clean_raw, changed, f"baseline {key} mismatch")
+            )
+
+        active = make_report(texture_pack_active=True, texture_pack_overrides=1)
+        for report, key, substitute in (
+            (active, "texture_pack_active", 1),
+            (active, "texture_pack_overrides", True),
+            (clean, "texture_pack_active", 0),
+            (clean, "texture_pack_overrides", False),
+            (clean, "scale", 4.0),
+        ):
+            bad_entry = {**extract_baseline_entry(report), key: substitute}
+            strict_cases.append(
+                (
+                    f"{key}={substitute!r}",
+                    json.dumps(report),
+                    bad_entry,
+                    f"baseline config mismatch on {key}",
+                )
+            )
+
+        # Keep the valid value last so a last-key-wins parser would accept the report.
+        for key, duplicate in (
+            ("engine_sha", clean_raw.replace("{", '{"engine_sha": null, ', 1)),
+            ("pin_hashes.60", clean_raw.replace('"pin_hashes": {', '"pin_hashes": {"60": null, ', 1)),
+        ):
+            strict_cases.append((f"duplicate {key}", duplicate, entry, "duplicate JSON object key"))
+
+        strict_baseline = root / "strict-baseline.json"
+        for name, raw, bad_entry, expected in strict_cases:
+            candidate = {**baseline, "scenes": {scenes[0].scene_id: bad_entry}}
+            strict_baseline.write_text(json.dumps(candidate), encoding="utf-8")
+            mock_payload_file.write_text(raw, encoding="utf-8")
+            ok, summary = run_suite(
+                app_cmd,
+                scenes,
+                thresholds,
+                baseline_data=candidate,
+                require_clean=True,
+                expected_engine_sha=expected_sha,
+                host_sampler=quiet_sampler,
+            )
+            assert not ok and any(expected in msg for msg in summary["failures"]), (
+                f"{name} --require-clean: expected {expected!r}, got {summary['failures']}"
+            )
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                status = main(
+                    [
+                        "--verify-receipt", str(mock_payload_file),
+                        "--scenes", str(scenes_path),
+                        "--baseline", str(strict_baseline),
+                        "--expected-engine-sha", expected_sha,
+                    ]
+                )
+            assert status == 1 and expected in errors.getvalue(), (
+                f"{name} --verify-receipt: expected {expected!r}, got {errors.getvalue()!r}"
+            )
+            print(f"[self-test] PASS (caught {name} on --require-clean and --verify-receipt)")
+
+        total_cases = len(strict_cases)
         for name, raw_text, sampler, expected_substring in planted_raw_cases:
             total_cases += 1
             mock_payload_file.write_text(raw_text, encoding="utf-8")
