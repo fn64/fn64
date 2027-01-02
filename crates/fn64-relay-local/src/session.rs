@@ -225,53 +225,44 @@ impl NetplayEnvelope {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
-        if bytes.len() < 5 || bytes[0..4] != ENVELOPE_MAGIC {
-            return Err(EnvelopeError::Malformed);
-        }
-        let tag = bytes[4];
-        let body = &bytes[5..];
+        let (&tag, mut body) = bytes
+            .strip_prefix(&ENVELOPE_MAGIC)
+            .and_then(<[u8]>::split_first)
+            .ok_or(EnvelopeError::Malformed)?;
         match tag {
             TAG_WIRE => Ok(Self::Wire(WireDatagram::decode(body)?)),
             TAG_HOST_BOOT_SAVE => {
-                if body.len() < 36 {
-                    return Err(EnvelopeError::Malformed);
-                }
-                let sha256: [u8; 32] = body[0..32].try_into().unwrap();
-                let len = u32::from_be_bytes(body[32..36].try_into().unwrap()) as usize;
-                if body.len() != 36 + len {
+                let sha256 = take(&mut body)?;
+                let len = u32::from_be_bytes(take(&mut body)?) as usize;
+                if body.len() != len {
                     return Err(EnvelopeError::Malformed);
                 }
                 Ok(Self::HostBootSave {
                     sha256,
-                    bytes: body[36..].to_vec(),
+                    bytes: body.to_vec(),
                 })
             }
             TAG_PORT_HANDOFF => {
-                if body.len() != 10 {
+                let effective_poll = u64::from_be_bytes(take(&mut body)?);
+                let [host, guest] = body else {
                     return Err(EnvelopeError::Malformed);
-                }
-                let effective_poll = u64::from_be_bytes(body[0..8].try_into().unwrap());
-                let host = port_set_from_mask(body[8]).ok_or(EnvelopeError::InvalidOwnership)?;
-                let guest = port_set_from_mask(body[9]).ok_or(EnvelopeError::InvalidOwnership)?;
+                };
+                let host = port_set_from_mask(*host).ok_or(EnvelopeError::InvalidOwnership)?;
+                let guest = port_set_from_mask(*guest).ok_or(EnvelopeError::InvalidOwnership)?;
                 Ok(Self::PortHandoff {
                     effective_poll,
                     ownership: PortOwnership { host, guest },
                 })
             }
-            TAG_PORT_HANDOFF_ACK => {
-                if body.len() != 8 {
-                    return Err(EnvelopeError::Malformed);
-                }
-                Ok(Self::PortHandoffAck {
-                    effective_poll: u64::from_be_bytes(body[0..8].try_into().unwrap()),
-                })
-            }
+            TAG_PORT_HANDOFF_ACK => Ok(Self::PortHandoffAck {
+                effective_poll: u64::from_be_bytes(
+                    body.try_into().map_err(|_| EnvelopeError::Malformed)?,
+                ),
+            }),
             TAG_PING | TAG_PONG => {
-                if body.len() != 12 {
-                    return Err(EnvelopeError::Malformed);
-                }
-                let seq = u32::from_be_bytes(body[0..4].try_into().unwrap());
-                let sent_ms = u64::from_be_bytes(body[4..12].try_into().unwrap());
+                let seq = u32::from_be_bytes(take(&mut body)?);
+                let sent_ms =
+                    u64::from_be_bytes(body.try_into().map_err(|_| EnvelopeError::Malformed)?);
                 if tag == TAG_PING {
                     Ok(Self::Ping { seq, sent_ms })
                 } else {
@@ -279,26 +270,21 @@ impl NetplayEnvelope {
                 }
             }
             TAG_SPECTATOR_CHUNK => {
-                if body.len() < 12 {
+                let start_ordinal = u64::from_be_bytes(take(&mut body)?);
+                let count = u32::from_be_bytes(take(&mut body)?) as usize;
+                // Even an empty bundle consumes a two-byte length prefix.
+                if count > body.len() / 2 {
                     return Err(EnvelopeError::Malformed);
                 }
-                let start_ordinal = u64::from_be_bytes(body[0..8].try_into().unwrap());
-                let count = u32::from_be_bytes(body[8..12].try_into().unwrap()) as usize;
-                let mut cur = 12usize;
-                let mut encoded_bundles = Vec::with_capacity(count);
+                let mut encoded_bundles = Vec::new();
                 for _ in 0..count {
-                    if cur + 2 > body.len() {
-                        return Err(EnvelopeError::Malformed);
-                    }
-                    let len = u16::from_be_bytes(body[cur..cur + 2].try_into().unwrap()) as usize;
-                    cur += 2;
-                    if cur + len > body.len() {
-                        return Err(EnvelopeError::Malformed);
-                    }
-                    encoded_bundles.push(body[cur..cur + len].to_vec());
-                    cur += len;
+                    let len = usize::from(u16::from_be_bytes(take(&mut body)?));
+                    let (bundle, rest) =
+                        body.split_at_checked(len).ok_or(EnvelopeError::Malformed)?;
+                    encoded_bundles.push(bundle.to_vec());
+                    body = rest;
                 }
-                if cur != body.len() {
+                if !body.is_empty() {
                     return Err(EnvelopeError::Malformed);
                 }
                 Ok(Self::SpectatorReplayChunk {
@@ -309,6 +295,12 @@ impl NetplayEnvelope {
             other => Err(EnvelopeError::UnknownTag(other)),
         }
     }
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], EnvelopeError> {
+    let (head, rest) = bytes.split_first_chunk().ok_or(EnvelopeError::Malformed)?;
+    *bytes = rest;
+    Ok(*head)
 }
 
 fn port_set_from_mask(mask: u8) -> Option<ControllerPortSet> {
@@ -853,6 +845,94 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_envelopes_reject_every_truncation_and_trailing_byte() -> Result<(), EnvelopeError>
+    {
+        for envelope in [
+            NetplayEnvelope::HostBootSave {
+                sha256: [7; 32],
+                bytes: vec![1, 2],
+            },
+            NetplayEnvelope::PortHandoff {
+                effective_poll: 42,
+                ownership: PortOwnership {
+                    host: ControllerPortSet::empty(),
+                    guest: ControllerPortSet::empty(),
+                },
+            },
+            NetplayEnvelope::PortHandoffAck {
+                effective_poll: 123,
+            },
+            NetplayEnvelope::Ping { seq: 1, sent_ms: 2 },
+            NetplayEnvelope::Pong { seq: 3, sent_ms: 4 },
+            NetplayEnvelope::SpectatorReplayChunk {
+                start_ordinal: 5,
+                encoded_bundles: vec![vec![], vec![6, 7]],
+            },
+        ] {
+            let mut wire = envelope.encode();
+            assert_eq!(NetplayEnvelope::decode(&wire)?, envelope);
+            for len in 0..wire.len() {
+                assert!(matches!(
+                    NetplayEnvelope::decode(&wire[..len]),
+                    Err(EnvelopeError::Malformed)
+                ));
+            }
+            wire.push(0);
+            assert!(matches!(
+                NetplayEnvelope::decode(&wire),
+                Err(EnvelopeError::Malformed)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_envelopes_reject_invalid_headers_and_oversized_lengths() {
+        for (tag, prefix) in [(TAG_HOST_BOOT_SAVE, 32), (TAG_SPECTATOR_CHUNK, 8)] {
+            let mut bytes = ENVELOPE_MAGIC.to_vec();
+            bytes.push(tag);
+            bytes.extend(vec![0; prefix]);
+            bytes.extend(u32::MAX.to_be_bytes());
+            assert!(matches!(
+                NetplayEnvelope::decode(&bytes),
+                Err(EnvelopeError::Malformed)
+            ));
+        }
+        let mut bytes = NetplayEnvelope::SpectatorReplayChunk {
+            start_ordinal: 1,
+            encoded_bundles: vec![vec![]],
+        }
+        .encode();
+        bytes.pop();
+        bytes.pop();
+        bytes.extend(u16::MAX.to_be_bytes());
+        assert!(matches!(
+            NetplayEnvelope::decode(&bytes),
+            Err(EnvelopeError::Malformed)
+        ));
+        assert!(matches!(
+            NetplayEnvelope::decode(b"bad!!"),
+            Err(EnvelopeError::Malformed)
+        ));
+        assert!(matches!(
+            NetplayEnvelope::decode(b"FN5E\xff"),
+            Err(EnvelopeError::UnknownTag(255))
+        ));
+        assert!(matches!(
+            NetplayEnvelope::decode(b"FN5E\x01"),
+            Err(EnvelopeError::Wire(_))
+        ));
+        let mut handoff = ENVELOPE_MAGIC.to_vec();
+        handoff.push(TAG_PORT_HANDOFF);
+        handoff.extend([0; 9]);
+        handoff.push(0x10);
+        assert!(matches!(
+            NetplayEnvelope::decode(&handoff),
+            Err(EnvelopeError::InvalidOwnership)
+        ));
+    }
 
     #[test]
     fn audio_wait_fade_silences_smoothly_on_missing_wait_and_restores_on_resume() {

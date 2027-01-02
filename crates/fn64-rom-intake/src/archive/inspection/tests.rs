@@ -448,3 +448,48 @@ fn nrm_rejects_unknown_malformed_or_repeated_metadata_in_either_header() {
     zip.extend(build_synthetic_zip(&[]));
     assert!(BoundedZipArchive::from_bytes(zip, ZipInspectionLimits::default()).is_err());
 }
+
+#[test]
+fn malformed_zip_rejects_truncation_and_invalid_record_bounds() -> Result<(), ZipInspectionError> {
+    let zip = build_synthetic_zip(&[SyntheticZipEntry::stored("a", b"sample")]);
+    let limits = ZipInspectionLimits::default();
+    let parse = |bytes| BoundedZipArchive::from_bytes(bytes, limits);
+    let eocd = exact_eocd(&zip)?;
+    let central = eocd - 46 - 1;
+    for len in 0..zip.len() {
+        assert!(exact_eocd(&zip[..len]).is_err());
+        assert!(parse(zip[..len].to_vec()).is_err(), "prefix {len}");
+    }
+    // Keep the end record consistent so truncations reach each inner parser.
+    for (start, end, field) in [(0, central, eocd + 16), (central, eocd, eocd + 12)] {
+        for len in 0..end - start {
+            let mut truncated = zip.clone();
+            truncated[field..field + 4].copy_from_slice(&(len as u32).to_le_bytes());
+            truncated.drain(start + len..end);
+            assert!(parse(truncated).is_err(), "record at {start}, length {len}");
+        }
+    }
+    for offset in [0, central, eocd] {
+        let mut corrupt = zip.clone();
+        corrupt[offset] ^= 1;
+        assert!(parse(corrupt).is_err(), "signature {offset}");
+    }
+    for offset in [26, 28, central + 28, central + 30, central + 32, eocd + 10] {
+        let mut corrupt = zip.clone();
+        corrupt[offset..offset + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(parse(corrupt).is_err(), "length {offset}");
+    }
+    let mut bad_crc = zip.clone();
+    bad_crc[31] ^= 1;
+    assert!(matches!(
+        parse(bad_crc)?.read_member_bytes(0, 6),
+        Err(ZipInspectionError::CrcMismatch { .. })
+    ));
+    let archive = parse(zip)?;
+    assert!(matches!(
+        archive.read_member_bytes(usize::MAX, 6),
+        Err(ZipInspectionError::InvalidMemberIndex { .. })
+    ));
+    assert_eq!(archive.read_member_bytes(0, 6)?, b"sample");
+    Ok(())
+}

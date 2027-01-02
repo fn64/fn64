@@ -37,11 +37,12 @@
 //!   rejected fail-closed.
 
 use super::message::{MemberId, ROOM_PROTOCOL_VERSION};
-use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
-use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use aws_lc_rs::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use aws_lc_rs::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
 use aws_lc_rs::rand::SystemRandom;
 use sha2::{Digest, Sha256};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -152,14 +153,16 @@ impl EpochKeys {
         let Some(&binding) = self.allowed_senders.get(&sender) else {
             return Err(CryptoError::UnauthorizedSender(sender));
         };
-        let epoch = self.epoch;
-        let room_key = self.room_key;
-        let key = self.sender_keys.entry(sender).or_insert_with(|| {
-            let key_bytes = derive_sender_key(&room_key, room_code, epoch, sender, &binding);
-            let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
-                .expect("32-byte ChaCha20-Poly1305 key");
-            LessSafeKey::new(unbound)
-        });
+        let key = match self.sender_keys.entry(sender) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(derive_sender_key(
+                &self.room_key,
+                room_code,
+                self.epoch,
+                sender,
+                &binding,
+            )?),
+        };
         Ok((key, binding))
     }
 
@@ -535,12 +538,12 @@ impl RoomCipher {
         let room_code = self.room_code.clone();
         let join_key = self.join_key.clone();
         let e2ee_secret = self.e2ee_secret;
-        let pairwise_bytes = agree_ephemeral(
+        let pairwise_key = agree_ephemeral(
             host_sk,
             peer_pub,
             CryptoError::AuthenticationFailed,
             |shared_secret| {
-                Ok(derive_pairwise_key(
+                derive_pairwise_key(
                     shared_secret,
                     e2ee_secret.as_ref(),
                     &room_code,
@@ -548,13 +551,9 @@ impl RoomCipher {
                     from,
                     &client_nonce,
                     &server_nonce,
-                ))
+                )
             },
         )?;
-        let pairwise_key = LessSafeKey::new(
-            UnboundKey::new(&CHACHA20_POLY1305, &pairwise_bytes)
-                .expect("32-byte ChaCha20-Poly1305 key"),
-        );
 
         let join_binding = derive_join_binding(&client_pubkey, &client_nonce, &server_nonce);
 
@@ -644,12 +643,12 @@ impl RoomCipher {
         let me = self.me;
         let client_nonce = handshake.client_nonce;
         let client_pubkey = handshake.client_pubkey;
-        let pairwise_bytes = agree_ephemeral(
+        let pairwise_key = agree_ephemeral(
             handshake.private_key,
             peer_pub,
             CryptoError::AuthenticationFailed,
             |shared_secret| {
-                Ok(derive_pairwise_key(
+                derive_pairwise_key(
                     shared_secret,
                     e2ee_secret.as_ref(),
                     &room_code,
@@ -657,13 +656,9 @@ impl RoomCipher {
                     me,
                     &client_nonce,
                     &server_nonce,
-                ))
+                )
             },
         )?;
-        let pairwise_key = LessSafeKey::new(
-            UnboundKey::new(&CHACHA20_POLY1305, &pairwise_bytes)
-                .expect("32-byte ChaCha20-Poly1305 key"),
-        );
 
         let (room_key, allowed_senders) = unwrap_room_key_grant(
             &pairwise_key,
@@ -766,15 +761,16 @@ impl RoomCipher {
     }
 
     fn open_sealed(&mut self, from: MemberId, body: &[u8]) -> Result<CryptoEvent, CryptoError> {
-        if body.len() < 4 + 8 + TAG_LEN {
+        let (epoch, rest) = body.split_first_chunk().ok_or(CryptoError::InvalidHeader)?;
+        let (counter, ciphertext) = rest.split_first_chunk().ok_or(CryptoError::InvalidHeader)?;
+        if ciphertext.len() < TAG_LEN {
             return Err(CryptoError::InvalidHeader);
         }
-        let epoch = u32::from_le_bytes(body[0..4].try_into().unwrap());
-        let counter = u64::from_le_bytes(body[4..12].try_into().unwrap());
+        let epoch = u32::from_le_bytes(*epoch);
+        let counter = u64::from_le_bytes(*counter);
         if counter == 0 {
             return Err(CryptoError::Replayed { counter: 0, last: 0 });
         }
-        let ciphertext = &body[12..];
 
         let is_guest = matches!(self.role, Role::Guest { .. });
         let epoch_keys = if let Some(cur) = self.current.as_mut().filter(|c| c.epoch == epoch) {
@@ -862,7 +858,7 @@ fn derive_pairwise_key(
     guest_id: MemberId,
     client_nonce: &[u8; HANDSHAKE_NONCE_LEN],
     server_nonce: &[u8; HANDSHAKE_NONCE_LEN],
-) -> [u8; KEY_LEN] {
+) -> Result<LessSafeKey, CryptoError> {
     let mut salt_hash = Sha256::new();
     salt_hash.update(b"fn64-room-e2ee-v2");
     salt_hash.update(room_code.as_bytes());
@@ -888,12 +884,7 @@ fn derive_pairwise_key(
     let salt = Salt::new(HKDF_SHA256, &salt_bytes);
     let prk = salt.extract(&ikm);
     let info = [b"fn64-pairwise-key-v2".as_slice(), &[guest_id.0]];
-    let okm = prk
-        .expand(&info, Raw32)
-        .expect("HKDF-SHA256 32-byte expand");
-    let mut key = [0u8; KEY_LEN];
-    okm.fill(&mut key).expect("fill 32-byte pairwise key");
-    key
+    expand_key(&prk, &info)
 }
 
 fn derive_sender_key(
@@ -902,7 +893,7 @@ fn derive_sender_key(
     epoch: u32,
     sender: MemberId,
     join_binding: &[u8; BINDING_LEN],
-) -> [u8; KEY_LEN] {
+) -> Result<LessSafeKey, CryptoError> {
     let mut salt_buf = Vec::with_capacity(24 + room_code.len() + 4 + BINDING_LEN);
     salt_buf.extend_from_slice(b"fn64-room-sender-v2");
     salt_buf.extend_from_slice(room_code.as_bytes());
@@ -912,12 +903,17 @@ fn derive_sender_key(
     let salt = Salt::new(HKDF_SHA256, &salt_buf);
     let prk = salt.extract(room_key);
     let info = [b"fn64-sender-subkey".as_slice(), &[sender.0]];
-    let okm = prk
-        .expand(&info, Raw32)
-        .expect("HKDF-SHA256 32-byte expand");
+    expand_key(&prk, &info)
+}
+
+fn expand_key(prk: &Prk, info: &[&[u8]]) -> Result<LessSafeKey, CryptoError> {
     let mut key = [0u8; KEY_LEN];
-    okm.fill(&mut key).expect("fill 32-byte sender key");
-    key
+    prk.expand(info, Raw32)
+        .and_then(|okm| okm.fill(&mut key))
+        .map_err(|_| CryptoError::AuthenticationFailed)?;
+    UnboundKey::new(&CHACHA20_POLY1305, &key)
+        .map(LessSafeKey::new)
+        .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
 fn encode_epoch_payload(
@@ -934,31 +930,33 @@ fn encode_epoch_payload(
     out
 }
 
+fn take_handshake<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], CryptoError> {
+    let (head, rest) = bytes
+        .split_first_chunk()
+        .ok_or(CryptoError::MalformedHandshake)?;
+    *bytes = rest;
+    Ok(*head)
+}
+
 #[allow(clippy::type_complexity)]
 fn decode_epoch_payload(
-    plain: &[u8],
+    mut plain: &[u8],
 ) -> Result<([u8; KEY_LEN], BTreeMap<MemberId, [u8; BINDING_LEN]>), CryptoError> {
-    if plain.len() < KEY_LEN + 1 {
-        return Err(CryptoError::MalformedHandshake);
-    }
-    let room_key: [u8; KEY_LEN] = plain[0..KEY_LEN].try_into().unwrap();
-    let count = usize::from(plain[KEY_LEN]);
-    if count == 0 || count > MAX_ROOM_MEMBERS {
-        return Err(CryptoError::MalformedHandshake);
-    }
-    let expected_len = KEY_LEN + 1 + count * (1 + BINDING_LEN);
-    if plain.len() != expected_len {
+    let room_key = take_handshake(&mut plain)?;
+    let [count] = take_handshake(&mut plain)?;
+    if !(1..=MAX_ROOM_MEMBERS).contains(&usize::from(count)) {
         return Err(CryptoError::MalformedHandshake);
     }
     let mut allowed = BTreeMap::new();
-    let mut rest = &plain[KEY_LEN + 1..];
     for _ in 0..count {
-        let id = MemberId(rest[0]);
-        let binding: [u8; BINDING_LEN] = rest[1..1 + BINDING_LEN].try_into().unwrap();
-        if allowed.insert(id, binding).is_some() {
+        let [id] = take_handshake(&mut plain)?;
+        let binding = take_handshake(&mut plain)?;
+        if allowed.insert(MemberId(id), binding).is_some() {
             return Err(CryptoError::MalformedHandshake);
         }
-        rest = &rest[1 + BINDING_LEN..];
+    }
+    if !plain.is_empty() {
+        return Err(CryptoError::MalformedHandshake);
     }
     Ok((room_key, allowed))
 }
@@ -1145,13 +1143,12 @@ fn encode_key_hello(
     out
 }
 
-fn decode_key_hello(from: MemberId, body: &[u8]) -> Result<KeyHello, CryptoError> {
-    if body.len() != 2 + PUBKEY_LEN + HANDSHAKE_NONCE_LEN {
-        return Err(CryptoError::MalformedHandshake);
-    }
-    let protocol = u16::from_le_bytes(body[0..2].try_into().unwrap());
-    let client_pubkey = body[2..34].try_into().unwrap();
-    let client_nonce = body[34..50].try_into().unwrap();
+fn decode_key_hello(from: MemberId, mut body: &[u8]) -> Result<KeyHello, CryptoError> {
+    let protocol = u16::from_le_bytes(take_handshake(&mut body)?);
+    let client_pubkey = take_handshake(&mut body)?;
+    let client_nonce = body
+        .try_into()
+        .map_err(|_| CryptoError::MalformedHandshake)?;
     Ok(KeyHello {
         from,
         protocol,
@@ -1182,28 +1179,13 @@ fn encode_key_grant(
 
 #[allow(clippy::type_complexity)]
 fn decode_key_grant(
-    body: &[u8],
-) -> Result<
-    (
-        u16,
-        [u8; PUBKEY_LEN],
-        [u8; HANDSHAKE_NONCE_LEN],
-        u32,
-        &[u8],
-    ),
-    CryptoError,
-> {
-    let min_wrapped = KEY_LEN + 1 + (1 + BINDING_LEN) + TAG_LEN;
-    let max_wrapped = KEY_LEN + 1 + MAX_ROOM_MEMBERS * (1 + BINDING_LEN) + TAG_LEN;
-    let header_len = 2 + PUBKEY_LEN + HANDSHAKE_NONCE_LEN + 4;
-    if body.len() < header_len + min_wrapped || body.len() > header_len + max_wrapped {
-        return Err(CryptoError::MalformedHandshake);
-    }
-    let protocol = u16::from_le_bytes(body[0..2].try_into().unwrap());
-    let host_pubkey = body[2..34].try_into().unwrap();
-    let server_nonce = body[34..50].try_into().unwrap();
-    let epoch = u32::from_le_bytes(body[50..54].try_into().unwrap());
-    let wrapped = &body[54..];
+    mut body: &[u8],
+) -> Result<(u16, [u8; PUBKEY_LEN], [u8; HANDSHAKE_NONCE_LEN], u32, &[u8]), CryptoError> {
+    let protocol = u16::from_le_bytes(take_handshake(&mut body)?);
+    let host_pubkey = take_handshake(&mut body)?;
+    let server_nonce = take_handshake(&mut body)?;
+    let epoch = u32::from_le_bytes(take_handshake(&mut body)?);
+    let wrapped = wrapped_payload(body)?;
     Ok((protocol, host_pubkey, server_nonce, epoch, wrapped))
 }
 
@@ -1217,17 +1199,19 @@ fn encode_key_rekey(rekey_seq: u64, epoch: u32, wrapped: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_key_rekey(body: &[u8]) -> Result<(u64, u32, &[u8]), CryptoError> {
-    let min_wrapped = KEY_LEN + 1 + (1 + BINDING_LEN) + TAG_LEN;
-    let max_wrapped = KEY_LEN + 1 + MAX_ROOM_MEMBERS * (1 + BINDING_LEN) + TAG_LEN;
-    let header_len = 8 + 4;
-    if body.len() < header_len + min_wrapped || body.len() > header_len + max_wrapped {
+fn decode_key_rekey(mut body: &[u8]) -> Result<(u64, u32, &[u8]), CryptoError> {
+    let rekey_seq = u64::from_le_bytes(take_handshake(&mut body)?);
+    let epoch = u32::from_le_bytes(take_handshake(&mut body)?);
+    Ok((rekey_seq, epoch, wrapped_payload(body)?))
+}
+
+fn wrapped_payload(body: &[u8]) -> Result<&[u8], CryptoError> {
+    let min = KEY_LEN + 1 + (1 + BINDING_LEN) + TAG_LEN;
+    let max = KEY_LEN + 1 + MAX_ROOM_MEMBERS * (1 + BINDING_LEN) + TAG_LEN;
+    if !(min..=max).contains(&body.len()) {
         return Err(CryptoError::MalformedHandshake);
     }
-    let rekey_seq = u64::from_le_bytes(body[0..8].try_into().unwrap());
-    let epoch = u32::from_le_bytes(body[8..12].try_into().unwrap());
-    let wrapped = &body[12..];
-    Ok((rekey_seq, epoch, wrapped))
+    Ok(body)
 }
 
 fn encode_version_mismatch(expected_protocol: u16) -> Vec<u8> {
@@ -1239,16 +1223,98 @@ fn encode_version_mismatch(expected_protocol: u16) -> Vec<u8> {
 }
 
 fn decode_version_mismatch(body: &[u8]) -> Result<u16, CryptoError> {
-    if body.len() != 2 {
-        return Err(CryptoError::MalformedHandshake);
-    }
-    Ok(u16::from_le_bytes([body[0], body[1]]))
+    Ok(u16::from_le_bytes(
+        body.try_into()
+            .map_err(|_| CryptoError::MalformedHandshake)?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::room::message::{ChatText, ControlMessage, RoomMessage};
+
+    #[test]
+    fn malformed_handshakes_reject_short_oversized_and_duplicate_fields() {
+        let peer = MemberId(1);
+        let hello = [0; 2 + PUBKEY_LEN + HANDSHAKE_NONCE_LEN];
+        for len in 0..hello.len() {
+            assert!(matches!(
+                decode_key_hello(peer, &hello[..len]),
+                Err(CryptoError::MalformedHandshake)
+            ));
+        }
+        assert!(decode_key_hello(peer, &hello).is_ok());
+        let min = KEY_LEN + 1 + 1 + BINDING_LEN + TAG_LEN;
+        let max = KEY_LEN + 1 + MAX_ROOM_MEMBERS * (1 + BINDING_LEN) + TAG_LEN;
+        let grant_header = hello.len() + 4;
+        let rekey_header = 8 + 4;
+        let bytes = vec![0; grant_header + max + 1];
+        for len in 0..=bytes.len() {
+            let body = &bytes[..len];
+            assert_eq!(
+                decode_key_grant(body).is_ok(),
+                (grant_header + min..=grant_header + max).contains(&len)
+            );
+            assert_eq!(
+                decode_key_rekey(body).is_ok(),
+                (rekey_header + min..=rekey_header + max).contains(&len)
+            );
+            assert_eq!(decode_version_mismatch(body).is_ok(), len == 2);
+        }
+        assert!(decode_key_hello(peer, &bytes).is_err());
+
+        let allowed = BTreeMap::from([(peer, [7; BINDING_LEN])]);
+        let mut payload = encode_epoch_payload(&[3; KEY_LEN], &allowed);
+        for len in 0..payload.len() {
+            assert_eq!(
+                decode_epoch_payload(&payload[..len]),
+                Err(CryptoError::MalformedHandshake)
+            );
+        }
+        assert_eq!(decode_epoch_payload(&payload), Ok(([3; KEY_LEN], allowed)));
+        payload.push(0);
+        assert_eq!(
+            decode_epoch_payload(&payload),
+            Err(CryptoError::MalformedHandshake)
+        );
+        payload.pop();
+        payload.extend_from_within(KEY_LEN + 1..);
+        for count in [0, 2, u8::MAX] {
+            payload[KEY_LEN] = count;
+            assert_eq!(
+                decode_epoch_payload(&payload),
+                Err(CryptoError::MalformedHandshake)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_room_frames_leave_the_valid_counter_available() -> Result<(), CryptoError> {
+        let now = Instant::now();
+        let (mut host, mut guest) = pair("ABC234", None, None, now);
+        let mut frame = host.seal(b"payload", now)?;
+        for len in 0..frame.len() {
+            assert!(guest.receive(MemberId::HOST, &frame[..len], now).is_err());
+        }
+        frame[0] ^= 1;
+        assert_eq!(
+            guest.receive(MemberId::HOST, &frame, now),
+            Err(CryptoError::InvalidHeader)
+        );
+        frame[0] ^= 1;
+        frame.push(0);
+        assert_eq!(
+            guest.receive(MemberId::HOST, &frame, now),
+            Err(CryptoError::AuthenticationFailed)
+        );
+        frame.pop();
+        assert_eq!(
+            guest.receive(MemberId::HOST, &frame, now)?,
+            CryptoEvent::Plaintext(b"payload".to_vec())
+        );
+        Ok(())
+    }
 
     fn pair(
         code: &str,

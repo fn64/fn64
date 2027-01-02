@@ -330,10 +330,6 @@ impl BoundedZipArchive {
                 limit: limits.max_container_bytes,
             });
         }
-        if raw.len() < 22 {
-            return Err(ZipInspectionError::MissingExactEocd { len: raw.len() });
-        }
-
         let eocd_off = exact_eocd(&raw)?;
 
         // Detect ZIP64 EOCD locator immediately preceding EOCD.
@@ -341,12 +337,15 @@ impl BoundedZipArchive {
             return Err(ZipInspectionError::Zip64Unsupported);
         }
 
-        let disk_num = read_u16_le(&raw, eocd_off + 4).unwrap();
-        let cd_disk = read_u16_le(&raw, eocd_off + 6).unwrap();
-        let entries_on_disk = read_u16_le(&raw, eocd_off + 8).unwrap();
-        let total_entries = read_u16_le(&raw, eocd_off + 10).unwrap();
-        let cd_size = read_u32_le(&raw, eocd_off + 12).unwrap();
-        let cd_offset = read_u32_le(&raw, eocd_off + 16).unwrap();
+        let eocd = raw
+            .get(eocd_off..)
+            .ok_or(ZipInspectionError::MissingExactEocd { len: raw.len() })?;
+        let disk_num = field_u16(eocd, 4)?;
+        let cd_disk = field_u16(eocd, 6)?;
+        let entries_on_disk = field_u16(eocd, 8)?;
+        let total_entries = field_u16(eocd, 10)?;
+        let cd_size = field_u32(eocd, 12)?;
+        let cd_offset = field_u32(eocd, 16)?;
 
         if disk_num == u16::MAX
             || cd_disk == u16::MAX
@@ -396,49 +395,42 @@ impl BoundedZipArchive {
         let mut total_compressed_bytes = 0u64;
         let mut total_expanded_bytes = 0u64;
 
-        let mut cursor = cd_start;
+        let mut directory = raw.get(cd_start..cd_end).ok_or_else(|| {
+            ZipInspectionError::MalformedStructure("central directory out of bounds".into())
+        })?;
         for index in 0..record_count {
-            if cursor.checked_add(46).is_none_or(|end| end > cd_end)
-                || read_u32_le(&raw, cursor) != Some(ZIP_CENTRAL_DIR_SIG)
-            {
-                return Err(ZipInspectionError::MalformedStructure(format!(
-                    "malformed central directory header at record {index}"
-                )));
-            }
-            let version_made_by = read_u16_le(&raw, cursor + 4).unwrap();
-            let flags = read_u16_le(&raw, cursor + 8).unwrap();
-            let method = read_u16_le(&raw, cursor + 10).unwrap();
-            let crc32 = read_u32_le(&raw, cursor + 16).unwrap();
-            let compressed_size = read_u32_le(&raw, cursor + 20).unwrap();
-            let uncompressed_size = read_u32_le(&raw, cursor + 24).unwrap();
-            let name_len = usize::from(read_u16_le(&raw, cursor + 28).unwrap());
-            let extra_len = usize::from(read_u16_le(&raw, cursor + 30).unwrap());
-            let comment_len = usize::from(read_u16_le(&raw, cursor + 32).unwrap());
-            let disk_start = read_u16_le(&raw, cursor + 34).unwrap();
-            let external_attrs = read_u32_le(&raw, cursor + 38).unwrap();
-            let local_header_offset = read_u32_le(&raw, cursor + 42).unwrap();
-
-            let name_start = cursor + 46;
-            let name_end = name_start.checked_add(name_len).ok_or_else(|| {
-                ZipInspectionError::MalformedStructure("central directory name overflow".into())
-            })?;
-            let next = name_end
-                .checked_add(extra_len)
-                .and_then(|v| v.checked_add(comment_len))
+            let header = directory
+                .split_off(..46)
+                .filter(|header| read_u32_le(header, 0) == Some(ZIP_CENTRAL_DIR_SIG))
                 .ok_or_else(|| {
-                    ZipInspectionError::MalformedStructure(
-                        "central directory record length overflow".into(),
-                    )
+                    ZipInspectionError::MalformedStructure(format!(
+                        "malformed central directory header at record {index}"
+                    ))
                 })?;
-            if next > cd_end {
-                return Err(ZipInspectionError::MalformedStructure(format!(
+            let version_made_by = field_u16(header, 4)?;
+            let flags = field_u16(header, 8)?;
+            let method = field_u16(header, 10)?;
+            let crc32 = field_u32(header, 16)?;
+            let compressed_size = field_u32(header, 20)?;
+            let uncompressed_size = field_u32(header, 24)?;
+            let name_len = usize::from(field_u16(header, 28)?);
+            let extra_len = usize::from(field_u16(header, 30)?);
+            let comment_len = usize::from(field_u16(header, 32)?);
+            let disk_start = field_u16(header, 34)?;
+            let external_attrs = field_u32(header, 38)?;
+            let local_header_offset = field_u32(header, 42)?;
+
+            let truncated = || {
+                ZipInspectionError::MalformedStructure(format!(
                     "central directory record {index} truncated"
-                )));
-            }
-            let name_str = std::str::from_utf8(&raw[name_start..name_end])
-                .map_err(|_| ZipInspectionError::NonUtf8Filename { index })?;
-            let name = name_str.to_owned();
-            cursor = next;
+                ))
+            };
+            let filename = directory.split_off(..name_len).ok_or_else(truncated)?;
+            let extra = directory.split_off(..extra_len).ok_or_else(truncated)?;
+            let comment = directory.split_off(..comment_len).ok_or_else(truncated)?;
+            let name = std::str::from_utf8(filename)
+                .map_err(|_| ZipInspectionError::NonUtf8Filename { index })?
+                .to_owned();
 
             if disk_start != 0 {
                 return Err(ZipInspectionError::MultiDiskUnsupported);
@@ -449,9 +441,7 @@ impl BoundedZipArchive {
             {
                 return Err(ZipInspectionError::Zip64Unsupported);
             }
-            if !valid_extra_fields(&raw[name_end..name_end + extra_len], Header::Central)
-                || !text_comment(&raw[name_end + extra_len..next])
-            {
+            if !valid_extra_fields(extra, Header::Central) || !text_comment(comment) {
                 return Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { name });
             }
             if flags & 0x2041 != 0 {
@@ -526,7 +516,7 @@ impl BoundedZipArchive {
                 })?;
             total_expanded_bytes = total_expanded_bytes
                 .checked_add(u64::from(uncompressed_size))
-                .ok_or_else(|| ZipInspectionError::TotalExpandedTooLarge {
+                .ok_or(ZipInspectionError::TotalExpandedTooLarge {
                     actual: u64::MAX,
                     limit: limits.max_total_expanded_bytes,
                 })?;
@@ -539,21 +529,21 @@ impl BoundedZipArchive {
 
             // Verify matching local file header.
             let lfh = local_header_offset as usize;
-            if lfh.checked_add(30).is_none_or(|end| end > cd_start)
-                || read_u32_le(&raw, lfh) != Some(ZIP_LOCAL_HEADER_SIG)
-            {
-                return Err(ZipInspectionError::HeaderMismatch {
-                    name,
+            let (local, mut rest) = raw
+                .get(lfh..cd_start)
+                .and_then(<[u8]>::split_first_chunk::<30>)
+                .filter(|(header, _)| read_u32_le(*header, 0) == Some(ZIP_LOCAL_HEADER_SIG))
+                .ok_or_else(|| ZipInspectionError::HeaderMismatch {
+                    name: name.clone(),
                     detail: "missing or out-of-bounds local file header".into(),
-                });
-            }
-            let lfh_flags = read_u16_le(&raw, lfh + 6).unwrap();
-            let lfh_method = read_u16_le(&raw, lfh + 8).unwrap();
-            let lfh_crc32 = read_u32_le(&raw, lfh + 14).unwrap();
-            let lfh_comp = read_u32_le(&raw, lfh + 18).unwrap();
-            let lfh_uncomp = read_u32_le(&raw, lfh + 22).unwrap();
-            let lfh_name_len = usize::from(read_u16_le(&raw, lfh + 26).unwrap());
-            let lfh_extra_len = usize::from(read_u16_le(&raw, lfh + 28).unwrap());
+                })?;
+            let lfh_flags = field_u16(local, 6)?;
+            let lfh_method = field_u16(local, 8)?;
+            let lfh_crc32 = field_u32(local, 14)?;
+            let lfh_comp = field_u32(local, 18)?;
+            let lfh_uncomp = field_u32(local, 22)?;
+            let lfh_name_len = usize::from(field_u16(local, 26)?);
+            let lfh_extra_len = usize::from(field_u16(local, 28)?);
             if lfh_flags != flags
                 || lfh_method != method
                 || lfh_crc32 != crc32
@@ -566,26 +556,17 @@ impl BoundedZipArchive {
                         .into(),
                 });
             }
-            let lfh_name_start = lfh + 30;
-            let lfh_name_end = lfh_name_start.checked_add(lfh_name_len).ok_or_else(|| {
-                ZipInspectionError::HeaderMismatch {
-                    name: name.clone(),
-                    detail: "local header name overflow".into(),
-                }
-            })?;
-            if lfh_name_end > cd_start || &raw[lfh_name_start..lfh_name_end] != name.as_bytes() {
+            if rest.split_off(..lfh_name_len) != Some(name.as_bytes()) {
                 return Err(ZipInspectionError::HeaderMismatch {
                     name,
                     detail: "local header filename differs from central directory".into(),
                 });
             }
-            let data_offset = lfh_name_end
-                .checked_add(lfh_extra_len)
-                .filter(|&end| end <= cd_start)
-                .ok_or_else(|| {
-                    ZipInspectionError::MalformedStructure("truncated local extra fields".into())
-                })?;
-            if !valid_extra_fields(&raw[lfh_name_end..data_offset], Header::Local) {
+            let extra = rest.split_off(..lfh_extra_len).ok_or_else(|| {
+                ZipInspectionError::MalformedStructure("truncated local extra fields".into())
+            })?;
+            let data_offset = cd_start - rest.len();
+            if !valid_extra_fields(extra, Header::Local) {
                 return Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { name });
             }
             let data_len = compressed_size as usize;
@@ -613,32 +594,25 @@ impl BoundedZipArchive {
             });
         }
 
-        if cursor != cd_end {
+        if !directory.is_empty() {
             return Err(ZipInspectionError::HiddenPayload(format!(
                 "{} unindexed trailing byte(s) inside central directory",
-                cd_end - cursor
+                directory.len()
             )));
         }
 
         // Verify all member extents are strictly disjoint AND partition [0, cd_start)
         // with zero hidden or unindexed gaps.
         extents.sort_by_key(|(start, end, _)| (*start, *end));
-        if extents.is_empty() {
-            if cd_start != 0 {
+        if let (Some((first_start, _, first_name)), Some((_, last_end, last_name))) =
+            (extents.first(), extents.last())
+        {
+            if *first_start != 0 {
                 return Err(ZipInspectionError::HiddenPayload(format!(
-                    "{cd_start} unindexed byte(s) before central directory in empty archive"
+                    "{first_start} unindexed leading byte(s) before first member {first_name:?}"
                 )));
             }
-        } else {
-            if extents[0].0 != 0 {
-                return Err(ZipInspectionError::HiddenPayload(format!(
-                    "{} unindexed leading byte(s) before first member {:?}",
-                    extents[0].0, extents[0].2
-                )));
-            }
-            for pair in extents.windows(2) {
-                let (_, prev_end, ref prev_name) = pair[0];
-                let (next_start, _, ref next_name) = pair[1];
+            for [(_, prev_end, prev_name), (next_start, _, next_name)] in extents.array_windows() {
                 if next_start < prev_end {
                     return Err(ZipInspectionError::OverlappingExtents {
                         first: prev_name.clone(),
@@ -654,14 +628,17 @@ impl BoundedZipArchive {
                     )));
                 }
             }
-            let (_, last_end, ref last_name) = extents[extents.len() - 1];
-            if last_end != cd_start {
+            if *last_end != cd_start {
                 return Err(ZipInspectionError::HiddenPayload(format!(
                     "{} unindexed byte(s) between last member {:?} and central directory",
                     cd_start - last_end,
                     last_name
                 )));
             }
+        } else if cd_start != 0 {
+            return Err(ZipInspectionError::HiddenPayload(format!(
+                "{cd_start} unindexed byte(s) before central directory in empty archive"
+            )));
         }
 
         check_ratio(
@@ -729,7 +706,13 @@ impl BoundedZipArchive {
         // Cap streaming to min(hard_cap, declared_uncompressed) with a +1
         // sentinel so forged small headers cannot cause unbounded expansion.
         let stream_cap = hard_cap.min(member.uncompressed_size as usize);
-        let compressed = &self.raw[member.data_offset..member.data_offset + member.data_len];
+        let compressed = self
+            .raw
+            .get(member.data_offset..)
+            .and_then(|tail| tail.get(..member.data_len))
+            .ok_or_else(|| {
+                ZipInspectionError::MalformedStructure("member payload out of bounds".into())
+            })?;
 
         let out = match member.method {
             ZIP_METHOD_STORED => {
@@ -757,9 +740,9 @@ impl BoundedZipArchive {
                     if n == 0 {
                         break;
                     }
-                    if out.len() + n > stream_cap {
+                    let actual_expanded = out.len() as u64 + n as u64;
+                    if actual_expanded > stream_cap as u64 {
                         // Distinguish ratio bomb from member cap.
-                        let actual_expanded = (out.len() + n) as u64;
                         check_ratio(
                             &member.name,
                             compressed.len() as u64,
@@ -771,7 +754,12 @@ impl BoundedZipArchive {
                             limit: stream_cap,
                         });
                     }
-                    out.extend_from_slice(&chunk[..n]);
+                    out.extend_from_slice(chunk.get(..n).ok_or_else(|| {
+                        ZipInspectionError::DeflateError {
+                            name: member.name.clone(),
+                            detail: "invalid decoder output length".into(),
+                        }
+                    })?);
                 }
                 // Verify exact deflate stream consumption (no unconsumed trailing bytes).
                 if decoder.total_in() != compressed.len() as u64 {
@@ -832,10 +820,29 @@ impl BoundedZipArchive {
     }
 }
 
+fn field_u16(header: &[u8], offset: usize) -> Result<u16, ZipInspectionError> {
+    read_u16_le(header, offset).ok_or_else(|| {
+        ZipInspectionError::MalformedStructure(format!(
+            "truncated 16-bit ZIP field at offset {offset}"
+        ))
+    })
+}
+
+fn field_u32(header: &[u8], offset: usize) -> Result<u32, ZipInspectionError> {
+    read_u32_le(header, offset).ok_or_else(|| {
+        ZipInspectionError::MalformedStructure(format!(
+            "truncated 32-bit ZIP field at offset {offset}"
+        ))
+    })
+}
+
 // APPNOTE 4.3.16: only an EOCD whose declared comment ends exactly at EOF
 // can delimit the directory. Reject competing interpretations.
 fn exact_eocd(raw: &[u8]) -> Result<usize, ZipInspectionError> {
-    let last = raw.len() - 22;
+    let last = raw
+        .len()
+        .checked_sub(22)
+        .ok_or(ZipInspectionError::MissingExactEocd { len: raw.len() })?;
     let mut candidates = (last.saturating_sub(u16::MAX as usize)..=last)
         .rev()
         .filter(|&off| {
@@ -845,7 +852,7 @@ fn exact_eocd(raw: &[u8]) -> Result<usize, ZipInspectionError> {
     let offset = candidates
         .next()
         .ok_or(ZipInspectionError::MissingExactEocd { len: raw.len() })?;
-    if candidates.next().is_some() || !text_comment(&raw[offset + 22..]) {
+    if candidates.next().is_some() || !raw.get(offset + 22..).is_some_and(text_comment) {
         return Err(ZipInspectionError::HiddenPayload(
             "ambiguous EOCD or non-text archive comment".into(),
         ));
@@ -874,7 +881,10 @@ fn valid_extra_fields(mut bytes: &[u8], header: Header) -> bool {
         let (Some(tag), Some(len)) = (read_u16_le(bytes, 0), read_u16_le(bytes, 2)) else {
             return false;
         };
-        let Some((data, rest)) = bytes[4..].split_at_checked(usize::from(len)) else {
+        let Some((data, rest)) = bytes
+            .get(4..)
+            .and_then(|rest| rest.split_at_checked(usize::from(len)))
+        else {
             return false;
         };
         let bit = match tag {
