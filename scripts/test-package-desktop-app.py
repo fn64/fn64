@@ -118,9 +118,11 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertNotIn("com.apple.security.cs.allow-jit", ent)
 
     def test_zero_jit_dependency_firewall_live_cargo_tree_passes(self) -> None:
-        crates = MOD.verify_zero_jit_dependencies()
-        self.assertIn("fn64-shell", crates)
-        self.assertGreater(len(crates), 10)
+        graphs = MOD.verify_zero_jit_dependencies()
+        self.assertIn("fn64-shell", graphs["default"])
+        self.assertIn("fn64-shell", graphs["all-features"])
+        self.assertGreater(len(graphs["default"]), 10)
+        self.assertGreaterEqual(len(graphs["all-features"]), len(graphs["default"]))
 
         res = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), "--check-zero-jit"],
@@ -131,7 +133,12 @@ class PackageDesktopAppTests(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertEqual(payload["package"], "fn64-shell")
         self.assertEqual(payload["target"], MOD.DEFAULT_MACOS_TARGET)
-        self.assertEqual(payload["crate_count"], len(crates))
+        self.assertEqual(payload["default_crate_count"], len(graphs["default"]))
+        self.assertEqual(payload["all_features_crate_count"], len(graphs["all-features"]))
+        self.assertEqual(
+            payload["crate_count"],
+            len(set(graphs["default"]) | set(graphs["all-features"])),
+        )
         self.assertEqual(payload["jit_violations"], [])
 
     def test_zero_jit_firewall_matcher_clean_boundary_and_injected_failures(self) -> None:
@@ -176,7 +183,10 @@ class PackageDesktopAppTests(unittest.TestCase):
             ("asmjit", "asmjit"),
             ("asmjit-sys", "asmjit"),
             ("sljit", "sljit"),
-            ("libgccjit", "libgccjit"),
+            ("gccjit", "gccjit"),
+            ("gccjit_sys", "gccjit"),
+            ("libgccjit", "gccjit"),
+            ("libgccjit-sys", "gccjit"),
             ("xbyak", "xbyak"),
             ("fn64-jit", "jit-crate"),
             ("jit", "jit-crate"),
@@ -196,16 +206,36 @@ class PackageDesktopAppTests(unittest.TestCase):
         )
         fake_clean = subprocess.CompletedProcess(["cargo"], 0, stdout=clean_tree, stderr="")
         with patch.object(MOD.subprocess, "run", return_value=fake_clean):
-            crates = MOD.verify_zero_jit_dependencies()
+            graphs = MOD.verify_zero_jit_dependencies()
         self.assertEqual(
-            crates,
+            graphs["default"],
+            ["cc", "clap", "fn64-shell", "windows_x86_64_gnullvm"],
+        )
+        self.assertEqual(
+            graphs["all-features"],
             ["cc", "clap", "fn64-shell", "windows_x86_64_gnullvm"],
         )
 
         injected_tree = clean_tree + "cranelift-codegen v0.118.0\n"
         fake_dirty = subprocess.CompletedProcess(["cargo"], 0, stdout=injected_tree, stderr="")
         with patch.object(MOD.subprocess, "run", return_value=fake_dirty):
-            with self.assertRaisesRegex(ValueError, r"cranelift-codegen \[cranelift\]"):
+            with self.assertRaisesRegex(ValueError, r"default.*cranelift-codegen \[cranelift\]"):
+                MOD.verify_zero_jit_dependencies()
+
+        # Optional-feature regression: default-feature graph is clean, but
+        # --all-features introduces a forbidden JIT dependency (`gccjit_sys`).
+        def fake_optional_jit(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "--all-features" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=clean_tree + "gccjit_sys v1.0.0\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=clean_tree, stderr="")
+
+        with patch.object(MOD.subprocess, "run", side_effect=fake_optional_jit):
+            with self.assertRaisesRegex(ValueError, r"all-features.*gccjit_sys \[gccjit\]"):
                 MOD.verify_zero_jit_dependencies()
 
         missing_root = subprocess.CompletedProcess(["cargo"], 0, stdout="clap v4.6.6\n", stderr="")
@@ -220,7 +250,7 @@ class PackageDesktopAppTests(unittest.TestCase):
 
         cargo_failed = subprocess.CompletedProcess(["cargo"], 101, stdout="", stderr="lockfile stale")
         with patch.object(MOD.subprocess, "run", return_value=cargo_failed):
-            with self.assertRaisesRegex(RuntimeError, "cargo tree --locked failed.*lockfile stale"):
+            with self.assertRaisesRegex(RuntimeError, "cargo tree --locked.*failed.*lockfile stale"):
                 MOD.verify_zero_jit_dependencies()
 
     def test_zero_jit_firewall_blocks_packaging_and_validates_cli_flags(self) -> None:
@@ -239,19 +269,21 @@ class PackageDesktopAppTests(unittest.TestCase):
                     MOD.package_desktop_app(args)
             self.assertFalse(out_dir.exists())
 
-            conflict = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT_PATH),
-                    "--check-zero-jit",
-                    "--binary",
-                    str(binary),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(conflict.returncode, 2)
-            self.assertIn("cannot be combined", conflict.stderr)
+            for bad_args in (
+                ["--check-zero-jit", "--binary", str(binary)],
+                ["--check-zero-jit", "--signing", "adhoc"],
+                ["--check-zero-jit", "--min-macos-version", "13.0"],
+                ["--check-zero-jit", "--icon-svg", str(root / "icon.svg")],
+                ["--check-zero-jit", "--icon-rgba", str(root / "icon.rgba")],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    conflict = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), *bad_args],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(conflict.returncode, 2)
+                    self.assertIn("cannot be combined", conflict.stderr)
 
             target_without_check = subprocess.run(
                 [

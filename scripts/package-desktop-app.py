@@ -59,9 +59,11 @@ REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{4,}")
 CARGO_TREE_PACKAGE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s+v[0-9][^\s]*(?:\s+.*)?$")
 CARGO_TREE_SECTION_RE = re.compile(r"^\[[a-z-]+dependencies\]$")
-# Crate-name boundary rules (evaluated against lowercased, `_`-to-`-` normalized names)
-# so JIT compiler/emitter crates are rejected without false positives on unrelated crates
-# such as `windows_x86_64_gnullvm`, `iced`, `jitter`, or `fn64-cpu-runtime-codegen`.
+# Conservative crate-name denylist rules (evaluated against lowercased, `_`-to-`-`
+# normalized crate names) so JIT compiler/emitter families (including the broad
+# `llvm` / `llvm-*` prefix family) are rejected without false positives on unrelated
+# crates such as `windows_x86_64_gnullvm`, `iced`, `jitter`, or
+# `fn64-cpu-runtime-codegen`.
 FORBIDDEN_JIT_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cranelift", re.compile(r"^cranelift(?:$|-.+)")),
     ("dynasm", re.compile(r"^dynasm(?:rt)?(?:$|-.+)")),
@@ -73,7 +75,7 @@ FORBIDDEN_JIT_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("keystone", re.compile(r"^keystone(?:$|-.+)")),
     ("asmjit", re.compile(r"^asmjit(?:$|-.+)")),
     ("sljit", re.compile(r"^sljit(?:$|-.+)")),
-    ("libgccjit", re.compile(r"^libgccjit(?:$|-.+)")),
+    ("gccjit", re.compile(r"^(?:lib)?gccjit(?:$|-.+)")),
     ("xbyak", re.compile(r"^xbyak(?:$|-.+)")),
     ("jit-crate", re.compile(r"(?:^|-)jit(?:$|-)")),
 )
@@ -208,13 +210,13 @@ def find_forbidden_jit_crates(crates: Iterable[str]) -> list[tuple[str, str]]:
     return hits
 
 
-def verify_zero_jit_dependencies(
+def _run_cargo_tree_crates(
     *,
-    repo_root: Path = REPO_ROOT,
-    package: str = "fn64-shell",
-    target: str = DEFAULT_MACOS_TARGET,
+    repo_root: Path,
+    package: str,
+    target: str,
+    extra_args: tuple[str, ...] = (),
 ) -> list[str]:
-    """Assert `cargo tree --locked` for `package` contains zero JIT crates."""
     manifest_path = repo_root / "Cargo.toml"
     cmd = [
         "cargo",
@@ -234,21 +236,48 @@ def verify_zero_jit_dependencies(
         "{p}",
         "--color",
         "never",
+        *extra_args,
     ]
     proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
+        mode = " ".join(extra_args) if extra_args else "default-features"
         raise RuntimeError(
-            f"cargo tree --locked failed (exit {proc.returncode}) for {package} ({target}): {detail}"
+            f"cargo tree --locked ({mode}) failed (exit {proc.returncode}) "
+            f"for {package} ({target}): {detail}"
         )
-    crates = parse_cargo_tree_crates(proc.stdout, expected_root=package)
-    violations = find_forbidden_jit_crates(crates)
-    if violations:
-        formatted = ", ".join(f"{name} [{rule}]" for name, rule in violations)
-        raise ValueError(
-            f"v1 zero-JIT dependency firewall failed for {package} ({target}): {formatted}"
+    return parse_cargo_tree_crates(proc.stdout, expected_root=package)
+
+
+def verify_zero_jit_dependencies(
+    *,
+    repo_root: Path = REPO_ROOT,
+    package: str = "fn64-shell",
+    target: str = DEFAULT_MACOS_TARGET,
+) -> dict[str, list[str]]:
+    """Assert `cargo tree --locked` for `package` contains zero JIT crates.
+
+    Checks both the default-feature shipping graph and `--all-features` so an
+    optional feature on `fn64-shell` cannot smuggle a JIT crate into an
+    externally compiled binary.
+    """
+    graphs: dict[str, list[str]] = {}
+    for label, extra_args in (("default", ()), ("all-features", ("--all-features",))):
+        crates = _run_cargo_tree_crates(
+            repo_root=repo_root,
+            package=package,
+            target=target,
+            extra_args=extra_args,
         )
-    return crates
+        violations = find_forbidden_jit_crates(crates)
+        if violations:
+            formatted = ", ".join(f"{name} [{rule}]" for name, rule in violations)
+            raise ValueError(
+                f"v1 zero-JIT dependency firewall failed for {package} "
+                f"({target}, {label}): {formatted}"
+            )
+        graphs[label] = crates
+    return graphs
 
 
 def host_path_patterns(
@@ -810,14 +839,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--min-macos-version",
-        default=DEFAULT_MIN_MACOS,
+        default=None,
         help=f"LSMinimumSystemVersion (default: {DEFAULT_MIN_MACOS})",
     )
     parser.add_argument(
         "--signing",
         choices=("adhoc", "developer-id"),
-        default="adhoc",
-        help="adhoc (unsigned/local Apple silicon) or developer-id (sign, notarize, staple)",
+        default=None,
+        help="adhoc (unsigned/local Apple silicon, default) or developer-id (sign, notarize, staple)",
     )
     parser.add_argument(
         "--sign-identity",
@@ -841,13 +870,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--icon-svg",
         type=Path,
-        default=DEFAULT_ICON_SVG,
+        default=None,
         help="SVG source for fn64.icns (default: crates/fn64-shell/assets/fn64-app-icon.svg)",
     )
     parser.add_argument(
         "--icon-rgba",
         type=Path,
-        default=DEFAULT_ICON_RGBA,
+        default=None,
         help="256x256 raw RGBA fallback for fn64.icns",
     )
     parser.add_argument(
@@ -867,10 +896,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             or args.output_dir is not None
             or args.version is not None
             or args.build_version is not None
-            or args.signing != "adhoc"
+            or args.min_macos_version is not None
+            or args.signing is not None
             or args.sign_identity is not None
             or args.team_id is not None
             or args.notary_profile is not None
+            or args.icon_svg is not None
+            or args.icon_rgba is not None
             or args.expected_revision is not None
             or args.force
         )
@@ -885,6 +917,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--target requires --check-zero-jit")
         if args.binary is None or args.output_dir is None:
             parser.error("--binary and --output-dir are required unless --check-zero-jit is passed")
+        if args.min_macos_version is None:
+            args.min_macos_version = DEFAULT_MIN_MACOS
+        if args.signing is None:
+            args.signing = "adhoc"
+        if args.icon_svg is None:
+            args.icon_svg = DEFAULT_ICON_SVG
+        if args.icon_rgba is None:
+            args.icon_rgba = DEFAULT_ICON_RGBA
     return args
 
 
@@ -892,19 +932,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.check_zero_jit:
         try:
-            crates = verify_zero_jit_dependencies(target=args.target.strip())
+            graphs = verify_zero_jit_dependencies(target=args.target.strip())
         except ValueError as err:
             print(f"package-desktop-app: {err}", file=sys.stderr)
             return 2
         except (OSError, RuntimeError, subprocess.CalledProcessError) as err:
             print(f"package-desktop-app: {err}", file=sys.stderr)
             return 1
+        all_crates = sorted(set(graphs["default"]) | set(graphs["all-features"]))
         print(
             json.dumps(
                 {
                     "package": "fn64-shell",
                     "target": args.target.strip(),
-                    "crate_count": len(crates),
+                    "default_crate_count": len(graphs["default"]),
+                    "all_features_crate_count": len(graphs["all-features"]),
+                    "crate_count": len(all_crates),
                     "jit_violations": [],
                 }
             )
