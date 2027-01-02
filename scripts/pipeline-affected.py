@@ -169,36 +169,23 @@ def workspace_graph(meta: dict, *, include_dev: bool = True) -> tuple[dict[str, 
 
 def workspace_graph_from_manifests(root: Path = ROOT, *, include_dev: bool = True) -> tuple[dict[str, str], dict[str, set[str]]]:
     """Build `(crate_dirs, deps)` directly from Cargo.toml manifests without invoking `cargo`
-    (so `--self-test` stays safe inside no-build light-gate streams where `cargo` is stubbed)."""
+    (so `--self-test` stays safe inside no-build light-gate streams where `cargo` is stubbed).
+    Includes root `[package]`, explicit `workspace.members`, and implicit in-workspace path
+    dependencies while respecting `workspace.exclude` and nested standalone workspaces."""
     resolved_root = root.resolve()
-    ws = tomllib.loads((resolved_root / "Cargo.toml").read_text(encoding="utf-8")).get("workspace", {})
+    root_manifest = tomllib.loads((resolved_root / "Cargo.toml").read_text(encoding="utf-8"))
+    ws = root_manifest.get("workspace", {})
     ws_deps = ws.get("dependencies", {})
     excludes = {p.resolve() for pat in ws.get("exclude", []) for p in resolved_root.glob(pat)}
-    crate_dirs: dict[str, str] = {}
-    manifests: list[tuple[str, Path, dict]] = []
-    for member in ws.get("members", []):
-        paths = sorted(resolved_root.glob(member)) if any(c in member for c in "*?[") else [resolved_root / member]
-        for member_dir in paths:
-            member_dir = member_dir.resolve()
-            manifest_path = member_dir / "Cargo.toml"
-            if member_dir in excludes or not manifest_path.is_file():
-                continue
-            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-            pkg_name = manifest.get("package", {}).get("name")
-            if not pkg_name:
-                continue
-            rel_dir = member_dir.relative_to(resolved_root).as_posix()
-            crate_dirs[rel_dir] = pkg_name
-            manifests.append((pkg_name, member_dir, manifest))
+    all_sections = ("dependencies", "build-dependencies", "dev-dependencies")
     dep_sections = ("dependencies", "build-dependencies", *(() if not include_dev else ("dev-dependencies",)))
-    deps: dict[str, set[str]] = {}
-    for pkg_name, member_dir, manifest in manifests:
-        found: set[str] = set()
-        tables = [manifest, *(manifest.get("target") or {}).values()]
-        for table in tables:
+
+    def path_deps_of(member_dir: Path, manifest: dict, sections: tuple[str, ...]) -> list[Path]:
+        out: list[Path] = []
+        for table in [manifest, *(manifest.get("target") or {}).values()]:
             if not isinstance(table, dict):
                 continue
-            for section in dep_sections:
+            for section in sections:
                 for dep_key, spec in (table.get(section) or {}).items():
                     if not isinstance(spec, dict):
                         continue
@@ -207,12 +194,55 @@ def workspace_graph_from_manifests(root: Path = ROOT, *, include_dev: bool = Tru
                         spec = ws_deps.get(dep_key, {})
                         base_dir = resolved_root
                     if isinstance(spec, dict) and isinstance(spec.get("path"), str):
-                        try:
-                            dep_rel = (base_dir / spec["path"]).resolve().relative_to(resolved_root).as_posix()
-                        except ValueError:
-                            continue
-                        if dep_rel in crate_dirs:
-                            found.add(crate_dirs[dep_rel])
+                        out.append((base_dir / spec["path"]).resolve())
+        return out
+
+    queue: list[Path] = []
+    if isinstance(root_manifest.get("package"), dict) and root_manifest["package"].get("name"):
+        queue.append(resolved_root)
+    for member in ws.get("members", []):
+        paths = sorted(resolved_root.glob(member)) if any(c in member for c in "*?[") else [resolved_root / member]
+        queue.extend(p.resolve() for p in paths)
+
+    visited: set[Path] = set()
+    crate_dirs: dict[str, str] = {}
+    manifests: list[tuple[str, Path, dict]] = []
+    while queue:
+        member_dir = queue.pop(0)
+        if member_dir in visited or member_dir in excludes:
+            continue
+        manifest_path = member_dir / "Cargo.toml"
+        if not manifest_path.is_file():
+            continue
+        manifest = root_manifest if member_dir == resolved_root else tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        if member_dir != resolved_root and "workspace" in manifest:
+            continue
+        pkg_name = (manifest.get("package") or {}).get("name")
+        if not pkg_name:
+            continue
+        visited.add(member_dir)
+        rel_dir = member_dir.relative_to(resolved_root).as_posix()
+        crate_dirs[rel_dir] = pkg_name
+        manifests.append((pkg_name, member_dir, manifest))
+        for dep_dir in path_deps_of(member_dir, manifest, all_sections):
+            if dep_dir in visited or dep_dir in excludes:
+                continue
+            try:
+                dep_dir.relative_to(resolved_root)
+            except ValueError:
+                continue
+            queue.append(dep_dir)
+
+    deps: dict[str, set[str]] = {}
+    for pkg_name, member_dir, manifest in manifests:
+        found: set[str] = set()
+        for dep_dir in path_deps_of(member_dir, manifest, dep_sections):
+            try:
+                dep_rel = dep_dir.relative_to(resolved_root).as_posix()
+            except ValueError:
+                continue
+            if dep_rel in crate_dirs:
+                found.add(crate_dirs[dep_rel])
         deps[pkg_name] = found
     return crate_dirs, deps
 
@@ -1071,6 +1101,31 @@ def self_test() -> int:
         raise AssertionError("unresolved dynamic include! must fail closed")
     except RuntimeError:
         pass
+    # Verify workspace_graph_from_manifests handles root [package], explicit members,
+    # implicit in-workspace path deps, workspace.exclude, and workspace.dependencies inheritance.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        ws_root = Path(td)
+        (ws_root / "Cargo.toml").write_text(
+            '[package]\nname = "root-pkg"\nversion = "0.1.0"\n'
+            '[dependencies]\nexplicit-a = { path = "crates/a" }\n'
+            '[workspace]\nmembers = ["crates/a"]\nexclude = ["crates/excluded"]\n'
+            '[workspace.dependencies]\nimplicit-b = { path = "crates/b" }\n'
+        )
+        for rel, body in (
+            ("crates/a/Cargo.toml", '[package]\nname = "explicit-a"\nversion = "0.1.0"\n'
+             '[dependencies]\nimplicit-b = { workspace = true }\n'
+             '[dev-dependencies]\nexcluded = { path = "../excluded" }\n'),
+            ("crates/b/Cargo.toml", '[package]\nname = "implicit-b"\nversion = "0.1.0"\n'),
+            ("crates/excluded/Cargo.toml", '[package]\nname = "excluded"\nversion = "0.1.0"\n'),
+        ):
+            p = ws_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        m_dirs, m_deps = workspace_graph_from_manifests(ws_root, include_dev=True)
+        assert m_dirs == {".": "root-pkg", "crates/a": "explicit-a", "crates/b": "implicit-b"}, m_dirs
+        assert m_deps == {"root-pkg": {"explicit-a"}, "explicit-a": {"implicit-b"}, "implicit-b": set()}, m_deps
+
     # Verify synthetic cross-package consumer seeding works cleanly too.
     synth_cross = make_plan(
         ["crates/d/src/shared.rs"], rules, dirs, deps,

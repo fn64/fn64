@@ -360,6 +360,11 @@ def run(args):
     signing = args.receipt or (canonical and args.write_baseline)
     if signing and (not canonical or len(scenes) != 6 or packs != 1 or os.getenv("FN64_FLAGSHIP_PANEL")):
         raise ValueError("production requires the canonical six scenes and one pack")
+    run_id = None
+    if args.receipt:
+        run_id = os.environ.get("FN64_GATE_RUN_ID", "")
+        if not run_id:
+            raise ValueError("signed runs require non-empty FN64_GATE_RUN_ID")
     if args.allow_regression and not args.receipt:
         raise ValueError("waivers require a signed run")
     if args.allow_hd_picture_change and not args.receipt:
@@ -487,6 +492,37 @@ def run(args):
     ]
     hd_target_failures = []
     sim_target_scenes = set(sim_1x_scenes)
+    path = out / "card.json"
+    card = None
+    receipt_written = False
+
+    def build_card(w_grants, h_grants, s_grants):
+        doc = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
+                   failures=failures, waivers=w_grants, limits=limits)
+        if h_grants:
+            doc["hd_picture_changes"] = h_grants
+            doc["hd_picture_hashes"] = used_hd_hashes
+        if s_grants:
+            doc["simulation_picture_changes"] = s_grants
+            doc["simulation_picture_hashes"] = sim_hashes
+        return doc
+
+    def publish_receipt(w_grants, h_grants, s_grants):
+        nonlocal card, receipt_written
+        card = build_card(w_grants, h_grants, s_grants)
+        path.write_text(json.dumps(card, indent=2))
+        receipt = dict(engine_sha=head, panel_sha256=stamp, card_sha256=digest(path), baseline_sha256=baseline_sha,
+                       run_id=run_id, failures=failures, exit=0, scenes=len(scenes),
+                       packs=packs, waivers=w_grants, limits=limits)
+        if h_grants:
+            receipt["hd_picture_changes"] = h_grants
+            receipt["hd_picture_hashes"] = used_hd_hashes
+        if s_grants:
+            receipt["simulation_picture_changes"] = s_grants
+            receipt["simulation_picture_hashes"] = sim_hashes
+        args.receipt.write_text(json.dumps(policy.sign(receipt)))
+        receipt_written = True
+
     if failures and args.receipt and not unwaivable:
         if args.allow_hd_picture_change:
             hd_target_failures = list(hd_only_by_scene.values())
@@ -499,15 +535,23 @@ def run(args):
         used_hd_hashes = {f: hd_hashes[f] for f in hd_target_failures if f in hd_hashes}
         sim_hashes = {s: scene_sim_hashes[s] for s in sorted(sim_target_scenes) if s in scene_sim_hashes}
         if set(used_hd_hashes) == set(hd_target_failures) and set(sim_hashes) == sim_target_scenes:
-            grants, hd_grants, sim_grants = policy.authorize_all(
-                head,
-                limits=limits or None,
-                regression_request=args.allow_regression,
-                hd_hashes=used_hd_hashes or None,
-                hd_request=args.allow_hd_picture_change,
-                sim_hashes=sim_hashes or None,
-                sim_request=args.allow_simulation_picture_change,
-            )
+            try:
+                grants, hd_grants, sim_grants = policy.authorize_all(
+                    head,
+                    limits=limits or None,
+                    regression_request=args.allow_regression,
+                    hd_hashes=used_hd_hashes or None,
+                    hd_request=args.allow_hd_picture_change,
+                    sim_hashes=sim_hashes or None,
+                    sim_request=args.allow_simulation_picture_change,
+                    panel_sha256=stamp,
+                    baseline_sha256=baseline_sha,
+                    on_commit=publish_receipt,
+                )
+            except ValueError as err:
+                if type(err).__name__ == "PolicyMismatch":
+                    raise Invalid(str(err)) from err
+                raise
     all_authorized = (
         bool(args.receipt)
         and (not unwaivable)
@@ -516,16 +560,9 @@ def run(args):
         and (not sim_target_scenes or bool(sim_grants))
         and (not (sim_1x_scenes or hd_by_scene) or bool(hd_grants) or bool(sim_grants))
     )
-    card = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
-                failures=failures, waivers=grants, limits=limits)
-    if hd_grants:
-        card["hd_picture_changes"] = hd_grants
-        card["hd_picture_hashes"] = used_hd_hashes
-    if sim_grants:
-        card["simulation_picture_changes"] = sim_grants
-        card["simulation_picture_hashes"] = sim_hashes
-    path = out / "card.json"
-    path.write_text(json.dumps(card, indent=2))
+    if card is None:
+        card = build_card(grants, hd_grants, sim_grants)
+        path.write_text(json.dumps(card, indent=2))
     print(f"flagship: {len(scenes)} scenes in {card['seconds']}s ({out.name})")
     if failures:
         print(*failures, sep="\n", file=sys.stderr)
@@ -598,17 +635,10 @@ def run(args):
             "run_dir": out.name,
             "reason": advance_reason,
         })
-    elif args.receipt:
-        receipt = dict(engine_sha=head, panel_sha256=stamp, card_sha256=digest(path), baseline_sha256=baseline_sha,
-                       run_id=os.environ["FN64_GATE_RUN_ID"], failures=failures, exit=0, scenes=len(scenes),
-                       packs=packs, waivers=grants, limits=limits)
-        if hd_grants:
-            receipt["hd_picture_changes"] = hd_grants
-            receipt["hd_picture_hashes"] = used_hd_hashes
-        if sim_grants:
-            receipt["simulation_picture_changes"] = sim_grants
-            receipt["simulation_picture_hashes"] = sim_hashes
-        args.receipt.write_text(json.dumps(policy.sign(receipt)))
+    elif args.receipt and not receipt_written:
+        if policy and not policy.matches(policy.read(), stamp, baseline_sha):
+            raise Invalid("canonical panel or baseline changed")
+        publish_receipt(grants, hd_grants, sim_grants)
     return 0
 
 

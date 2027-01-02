@@ -189,13 +189,18 @@ class GatePreflight(Repos):
     process-group and slot wrappers that record what they were given and re-exec as the real ones do."""
 
     GATE_RUN = """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 open(os.environ["FIXTURE_LOG"], "a").write("gate-run " + " ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FIXTURE_ARGV_LOG"):
+    open(os.environ["FIXTURE_ARGV_LOG"], "a").write(json.dumps(["gate-run", *sys.argv[1:]]) + "\\n")
 cmd = sys.argv[sys.argv.index("--") + 1:]
 os.execve(cmd[0], cmd, dict(os.environ, FN64_GATE_RUN="1"))
 """
     SLOT = """#!/usr/bin/env bash
 echo "slot $*" >> "$FIXTURE_LOG"
+if [[ -n "${FIXTURE_ARGV_LOG:-}" ]]; then
+  python3 -c 'import json, sys; open(sys.argv[1], "a").write(json.dumps(["slot", *sys.argv[2:]]) + "\\n")' "$FIXTURE_ARGV_LOG" "$@"
+fi
 [[ -n "${FIXTURE_DURING_WAIT:-}" ]] && "$FIXTURE_DURING_WAIT"
 shift
 FN64_BUILD_SLOT_HELD=1 exec "$@"
@@ -311,10 +316,18 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
             self.assertEqual(r.returncode, 2, (bad, r.stderr))
             self.assertIn("expected --allow-simulation-picture-change CARD REASON", r.stderr)
             self.assertFalse(self.wrapper_log.exists())
-        # Valid CARD + REASON forwards through gate-run and slot wrappers.
-        r = self.gate("--stale-ok", "--allow-simulation-picture-change", "1518", "AI IRQ timing")
-        log = self.wrapper_log.read_text()
-        self.assertIn("--allow-simulation-picture-change 1518 AI IRQ timing", log)
+        # Valid CARD + multiword REASON preserves exact argv boundaries across BOTH gate-run and slot wrappers.
+        argv_log = Path(self.tmp.name) / "wrapper-argv.jsonl"
+        self.gate(
+            "--stale-ok", "--allow-simulation-picture-change", "1518", "AI IRQ timing",
+            FIXTURE_ARGV_LOG=str(argv_log),
+        )
+        import json
+        records = [json.loads(line) for line in argv_log.read_text().splitlines() if line.strip()]
+        gate_script = f"{self.work.resolve()}/scripts/local-gate.sh"
+        expected_tail = [gate_script, "--stale-ok", "--allow-simulation-picture-change", "1518", "AI IRQ timing"]
+        self.assertEqual(records[0], ["gate-run", "--holder", "lane", "--", *expected_tail])
+        self.assertEqual(records[1], ["slot", "--", *expected_tail])
 
 
 class LandRevertGuard(Repos):

@@ -842,6 +842,149 @@ class Gate(unittest.TestCase):
             reused = json.loads(self.receipt.read_bytes())
             self.assertTrue(train.valid_flagship(reused, self.head, "run", self.policy))
 
+    def test_failed_receipt_publication_never_persists_grants(self):
+        orig_simulate = self.simulate
+
+        def sim_change(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["pictures"] = ["c" * 64] * 5
+                rep["hd_picture_hashes"] = (["e" * 64] * 5) if len(cmd) == 7 else (["d" * 64] * 5)
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        before_state = self.policy.read()
+        with patch.object(self, "simulate", sim_change), patch.dict(self.record, ws_fields=2):
+            # 1. Missing FN64_GATE_RUN_ID fails with exit 2 and leaves ledger untouched.
+            with (patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID=""),
+                  patch.object(sys, "platform", "darwin"),
+                  patch.object(gate, "build", return_value="fixture"),
+                  patch.object(gate, "build_identity", return_value="fixture"),
+                  patch.object(subprocess, "check_output", side_effect=[self.head, b""]),
+                  patch.object(subprocess, "run", side_effect=self.simulate),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                rc = gate.main([
+                    "--panel", str(self.panel),
+                    "--receipt", str(self.receipt),
+                    "--allow-simulation-picture-change", "1530", "AI IRQ timing",
+                    "--allow-regression", "1531", "tracked ws",
+                ])
+            self.assertEqual(rc, 2)
+            self.assertEqual(self.policy.read(), before_state)
+
+            # 2. Receipt-write OSError (target path is a directory) fails with exit 2 and leaves ledger untouched.
+            bad_receipt = self.root / "receipt-dir"
+            bad_receipt.mkdir()
+            self.assertEqual(
+                self.invoke(
+                    "--receipt", str(bad_receipt),
+                    "--allow-simulation-picture-change", "1530", "AI IRQ timing",
+                    "--allow-regression", "1531", "tracked ws",
+                ),
+                2,
+            )
+            self.assertEqual(self.policy.read(), before_state)
+
+    def test_overlapping_simulation_grants_select_only_matching_hash_and_expiry(self):
+        orig_simulate = self.simulate
+
+        def make_sim(pic_hex, stock_hd_hex, pack_hd_hex):
+            def _sim(cmd, **kwargs):
+                res = orig_simulate(cmd, **kwargs)
+                if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                    rep = json.loads(cmd[5].read_text())
+                    rep["pictures"] = [pic_hex * 64] * 5
+                    rep["hd_picture_hashes"] = ([pack_hd_hex * 64] * 5) if len(cmd) == 7 else ([stock_hd_hex * 64] * 5)
+                    cmd[5].write_text(json.dumps(rep))
+                return res
+            return _sim
+
+        t0 = int(time.time())
+        with patch.object(time, "time", return_value=t0), patch.object(self, "simulate", make_sim("c", "d", "e")):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-simulation-picture-change", "1540", "first timing"),
+                0,
+            )
+        card1 = json.loads(self.receipt.read_bytes())
+        self.assertEqual([g["card"] for g in card1["simulation_picture_changes"]], ["1540"])
+        exp1 = card1["simulation_picture_changes"][0]["expires"]
+
+        # Issue a second overlapping grant on the same scene for a DIFFERENT hash pair at t0 + 3600.
+        with patch.object(time, "time", return_value=t0 + 3600), patch.object(self, "simulate", make_sim("8", "9", "7")):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-simulation-picture-change", "1541", "second timing"),
+                0,
+            )
+        card2 = json.loads(self.receipt.read_bytes())
+        # Must include ONLY matching grant 1541 (never mismatched 1540) and carry 1541's later expiry.
+        self.assertEqual([g["card"] for g in card2["simulation_picture_changes"]], ["1541"])
+        exp2 = card2["simulation_picture_changes"][0]["expires"]
+        self.assertEqual(exp2, exp1 + 3600)
+        with patch.object(time, "time", return_value=t0 + 3600):
+            self.assertTrue(train.valid_flagship(card2, self.head, "run", self.policy))
+            # Forcing both overlapping grants into one receipt MUST fail validation.
+            conflicting = self.policy.sign(dict(
+                card2,
+                simulation_picture_changes=[card1["simulation_picture_changes"][0], card2["simulation_picture_changes"][0]],
+            ))
+            self.assertFalse(train.valid_flagship(conflicting, self.head, "run", self.policy))
+        # After exp1 passes (while exp2 is still active), card2 remains valid and card1 expires!
+        with patch.object(time, "time", return_value=exp1):
+            self.assertFalse(train.valid_flagship(card1, self.head, "run", self.policy))
+            self.assertTrue(train.valid_flagship(card2, self.head, "run", self.policy))
+
+    def test_concurrent_baseline_advance_blocks_stale_grant_authorization(self):
+        # Concurrency interleaving closed: Thread 1 reads baseline A before scene execution;
+        # Thread 2 advances `.flagship.json` to baseline B while scenes execute; Thread 1
+        # then calls authorize_all() under lock and must reject with PolicyMismatch (exit 3)
+        # without persisting any grant stamped with baseline B.
+        t, head, _tree, _meta = self.engine_fixture()
+        subprocess.check_call(["git", "update-ref", train.MAIN_REF, head], cwd=self.root)
+        state0 = self.policy.read()
+        measured = threading.Barrier(2, timeout=5)
+        advanced = threading.Barrier(2, timeout=5)
+        orig_simulate = self.simulate
+        signaled = {"done": False}
+        adv_err = []
+
+        def sim_with_barrier(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["pictures"] = ["c" * 64] * 5
+                rep["hd_picture_hashes"] = (["e" * 64] * 5) if len(cmd) == 7 else (["d" * 64] * 5)
+                cmd[5].write_text(json.dumps(rep))
+                if len(cmd) == 6 and not signaled["done"]:
+                    signaled["done"] = True
+                    measured.wait()
+                    advanced.wait()
+            return res
+
+        def advance_worker():
+            try:
+                measured.wait()
+                self.policy.pin(state0["panel_sha256"], "9" * 64, head=head, reason="concurrent advance")
+            except BaseException as exc:
+                adv_err.append(exc)
+            finally:
+                advanced.wait()
+
+        worker = threading.Thread(target=advance_worker)
+        worker.start()
+        try:
+            with patch.object(self, "simulate", sim_with_barrier):
+                rc = self.invoke(
+                    "--receipt", str(self.receipt),
+                    "--allow-simulation-picture-change", "1550", "stale baseline grant",
+                )
+        finally:
+            worker.join(timeout=5)
+        self.assertEqual(adv_err, [])
+        self.assertEqual(rc, 3)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.policy.read().get("simulation_picture_changes"))
+
     def test_pre_push_flagship_check_blocks_expired_waiver_before_push(self):
         # Removing Train.land()'s final pre-push flagship guard would let this push
         # advance origin/main after the waiver expires between gated() and push().

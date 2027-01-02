@@ -1028,6 +1028,67 @@ def _valid_sim_hash_map(sim_hashes):
     )
 
 
+def _grant_matches_hd(grant, hd_hashes):
+    pinned = grant.get("hd_picture_hashes")
+    if not isinstance(pinned, dict):
+        return False
+    overlap = pinned.keys() & hd_hashes.keys()
+    return bool(overlap) and all(pinned[k] == hd_hashes[k] for k in overlap)
+
+
+def _grant_matches_sim(grant, sim_hashes):
+    pinned = grant.get("simulation_picture_hashes")
+    if not isinstance(pinned, dict):
+        return False
+    overlap = pinned.keys() & sim_hashes.keys()
+    return bool(overlap) and all(pinned[k] == sim_hashes[k] for k in overlap)
+
+
+def _select_minimal_grants(active_grants, target_keys, hash_field, matcher, preferred_card=None):
+    matching = [g for g in active_grants if matcher(g)]
+    matching.sort(key=lambda g: (0 if g.get("card") == preferred_card else 1, -int(g["expires"]), str(g["card"])))
+    selected, covered = [], set()
+    for g in matching:
+        contrib = (g[hash_field].keys() & target_keys) - covered
+        if contrib:
+            selected.append(g)
+            covered |= contrib
+    pruned = list(selected)
+    i = 0
+    while i < len(pruned):
+        rest = pruned[:i] + pruned[i + 1:]
+        rest_covered = set().union(*(g[hash_field].keys() & target_keys for g in rest)) if rest else set()
+        if target_keys <= rest_covered:
+            pruned.pop(i)
+        else:
+            i += 1
+    return pruned
+
+
+def _valid_grant_set(grants, active_grants, matcher, cover_fn):
+    if not isinstance(grants, list) or not grants:
+        return False
+    seen_cards = set()
+    for g in grants:
+        if g not in active_grants or not matcher(g):
+            return False
+        card = g.get("card")
+        if card in seen_cards:
+            return False
+        seen_cards.add(card)
+    if not cover_fn(grants):
+        return False
+    for i in range(len(grants)):
+        rest = grants[:i] + grants[i + 1:]
+        if rest and cover_fn(rest):
+            return False
+    return True
+
+
+class PolicyMismatch(ValueError):
+    """Canonical panel or baseline changed between measurement and authorization."""
+
+
 class FlagshipPolicy:
     """The train runs standalone. Keep the signing and admission rules together here."""
 
@@ -1201,71 +1262,13 @@ class FlagshipPolicy:
         return number, reason
 
     def authorize(self, head, limits, request):
-        if not limits or not all(WAIVABLE.fullmatch(name) for name in limits):
-            return []
-        with self.edit() as state:
-            if request:
-                number, reason = self.check_request(request)
-                now = int(time.time())
-                w = state["waivers"].setdefault(number, dict(
-                    card=number, reason=reason, issued=now, expires=now + WEEK, head=head, limits=limits,
-                    panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
-                if w["reason"] != reason or w not in self.active(state, head):
-                    raise ValueError("expired or conflicting waiver")
-            grants = [w for w in self.active(state, head) if w["limits"].keys() & limits.keys()]
-            return grants if self.covers(grants, limits) else []
+        return self.authorize_all(head, limits=limits, regression_request=request)[0]
 
     def authorize_hd_picture_change(self, head, hd_hashes, request):
-        if not _valid_hd_hash_map(hd_hashes):
-            return []
-        normalized = {name: list(hd_hashes[name]) for name in sorted(hd_hashes)}
-        ordered = list(normalized)
-        with self.edit() as state:
-            if request:
-                number, reason = self.check_request(request)
-                now = int(time.time())
-                bucket = state.setdefault("hd_picture_changes", {})
-                g = bucket.setdefault(number, dict(
-                    card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
-                    scenes=ordered, hd_picture_hashes=normalized, kind="hd_picture_change",
-                    panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
-                if g["reason"] != reason or g not in self.active_hd_picture_changes(state, head):
-                    raise ValueError("expired or conflicting HD picture change grant")
-            grants = [
-                g for g in self.active_hd_picture_changes(state, head)
-                if isinstance(g.get("hd_picture_hashes"), dict)
-                and (g["hd_picture_hashes"].keys() & normalized.keys())
-            ]
-            return grants if self.covers_hd_picture_changes(grants, normalized) else []
+        return self.authorize_all(head, hd_hashes=hd_hashes, hd_request=request)[1]
 
     def authorize_simulation_picture_change(self, head, sim_hashes, request):
-        if not _valid_sim_hash_map(sim_hashes):
-            return []
-        normalized = {
-            scene: {
-                "picture_hashes": list(sim_hashes[scene]["picture_hashes"]),
-                "hd_picture_hashes": list(sim_hashes[scene]["hd_picture_hashes"]),
-            }
-            for scene in sorted(sim_hashes)
-        }
-        ordered = list(normalized)
-        with self.edit() as state:
-            if request:
-                number, reason = self.check_request(request)
-                now = int(time.time())
-                bucket = state.setdefault("simulation_picture_changes", {})
-                g = bucket.setdefault(number, dict(
-                    card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
-                    scenes=ordered, simulation_picture_hashes=normalized, kind="simulation_picture_change",
-                    panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
-                if g["reason"] != reason or g not in self.active_simulation_picture_changes(state, head):
-                    raise ValueError("expired or conflicting simulation picture change grant")
-            grants = [
-                g for g in self.active_simulation_picture_changes(state, head)
-                if isinstance(g.get("simulation_picture_hashes"), dict)
-                and (g["simulation_picture_hashes"].keys() & normalized.keys())
-            ]
-            return grants if self.covers_simulation_picture_changes(grants, normalized) else []
+        return self.authorize_all(head, sim_hashes=sim_hashes, sim_request=request)[2]
 
     def authorize_all(
         self,
@@ -1277,9 +1280,13 @@ class FlagshipPolicy:
         hd_request=None,
         sim_hashes=None,
         sim_request=None,
+        panel_sha256=None,
+        baseline_sha256=None,
+        on_commit=None,
     ):
         """Authorize all required grant classes atomically under one lock so a failing
-        mixed run never persists a stray grant."""
+        mixed run, concurrent baseline advance, or failed receipt write never persists
+        a stray grant."""
         need_metrics = bool(limits)
         need_hd = bool(hd_hashes)
         need_sim = bool(sim_hashes)
@@ -1302,6 +1309,12 @@ class FlagshipPolicy:
             else {}
         )
         with self.edit() as state:
+            # Close the measurement->authorization race: verify the panel and baseline digests
+            # measured before scene execution still match the locked ledger state.
+            if (panel_sha256 is not None or baseline_sha256 is not None) and not self.matches(
+                state, panel_sha256, baseline_sha256
+            ):
+                raise PolicyMismatch("canonical panel or baseline changed")
             staged = json.loads(json.dumps(state))
             now = int(time.time())
             if need_metrics:
@@ -1319,45 +1332,53 @@ class FlagshipPolicy:
                 metric_grants = []
 
             if need_hd:
+                hd_card = None
                 if hd_request:
-                    number, reason = self.check_request(hd_request)
+                    hd_card, reason = self.check_request(hd_request)
                     bucket = staged.setdefault("hd_picture_changes", {})
-                    g = bucket.setdefault(number, dict(
-                        card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
+                    g = bucket.setdefault(hd_card, dict(
+                        card=hd_card, reason=reason, issued=now, expires=now + WEEK, head=head,
                         scenes=list(norm_hd), hd_picture_hashes=norm_hd, kind="hd_picture_change",
                         panel_sha256=staged["panel_sha256"], baseline_sha256=staged["baseline_sha256"]))
                     if g["reason"] != reason or g not in self.active_hd_picture_changes(staged, head):
                         raise ValueError("expired or conflicting HD picture change grant")
-                hd_grants = [
-                    g for g in self.active_hd_picture_changes(staged, head)
-                    if isinstance(g.get("hd_picture_hashes"), dict)
-                    and (g["hd_picture_hashes"].keys() & norm_hd.keys())
-                ]
+                hd_grants = _select_minimal_grants(
+                    list(self.active_hd_picture_changes(staged, head)),
+                    set(norm_hd),
+                    "hd_picture_hashes",
+                    lambda g: _grant_matches_hd(g, norm_hd),
+                    preferred_card=hd_card,
+                )
                 if not self.covers_hd_picture_changes(hd_grants, norm_hd):
                     return [], [], []
             else:
                 hd_grants = []
 
             if need_sim:
+                sim_card = None
                 if sim_request:
-                    number, reason = self.check_request(sim_request)
+                    sim_card, reason = self.check_request(sim_request)
                     bucket = staged.setdefault("simulation_picture_changes", {})
-                    g = bucket.setdefault(number, dict(
-                        card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
+                    g = bucket.setdefault(sim_card, dict(
+                        card=sim_card, reason=reason, issued=now, expires=now + WEEK, head=head,
                         scenes=list(norm_sim), simulation_picture_hashes=norm_sim, kind="simulation_picture_change",
                         panel_sha256=staged["panel_sha256"], baseline_sha256=staged["baseline_sha256"]))
                     if g["reason"] != reason or g not in self.active_simulation_picture_changes(staged, head):
                         raise ValueError("expired or conflicting simulation picture change grant")
-                sim_grants = [
-                    g for g in self.active_simulation_picture_changes(staged, head)
-                    if isinstance(g.get("simulation_picture_hashes"), dict)
-                    and (g["simulation_picture_hashes"].keys() & norm_sim.keys())
-                ]
+                sim_grants = _select_minimal_grants(
+                    list(self.active_simulation_picture_changes(staged, head)),
+                    set(norm_sim),
+                    "simulation_picture_hashes",
+                    lambda g: _grant_matches_sim(g, norm_sim),
+                    preferred_card=sim_card,
+                )
                 if not self.covers_simulation_picture_changes(sim_grants, norm_sim):
                     return [], [], []
             else:
                 sim_grants = []
 
+            if on_commit is not None:
+                on_commit(metric_grants, hd_grants, sim_grants)
             state.clear()
             state.update(staged)
             return metric_grants, hd_grants, sim_grants
@@ -1427,17 +1448,23 @@ def valid_flagship(card, head, run_id, policy=None):
             return False
         if sim_covered_scenes:
             active_sim = list(policy.active_simulation_picture_changes(state, head))
-            if not (isinstance(sim_grants, list) and isinstance(sim_hashes, dict)
-                    and all(g in active_sim for g in sim_grants)
-                    and policy.covers_simulation_picture_changes(sim_grants, sim_hashes)):
+            if not (isinstance(sim_hashes, dict) and _valid_grant_set(
+                sim_grants,
+                active_sim,
+                lambda g: _grant_matches_sim(g, sim_hashes),
+                lambda gs: policy.covers_simulation_picture_changes(gs, sim_hashes),
+            )):
                 return False
         elif sim_grants or sim_hashes:
             return False
         if expected_hd_failures:
             active_hd = list(policy.active_hd_picture_changes(state, head))
-            if not (isinstance(hd_grants, list) and isinstance(hd_hashes, dict)
-                    and all(g in active_hd for g in hd_grants)
-                    and policy.covers_hd_picture_changes(hd_grants, hd_hashes)):
+            if not (isinstance(hd_hashes, dict) and _valid_grant_set(
+                hd_grants,
+                active_hd,
+                lambda g: _grant_matches_hd(g, hd_hashes),
+                lambda gs: policy.covers_hd_picture_changes(gs, hd_hashes),
+            )):
                 return False
         elif hd_grants or hd_hashes:
             return False
@@ -3591,6 +3618,19 @@ def self_test_part(part, tmp):
             simulation_picture_changes=sim_grants, simulation_picture_hashes=sim_approved,
         ))
         assert valid_flagship(sim_card, unmerged_sha, "sim-run", fp), "valid simulation picture change receipt rejected"
+        # Overlapping grants on the same scene for different hash pairs must select ONLY the
+        # matching grant (never mixing mismatched earlier grants or redundant duplicates).
+        with patch.object(time, "time", return_value=int(time.time()) + 60):
+            sim_grants_2 = fp.authorize_simulation_picture_change(unmerged_sha, sim_changed_1x, ["1519", "refined timing"])
+        assert [g["card"] for g in sim_grants_2] == ["1519"], sim_grants_2
+        assert [g["card"] for g in fp.authorize_simulation_picture_change(unmerged_sha, sim_approved, None)] == ["1518"]
+        conflicting_card = fp.sign(dict(
+            sim_card,
+            simulation_picture_changes=[sim_grants[0], sim_grants_2[0]],
+        ))
+        assert not valid_flagship(conflicting_card, unmerged_sha, "sim-run", fp), "conflicting overlapping grants accepted"
+        duplicate_card = fp.sign(dict(sim_card, simulation_picture_changes=[sim_grants[0], sim_grants[0]]))
+        assert not valid_flagship(duplicate_card, unmerged_sha, "sim-run", fp), "duplicate grants accepted"
         assert not valid_flagship(fp.sign(dict(sim_card, simulation_picture_hashes=sim_changed_1x)), unmerged_sha, "sim-run", fp)
         assert not valid_flagship(fp.sign(dict(sim_card, simulation_picture_hashes=sim_changed_4x)), unmerged_sha, "sim-run", fp)
         assert not valid_flagship(dict(sim_card, mac="0" * 64), unmerged_sha, "sim-run", fp)
