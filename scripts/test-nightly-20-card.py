@@ -32,7 +32,7 @@ def load_module(name: str, path: Path):
 
 
 N20 = load_module("fn64_nightly_20_card_test_mod", SCRIPT)
-CAP = load_module("fn64_check_app_play_test_mod", CAP_SCRIPT)
+CAP = N20.CAP
 
 
 class Nightly20CardTests(unittest.TestCase):
@@ -474,7 +474,7 @@ class Nightly20CardTests(unittest.TestCase):
 
         live_state = self.root / "live-state"
         alert_json = self.root / "alert-out.json"
-        with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+        with (patch.object(CAP, "check_host_quiet", return_value=(True, "quiet")),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             rc_base = N20.main([
                 "--scenes", str(two_scenes),
@@ -490,7 +490,7 @@ class Nightly20CardTests(unittest.TestCase):
         # Plant an active audio underrun in scene 2 and verify CLI exits 1 + writes structured alert JSON.
         bad = self.make_report("panel_game_02", audio_underrun_slots=3, audio_active_underrun_slots=3)
         (payload_dir / "panel_game_02.json").write_text(json.dumps(bad), encoding="utf-8")
-        with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+        with (patch.object(CAP, "check_host_quiet", return_value=(True, "quiet")),
               contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
             rc_bad = N20.main([
                 "--scenes", str(two_scenes),
@@ -544,7 +544,7 @@ class Nightly20CardTests(unittest.TestCase):
                 )
                 mock_bin.chmod(0o700)
                 crash_state = self.root / f"crash-state-{label}"
-                with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+                with (patch.object(CAP, "check_host_quiet", return_value=(True, "quiet")),
                       contextlib.redirect_stdout(io.StringIO()) as out,
                       contextlib.redirect_stderr(io.StringIO())):
                     rc = N20.main([
@@ -809,6 +809,195 @@ class Nightly20CardTests(unittest.TestCase):
                 )
                 self.assertEqual(rc_cb, 1)
                 self.assertIn("corrupt_report", {a["kind"] for a in res_cb["alerts"]})
+
+    def test_contradictory_pass_status_with_non_empty_failures_alerts_and_blocks_baseline(self):
+        """Contradictory `status: 'pass'` alongside non-empty (or malformed) `failures` at
+        either the summary level OR any scene entry MUST fail closed, emit `corrupt_report`,
+        and refuse `--write-baseline` for BOTH saved summaries and live `--bin` runs."""
+        self.bootstrap_baseline()
+        baseline_bytes_before = self.baseline_path.read_bytes()
+
+        # 1. Saved summary: summary-level status="pass" + non-empty failures (including blank string)
+        # AND malformed non-list failures.
+        for label, bad_failures, expect_play_failure in (
+            ("summary_non_empty_failure", ["unexpected runner error"], True),
+            ("summary_blank_string_failure", [""], False),
+            ("summary_malformed_failures", "not-a-list", False),
+        ):
+            with self.subTest(saved=label):
+                sum_path = self.write_summary(status="pass")
+                payload = json.loads(sum_path.read_text(encoding="utf-8"))
+                payload["failures"] = bad_failures
+                sum_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                # Must alert against existing baseline AND refuse --write-baseline (fresh and overwrite).
+                rc, res = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=self.baseline_path,
+                    thresholds=self.thresholds,
+                    summary_path=sum_path,
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"saved-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc, 1)
+                panel_kinds = {a["kind"] for a in res["alerts"] if a["scene_id"] == "__panel__"}
+                self.assertIn("corrupt_report", panel_kinds, res["alerts"])
+                if expect_play_failure:
+                    self.assertIn("play_failure", panel_kinds, res["alerts"])
+
+                fresh_state = self.root / f"no-base-{label}"
+                rc_wb, _ = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=fresh_state,
+                    baseline_path=fresh_state / "baseline.json",
+                    thresholds=self.thresholds,
+                    summary_path=sum_path,
+                    expected_engine_sha=self.engine_sha,
+                    write_baseline_mode=True,
+                    run_id=f"wb-fresh-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc_wb, 1)
+                self.assertFalse((fresh_state / "baseline.json").exists())
+
+                rc_ow, _ = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=self.baseline_path,
+                    thresholds=self.thresholds,
+                    summary_path=sum_path,
+                    expected_engine_sha=self.engine_sha,
+                    write_baseline_mode=True,
+                    run_id=f"wb-overwrite-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc_ow, 1)
+                self.assertEqual(self.baseline_path.read_bytes(), baseline_bytes_before)
+
+        # 2. Saved summary: scene-level status="pass" + non-empty failures (even with clean report).
+        for label, bad_failures, expect_play_failure in (
+            ("scene_non_empty_failure", ["app exited with status 1"], True),
+            ("scene_blank_string_failure", [""], False),
+        ):
+            with self.subTest(saved=label):
+                sum_path = self.write_summary(status="pass")
+                payload = json.loads(sum_path.read_text(encoding="utf-8"))
+                payload["scenes"][2]["status"] = "pass"
+                payload["scenes"][2]["failures"] = bad_failures
+                sum_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                fresh_state = self.root / f"no-base-{label}"
+                rc, res = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=fresh_state,
+                    baseline_path=fresh_state / "baseline.json",
+                    thresholds=self.thresholds,
+                    summary_path=sum_path,
+                    expected_engine_sha=self.engine_sha,
+                    write_baseline_mode=True,
+                    run_id=f"saved-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc, 1)
+                self.assertFalse((fresh_state / "baseline.json").exists())
+                self.assertEqual(res["panel_scenes_present"], 19)
+                self.assertFalse(res["games"]["panel_game_03"]["play_ok"])
+                s3_kinds = {a["kind"] for a in res["alerts"] if a["scene_id"] == "panel_game_03"}
+                self.assertIn("corrupt_report", s3_kinds, res["alerts"])
+                if expect_play_failure:
+                    self.assertIn("play_failure", s3_kinds, res["alerts"])
+
+        # 3. Live `--bin` runs via `N20.main` returning contradictory summaries (both summary-level
+        # and scene-level) MUST alert with `corrupt_report` and refuse `--write-baseline`.
+        two_scenes = self.root / "panel-2-contradictory.json"
+        two_scenes.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": self.scene_entries[:2]}),
+            encoding="utf-8",
+        )
+        dummy_bin = self.root / "dummy_fn64"
+        dummy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dummy_bin.chmod(0o700)
+
+        for mode in ("live_summary_contradiction", "live_scene_contradiction"):
+            with self.subTest(live=mode):
+                rep1 = self.make_report("panel_game_01")
+                rep2 = self.make_report("panel_game_02")
+                fake_summary = {
+                    "schema": CAP.SUMMARY_SCHEMA_V1,
+                    "status": "pass",
+                    "generated_at": N20.format_utc(self.now),
+                    "host_check": "quiet",
+                    "platform": "darwin",
+                    "expected_engine_sha": self.engine_sha,
+                    "scenes": [
+                        {"id": "panel_game_01", "status": "pass", "elapsed_secs": 1.0, "report": rep1, "failures": []},
+                        {"id": "panel_game_02", "status": "pass", "elapsed_secs": 1.0, "report": rep2, "failures": []},
+                    ],
+                    "failures": [],
+                    "_raw_reports": {"panel_game_01": rep1, "panel_game_02": rep2},
+                }
+                if mode == "live_summary_contradiction":
+                    fake_summary["failures"] = ["summary invariant violated"]
+                else:
+                    fake_summary["scenes"][1]["failures"] = ["app exited with status 1"]
+
+                live_state = self.root / f"live-state-{mode}"
+                with (
+                    patch.object(CAP, "run_suite", return_value=(True, fake_summary)),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    rc = N20.main([
+                        "--scenes", str(two_scenes),
+                        "--bin", str(dummy_bin),
+                        "--state-dir", str(live_state),
+                        "--write-baseline",
+                        "--expected-count", "2",
+                        "--expected-engine-sha", self.engine_sha,
+                        "--run-id", mode,
+                        "--format", "json",
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertFalse((live_state / "baseline.json").exists())
+                doc = json.loads(out.getvalue())
+                expected_sid = "__panel__" if mode == "live_summary_contradiction" else "panel_game_02"
+                kinds = {a["kind"] for a in doc["alerts"] if a["scene_id"] == expected_sid}
+                self.assertIn("corrupt_report", kinds, doc["alerts"])
+                if mode == "live_scene_contradiction":
+                    self.assertFalse(doc["games"]["panel_game_02"]["play_ok"])
+                    self.assertEqual(doc["panel_scenes_present"], 1)
+
+        # 4. Contradictory history entry (`status: "pass"` with `alert_count > 0`) MUST fail
+        # `check_freshness` with `corrupt_report`.
+        contradict_hist_state = self.root / "contradict-history"
+        contradict_hist_state.mkdir()
+        (contradict_hist_state / "baseline.json").write_bytes(baseline_bytes_before)
+        base_games = json.loads(baseline_bytes_before.decode("utf-8"))["games"]
+        (contradict_hist_state / "history.jsonl").write_text(
+            json.dumps({
+                "schema": N20.HISTORY_SCHEMA_V1,
+                "run_id": "contradict-hist",
+                "recorded_at": N20.format_utc(self.now),
+                "generated_at": N20.format_utc(self.now),
+                "stale_hours": 0.0,
+                "engine_sha": self.engine_sha,
+                "panel_scenes_expected": self.PANEL_SIZE,
+                "panel_scenes_present": self.PANEL_SIZE,
+                "status": "pass",
+                "alert_count": 2,
+                "games": base_games,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        rc_ch, res_ch = N20.check_freshness(
+            state_dir=contradict_hist_state,
+            max_age_hours=36.0,
+            now_dt=self.now + timedelta(hours=1),
+        )
+        self.assertEqual(rc_ch, 1)
+        self.assertIn("corrupt_report", {a["kind"] for a in res_ch["alerts"]})
 
     def test_no_private_literals(self):
         forbidden = re.compile(

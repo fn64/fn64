@@ -84,8 +84,14 @@ def make_run(
     head_sha: str = "8a86d36c0fd7af944e477bf7c12ee3b17d2947b6",
     created_at: str = "2027-01-01T12:00:00Z",
     url: str | None = None,
+    event: str | None = None,
 ) -> dict:
-    return {
+    resolved_event = (
+        ("schedule" if "scheduled" in workflow_name.lower() else "push")
+        if event is None
+        else event
+    )
+    rec = {
         "databaseId": run_id,
         "workflowName": workflow_name,
         "headSha": head_sha,
@@ -94,6 +100,9 @@ def make_run(
         "createdAt": created_at,
         "url": url or f"https://github.com/fn64/fn64/actions/runs/{run_id}",
     }
+    if resolved_event is not None:
+        rec["event"] = resolved_event
+    return rec
 
 
 def make_job(name: str, conclusion: str = "success", url: str | None = None) -> dict:
@@ -109,6 +118,8 @@ def fake_runner_from_fixtures(
     runs_by_workflow: dict[str, list[dict] | Exception | tuple[int, str]],
     jobs_by_run_id: dict[int, list[dict] | Exception | tuple[int, str]] | None = None,
     status_runs_by_workflow: dict[tuple[str, str], list[dict] | Exception | tuple[int, str]] | None = None,
+    *,
+    filter_by_event_flag: bool = True,
 ):
     """Build a mock subprocess.run callable for run_gh_json / evaluate_main_ci."""
     jobs_by_run_id = jobs_by_run_id or {}
@@ -120,6 +131,7 @@ def fake_runner_from_fixtures(
         assert cmd[0] == "gh", cmd
         if cmd[1:3] == ["run", "list"]:
             wf = cmd[cmd.index("--workflow") + 1]
+            ev_filter = cmd[cmd.index("--event") + 1] if "--event" in cmd else None
             if "--status" in cmd:
                 st = cmd[cmd.index("--status") + 1]
                 outcome = status_runs_by_workflow.get((wf, st), [])
@@ -130,6 +142,8 @@ def fake_runner_from_fixtures(
             if isinstance(outcome, tuple):
                 rc, stderr = outcome
                 return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=stderr)
+            if filter_by_event_flag and ev_filter is not None:
+                outcome = [r for r in outcome if (r.get("event") or "").lower() == ev_filter.lower()]
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(outcome), stderr="")
         if cmd[1:3] == ["run", "view"]:
             run_id = int(cmd[3])
@@ -371,10 +385,171 @@ class MainCIGateUnitTests(unittest.TestCase):
         self.assertEqual(rc, lt.CI_EXIT_RED, msg)
         self.assertIn(fail_url, msg)
         self.assertIn("doc-drift lint", msg)
-        # Fallback queried all 4 conclusive statuses for ci.yml, and skipped fallback for empty scheduled-main.yml.
+        # Fallback queried all 4 conclusive statuses for ci.yml with --event push,
+        # and skipped fallback for empty scheduled-main.yml.
         ci_status_calls = [c[c.index("--status") + 1] for c in calls if "ci.yml" in c and "--status" in c]
         self.assertEqual(ci_status_calls, list(lt.CI_CONCLUSIVE_STATUSES))
+        for c in calls:
+            if "ci.yml" in c or "portable-tests.yml" in c:
+                self.assertIn("--event", c)
+                self.assertEqual(c[c.index("--event") + 1], "push")
+            elif "scheduled-main.yml" in c:
+                self.assertNotIn("--event", c)
         self.assertEqual([c for c in calls if "scheduled-main.yml" in c and "--status" in c], [])
+
+    def test_push_workflows_filter_event_push_and_non_push_cannot_shadow(self):
+        """Push workflows pass `--event push` and strictly require `event == 'push'`, so
+        manual `workflow_dispatch`, `pull_request`, `workflow_call`, or event-less runs can
+        never shadow push runs or falsely supersede a scheduled failure, while
+        `scheduled-main.yml` schedule runs still evaluate normally."""
+        red_push_url = "https://github.com/fn64/fn64/actions/runs/4100"
+        old_sha = "aaaaaaaa" * 5
+        new_sha = "bbbbbbbb" * 5
+
+        # 1. Newer green `workflow_dispatch` / `pull_request` on push workflow MUST NOT
+        # shadow an older red `push` run (tested BOTH with gh-side --event filtering AND
+        # with gh-side filtering disabled to prove Python defense-in-depth!).
+        for enforce_gh_flag in (True, False):
+            with self.subTest(case="green_dispatch_cannot_shadow_red_push", enforce_gh_flag=enforce_gh_flag):
+                runner, calls = fake_runner_from_fixtures(
+                    {
+                        "scheduled-main.yml": [
+                            make_run(4000, "Scheduled main CI", conclusion="success",
+                                     head_sha=old_sha, created_at="2027-01-01T09:17:00Z", event="schedule"),
+                        ],
+                        "ci.yml": [
+                            make_run(4102, "CI", conclusion="success", head_sha=new_sha,
+                                     created_at="2027-01-01T11:30:00Z", event="workflow_dispatch"),
+                            make_run(4101, "CI", conclusion="success", head_sha=new_sha,
+                                     created_at="2027-01-01T11:15:00Z", event="pull_request"),
+                            make_run(4100, "CI", conclusion="failure", head_sha=new_sha,
+                                     created_at="2027-01-01T11:00:00Z", url=red_push_url, event="push"),
+                        ],
+                        "portable-tests.yml": [
+                            make_run(4200, "Portable tests", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T11:00:00Z", event="push"),
+                        ],
+                    },
+                    {4100: [make_job("cargo nextest (workspace)", "failure")]},
+                    filter_by_event_flag=enforce_gh_flag,
+                )
+                rc, msg = lt.evaluate_main_ci(runner=runner, retry_delay=0)
+                self.assertEqual(rc, lt.CI_EXIT_RED, msg)
+                self.assertIn(red_push_url, msg)
+                self.assertIn("cargo nextest (workspace)", msg)
+                list_calls = {c[c.index("--workflow") + 1]: c for c in calls if c[1:3] == ["run", "list"]}
+                self.assertEqual(list_calls["ci.yml"][list_calls["ci.yml"].index("--event") + 1], "push")
+                self.assertEqual(
+                    list_calls["portable-tests.yml"][list_calls["portable-tests.yml"].index("--event") + 1],
+                    "push",
+                )
+                self.assertNotIn("--event", list_calls["scheduled-main.yml"])
+
+        # 2. Converse: newer RED `workflow_dispatch` / `pull_request` on push workflow MUST NOT
+        # shadow a GREEN `push` run.
+        for enforce_gh_flag in (True, False):
+            with self.subTest(case="red_dispatch_cannot_shadow_green_push", enforce_gh_flag=enforce_gh_flag):
+                runner, _ = fake_runner_from_fixtures(
+                    {
+                        "scheduled-main.yml": [
+                            make_run(4300, "Scheduled main CI", conclusion="success",
+                                     head_sha=old_sha, created_at="2027-01-01T09:17:00Z", event="schedule"),
+                        ],
+                        "ci.yml": [
+                            make_run(4302, "CI", conclusion="failure", head_sha=new_sha,
+                                     created_at="2027-01-01T11:30:00Z", event="workflow_dispatch"),
+                            make_run(4301, "CI", conclusion="success", head_sha=new_sha,
+                                     created_at="2027-01-01T11:00:00Z", event="push"),
+                        ],
+                        "portable-tests.yml": [
+                            make_run(4312, "Portable tests", conclusion="failure", head_sha=new_sha,
+                                     created_at="2027-01-01T11:30:00Z", event="pull_request"),
+                            make_run(4311, "Portable tests", conclusion="success", head_sha=new_sha,
+                                     created_at="2027-01-01T11:00:00Z", event="push"),
+                        ],
+                    },
+                    filter_by_event_flag=enforce_gh_flag,
+                )
+                rc, msg = lt.evaluate_main_ci(runner=runner, retry_delay=0)
+                self.assertEqual(rc, lt.CI_EXIT_OK, msg)
+                self.assertIn("ci.yml: success @ bbbbbbbb", msg)
+                self.assertIn("portable-tests.yml: success @ bbbbbbbb", msg)
+
+        # 3. Non-push green runs on push workflows MUST NOT supersede an older-SHA red
+        # `scheduled-main.yml` run.
+        for bad_event in ("workflow_dispatch", "pull_request", "workflow_call", ""):
+            with self.subTest(case="non_push_cannot_supersede_scheduled", event=bad_event):
+                runner, _ = fake_runner_from_fixtures(
+                    {
+                        "scheduled-main.yml": [
+                            make_run(4400, "Scheduled main CI", conclusion="failure",
+                                     head_sha=old_sha, created_at="2027-01-01T09:17:00Z", event="schedule"),
+                        ],
+                        "ci.yml": [
+                            make_run(4410, "CI", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T10:30:00Z", event=bad_event),
+                        ],
+                        "portable-tests.yml": [
+                            make_run(4411, "Portable tests", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T10:30:00Z", event="push"),
+                        ],
+                    },
+                    {
+                        4400: [
+                            make_job("portable / portable render-wgpu 4/5 (ubuntu-latest)", "failure"),
+                            make_job("sanitizers (Miri / TSan / ASan)", "success"),
+                            make_job("report failures", "success"),
+                        ],
+                    },
+                    filter_by_event_flag=False,
+                )
+                rc, msg = lt.evaluate_main_ci(main_head=new_sha, runner=runner, retry_delay=0)
+                self.assertEqual(rc, lt.CI_EXIT_RED, msg)
+
+        # 4. Scheduled runs (`event == "schedule"` and manual `workflow_dispatch`) on
+        # `scheduled-main.yml` still evaluate properly (both red and green).
+        for sched_event in ("schedule", "workflow_dispatch"):
+            with self.subTest(case="scheduled_main_evaluates", event=sched_event):
+                runner_red, _ = fake_runner_from_fixtures(
+                    {
+                        "scheduled-main.yml": [
+                            make_run(4500, "Scheduled main CI", conclusion="failure",
+                                     head_sha=new_sha, created_at="2027-01-01T12:17:00Z", event=sched_event),
+                        ],
+                        "ci.yml": [
+                            make_run(4501, "CI", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T12:00:00Z", event="push"),
+                        ],
+                        "portable-tests.yml": [
+                            make_run(4502, "Portable tests", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T12:00:00Z", event="push"),
+                        ],
+                    },
+                    {4500: [make_job("sanitizers (Miri / TSan / ASan)", "failure")]},
+                )
+                rc_red, msg_red = lt.evaluate_main_ci(main_head=new_sha, runner=runner_red, retry_delay=0)
+                self.assertEqual(rc_red, lt.CI_EXIT_RED, msg_red)
+                self.assertIn("sanitizers (Miri / TSan / ASan)", msg_red)
+
+                runner_ok, _ = fake_runner_from_fixtures(
+                    {
+                        "scheduled-main.yml": [
+                            make_run(4503, "Scheduled main CI", conclusion="success",
+                                     head_sha=new_sha, created_at="2027-01-01T12:17:00Z", event=sched_event),
+                        ],
+                        "ci.yml": [
+                            make_run(4504, "CI", conclusion="failure",
+                                     head_sha=old_sha, created_at="2027-01-01T11:00:00Z", event="push"),
+                        ],
+                        "portable-tests.yml": [
+                            make_run(4505, "Portable tests", conclusion="failure",
+                                     head_sha=old_sha, created_at="2027-01-01T11:00:00Z", event="push"),
+                        ],
+                    },
+                )
+                rc_ok, msg_ok = lt.evaluate_main_ci(main_head=new_sha, runner=runner_ok, retry_delay=0)
+                self.assertEqual(rc_ok, lt.CI_EXIT_OK, msg_ok)
+                self.assertIn("scheduled-main.yml: success @ bbbbbbbb", msg_ok)
 
     def test_newer_green_scheduled_main_supersedes_older_red_push_runs(self):
         """A newer green scheduled-main.yml run supersedes older push ci.yml/portable-tests.yml runs
@@ -701,22 +876,29 @@ class MainCIGateCLIIntegrationTests(unittest.TestCase):
             "    sys.exit(1)\n"
             "if args[:2] == ['run', 'list']:\n"
             "    wf = args[args.index('--workflow') + 1]\n"
+            "    ev_flag = args[args.index('--event') + 1] if '--event' in args else None\n"
+            "    if wf in ('ci.yml', 'portable-tests.yml'):\n"
+            "        assert ev_flag == 'push', f'expected --event push for {wf}, got {args}'\n"
+            "    elif wf == 'scheduled-main.yml':\n"
+            "        assert ev_flag is None, f'unexpected --event for {wf}: {args}'\n"
             "    if mode == 'red' and wf == 'scheduled-main.yml':\n"
             "        print(json.dumps([{'databaseId': 9901, 'workflowName': 'Scheduled main CI', "
             "'headSha': 'deadbeef' * 5, 'status': 'completed', 'conclusion': 'failure', "
-            "'createdAt': '2027-01-01T12:17:00Z', 'url': 'https://github.com/fn64/fn64/actions/runs/9901'}]))\n"
+            "'createdAt': '2027-01-01T12:17:00Z', 'event': 'schedule', "
+            "'url': 'https://github.com/fn64/fn64/actions/runs/9901'}]))\n"
             "    elif mode == 'in_progress_prior_green' and wf == 'scheduled-main.yml':\n"
             "        print(json.dumps([\n"
             "            {'databaseId': 9903, 'workflowName': 'Scheduled main CI', 'headSha': 'bbbbbbbb' * 5, "
-            "'status': 'in_progress', 'conclusion': '', 'createdAt': '2027-01-01T15:17:00Z', "
+            "'status': 'in_progress', 'conclusion': '', 'createdAt': '2027-01-01T15:17:00Z', 'event': 'schedule', "
             "'url': 'https://github.com/fn64/fn64/actions/runs/9903'},\n"
             "            {'databaseId': 9902, 'workflowName': 'Scheduled main CI', 'headSha': 'aaaaaaaa' * 5, "
-            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T12:17:00Z', "
+            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T12:17:00Z', 'event': 'schedule', "
             "'url': 'https://github.com/fn64/fn64/actions/runs/9902'},\n"
             "        ]))\n"
             "    else:\n"
+            "        ev = 'schedule' if wf == 'scheduled-main.yml' else 'push'\n"
             "        print(json.dumps([{'databaseId': 9900, 'workflowName': wf, 'headSha': '8a86d36c' * 5, "
-            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T12:00:00Z', "
+            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T12:00:00Z', 'event': ev, "
             "'url': 'https://github.com/fn64/fn64/actions/runs/9900'}]))\n"
             "    sys.exit(0)\n"
             "if args[:2] == ['run', 'view']:\n"

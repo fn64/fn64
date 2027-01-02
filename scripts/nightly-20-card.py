@@ -680,17 +680,34 @@ def _extract_summary_reports_and_errors(
     errors: list[tuple[str, str, str]] = []
     raw_status = summary.get("status")
     run_status = raw_status if isinstance(raw_status, str) else ""
+    raw_top_failures = summary.get("failures")
+    if raw_top_failures is not None and not isinstance(raw_top_failures, list):
+        errors.append(("__panel__", "corrupt_report", "summary has malformed `failures` field"))
+        top_failures: list[str] = []
+    else:
+        top_failures = [str(x) for x in (raw_top_failures or [])]
 
     if raw_status == "disturbed_host":
         errors.append(("__panel__", "disturbed_host", f"summary status is disturbed_host ({summary.get('host_check')})"))
     elif raw_status != "pass":
-        top_failures = summary.get("failures")
         detail = ""
-        if isinstance(top_failures, list) and top_failures:
-            detail = ": " + "; ".join(str(x) for x in top_failures[:4])
+        if top_failures:
+            detail = ": " + "; ".join(top_failures[:4])
         errors.append(
             ("__panel__", "play_failure", f"summary status is {raw_status!r} (expected 'pass'){detail}")
         )
+    elif top_failures:
+        detail = "; ".join(top_failures[:4])
+        errors.append(
+            (
+                "__panel__",
+                "corrupt_report",
+                f"contradictory summary: status is 'pass' with {len(top_failures)} failure(s): {detail}",
+            )
+        )
+        for msg in top_failures:
+            if msg.strip():
+                errors.append(("__panel__", _classify_failure_kind(msg), f"summary failure: {msg}"))
 
     entries = summary.get("scenes")
     if not isinstance(entries, list):
@@ -719,7 +736,19 @@ def _extract_summary_reports_and_errors(
         else:
             entry_failures = [str(f) for f in (raw_entry_failures or [])]
 
-        if entry_status != "pass" or entry_failures:
+        if entry_status == "pass" and entry_failures:
+            detail = "; ".join(entry_failures[:4])
+            errors.append(
+                (
+                    sid,
+                    "corrupt_report",
+                    f"{sid}: contradictory scene entry: status is 'pass' with {len(entry_failures)} failure(s): {detail}",
+                )
+            )
+            for msg in entry_failures:
+                if msg.strip():
+                    errors.append((sid, _classify_failure_kind(msg), f"{sid}: {msg}"))
+        elif entry_status != "pass":
             if entry_failures:
                 for msg in entry_failures:
                     errors.append((sid, _classify_failure_kind(msg), f"{sid}: {msg}"))
@@ -1371,6 +1400,23 @@ def check_freshness(
                     summary=f"latest nightly-20 run {rid} did not pass (status={latest.get('status')!r}, alerts={latest.get('alert_count')})",
                     measured=latest.get("status"),
                     baseline="pass",
+                )
+            )
+        elif not _is_strict_nonneg_int(latest.get("alert_count")) or latest.get("alert_count", 0) > 0:
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="corrupt_report",
+                    severity="critical",
+                    summary=(
+                        f"latest nightly-20 run {rid} has contradictory status='pass' "
+                        f"with alert_count={latest.get('alert_count')!r}"
+                    ),
+                    measured=latest.get("alert_count"),
+                    baseline=0,
                 )
             )
 

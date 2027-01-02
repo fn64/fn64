@@ -125,6 +125,8 @@ CI_DEFAULT_REPO = "fn64/fn64"
 CI_DEFAULT_WORKFLOWS = ("scheduled-main.yml", "ci.yml", "portable-tests.yml")
 CI_SCHEDULED_WORKFLOW = "scheduled-main.yml"
 CI_PUSH_WORKFLOWS = frozenset({"ci.yml", "portable-tests.yml"})
+CI_SCHEDULED_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+CI_RUN_JSON_FIELDS = "databaseId,workflowName,headSha,status,conclusion,createdAt,url,event"
 CI_CONCLUSIVE_STATUSES = ("success", "failure", "timed_out", "startup_failure")
 CI_DEFAULT_BRANCH = "main"
 CI_RUN_LIMIT = 30
@@ -232,12 +234,37 @@ def _run_sort_key(run):
     return (str(run.get("createdAt") or ""), int(run.get("databaseId") or 0))
 
 
-def latest_completed_run(runs):
+def _workflow_event_policy(wf):
+    """Return `(gh_event_flag_or_None, allowed_events_or_None)` for workflow `wf`.
+
+    Push-triggered workflows (`ci.yml`, `portable-tests.yml`) are queried with
+    `--event push` AND filtered to `event == "push"` so manual `workflow_dispatch`,
+    `pull_request`, or `workflow_call` runs can never shadow or mislead push CI.
+    `scheduled-main.yml` keeps `schedule` (and manual maintainer `workflow_dispatch`).
+    """
+    name = Path(str(wf)).name
+    if name in CI_PUSH_WORKFLOWS:
+        return "push", frozenset({"push"})
+    if name == CI_SCHEDULED_WORKFLOW:
+        return None, CI_SCHEDULED_EVENTS
+    return None, None
+
+
+def _filter_runs_by_event(runs, allowed_events):
+    if allowed_events is None:
+        return list(runs)
+    return [r for r in runs if (r.get("event") or "").lower() in allowed_events]
+
+
+def latest_completed_run(runs, *, allowed_events=None):
     """From GitHub Actions run records, pick the newest completed non-cancelled run.
 
+    When `allowed_events` is provided, runs whose `event` is not in `allowed_events`
+    are ignored so non-push runs never shadow push runs.
     Returns (selected_run_or_None, in_progress_count, cancelled_newer_count).
     """
-    ordered = sorted(runs, key=_run_sort_key, reverse=True)
+    eligible = _filter_runs_by_event(runs, allowed_events)
+    ordered = sorted(eligible, key=_run_sort_key, reverse=True)
     in_progress = sum(1 for r in ordered if (r.get("status") or "").lower() != "completed")
     selected = None
     cancelled_newer = 0
@@ -254,17 +281,19 @@ def latest_completed_run(runs):
     return selected, in_progress, cancelled_newer
 
 
-def _fetch_buried_conclusive_run(repo, branch, wf, *, timeout, retries, retry_delay, runner):
+def _fetch_buried_conclusive_run(
+    repo, branch, wf, *, event=None, allowed_events=None, timeout, retries, retry_delay, runner
+):
     """When the initial run window holds only cancelled/in-progress runs, query each conclusive
     status with --limit 1 and return the newest conclusive run (or None)."""
     candidates = []
     for status in CI_CONCLUSIVE_STATUSES:
+        args = ["run", "list", "--repo", repo, "--branch", branch, "--workflow", wf]
+        if event:
+            args.extend(["--event", event])
+        args.extend(["--status", status, "--limit", "1", "--json", CI_RUN_JSON_FIELDS])
         found = run_gh_json(
-            [
-                "run", "list", "--repo", repo, "--branch", branch, "--workflow", wf,
-                "--status", status, "--limit", "1",
-                "--json", "databaseId,workflowName,headSha,status,conclusion,createdAt,url",
-            ],
+            args,
             timeout=timeout,
             retries=retries,
             retry_delay=retry_delay,
@@ -272,7 +301,7 @@ def _fetch_buried_conclusive_run(repo, branch, wf, *, timeout, retries, retry_de
         )
         if not isinstance(found, list):
             raise CIGateError("parse", f"expected list of runs for {wf} ({status}), got {type(found).__name__}")
-        for r in found:
+        for r in _filter_runs_by_event(found, allowed_events):
             if (r.get("status") or "").lower() == "completed" and (r.get("conclusion") or "").lower() not in CI_IGNORE_CONCLUSIONS:
                 candidates.append(r)
     return max(candidates, key=_run_sort_key) if candidates else None
@@ -386,13 +415,14 @@ def evaluate_main_ci(
     fetched = {}
 
     for wf in wf_list:
+        event_flag, allowed_events = _workflow_event_policy(wf)
         try:
+            list_args = ["run", "list", "--repo", repo, "--branch", branch, "--workflow", wf]
+            if event_flag:
+                list_args.extend(["--event", event_flag])
+            list_args.extend(["--limit", str(limit), "--json", CI_RUN_JSON_FIELDS])
             runs = run_gh_json(
-                [
-                    "run", "list", "--repo", repo, "--branch", branch, "--workflow", wf,
-                    "--limit", str(limit),
-                    "--json", "databaseId,workflowName,headSha,status,conclusion,createdAt,url",
-                ],
+                list_args,
                 timeout=timeout,
                 retries=retries,
                 retry_delay=retry_delay,
@@ -400,10 +430,11 @@ def evaluate_main_ci(
             )
             if not isinstance(runs, list):
                 raise CIGateError("parse", f"expected list of runs for {wf}, got {type(runs).__name__}")
-            selected, in_progress, _cancelled = latest_completed_run(runs)
+            selected, in_progress, _cancelled = latest_completed_run(runs, allowed_events=allowed_events)
             if selected is None and runs:
                 selected = _fetch_buried_conclusive_run(
                     repo, branch, wf,
+                    event=event_flag, allowed_events=allowed_events,
                     timeout=timeout, retries=retries, retry_delay=retry_delay, runner=runner,
                 )
         except CIGateError as err:

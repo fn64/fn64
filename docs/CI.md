@@ -46,13 +46,15 @@ run never closes it. `scripts/ci-main-status.sh` lists the workflow with the oth
 `desktop-platforms` is skipped on GitHub unless a `workflow_call` caller passes `run_macos: true` (while no
 `fn64-studio` self-hosted runner is registered; Studio already runs those steps locally on every landing via
 `local-gate.sh` and `main-watch.py`). Before gating or enqueueing, `scripts/land.sh` runs
-`scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml`: a newer green
-`scheduled-main.yml` run supersedes older push-triggered runs, and symmetrically an older-SHA `scheduled-main.yml`
-failure whose `sanitizers` job explicitly succeeded and whose failed jobs were strictly `conclusion == failure`
-push-covered `ci / ...` or `portable / ...` jobs (never missing/cancelled/skipped/failed `sanitizers`, timeouts,
-startup failures, unreadable job lists, or failures on current `origin/main` HEAD) is superseded once both push
-`ci.yml` and `portable-tests.yml` are green on a strictly newer descendant commit (verified via git ancestry when
-commits are locally present). Standing landings still fail
+`scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml` (push
+workflows are queried with `--event push` and strictly filtered to `event == "push"` so manual dispatches
+or PR runs cannot shadow push CI, while `scheduled-main.yml` keeps `schedule` and manual dispatches): a
+newer green `scheduled-main.yml` run supersedes older push-triggered runs, and symmetrically an older-SHA
+`scheduled-main.yml` failure whose `sanitizers` job explicitly succeeded and whose failed jobs were strictly
+`conclusion == failure` push-covered `ci / ...` or `portable / ...` jobs (never missing/cancelled/skipped/failed
+`sanitizers`, timeouts, startup failures, unreadable job lists, or failures on current `origin/main` HEAD) is
+superseded once both push `ci.yml` and `portable-tests.yml` are green on a strictly newer descendant commit
+(verified via git ancestry when commits are locally present). Standing landings still fail
 closed on genuine red CI or `gh` query errors, and CI-recovery commits override explicitly with `--allow-red-ci`
 or `FN64_ALLOW_RED_CI=1`.
 
