@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -188,13 +189,7 @@ class ShellCoverageTests(unittest.TestCase):
         """FN64-623: Every cross-package #[path] / include! / include_str! / include_bytes!
         consumer in the workspace is seeded in pipeline-affected.py (0 omitted across all sites),
         plus syntax-aware fixtures covering raw strings, block comments, inline mods, and fail-closed."""
-        meta = json.loads(
-            subprocess.check_output(
-                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                cwd=ROOT,
-                text=True,
-            )
-        )
+        meta = manifest_metadata()
         crate_dirs, deps = pa_mod.workspace_graph(meta)
         _, build_deps = pa_mod.workspace_graph(meta, include_dev=False)
         rules = json.loads((ROOT / ".github" / "ci" / "affected-rules.json").read_text())
@@ -325,14 +320,49 @@ class ShellCoverageTests(unittest.TestCase):
                 self.assertEqual(gl.light_jobs(), expected)
 
 
+def manifest_metadata(root: Path = ROOT) -> dict:
+    """The fields used by gate-light, without running Cargo inside the no-build gate."""
+    shared = tomllib.loads((root / "Cargo.toml").read_text())["workspace"].get("dependencies", {})
+    packages = []
+    for directory, name in pa_mod.workspace_graph_from_manifests(root)[0].items():
+        path = root / directory / "Cargo.toml"
+        manifest = tomllib.loads(path.read_text())
+        features = manifest.get("features", {})
+        explicit = {edge for edges in features.values() for edge in edges}
+        deps = []
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for section, kind in (("dependencies", "normal"), ("build-dependencies", "build"),
+                                  ("dev-dependencies", "dev")):
+                for alias, value in table.get(section, {}).items():
+                    spec = value if isinstance(value, dict) else {}
+                    base = shared.get(alias) if spec.get("workspace") else None
+                    if isinstance(base, dict):
+                        extra = base.get("features", []) + spec.get("features", [])
+                        spec = {**base, **spec, "features": extra}
+                    if spec.get("optional") and f"dep:{alias}" not in explicit:
+                        features.setdefault(alias, [f"dep:{alias}"])
+                    deps.append({"name": spec.get("package", alias), "kind": kind,
+                                 "rename": alias if "package" in spec else None, "path": spec.get("path"),
+                                 "features": spec.get("features", []), "optional": spec.get("optional", False),
+                                 "uses_default_features": spec.get("default-features", True)})
+        packages.append({"name": name, "manifest_path": str(path), "features": features, "dependencies": deps})
+    return {"packages": packages}
+
+
+def offline_metadata(root: Path):
+    """Keep plan construction and Git plumbing live while replacing only Cargo metadata."""
+    run = subprocess.run
+
+    def fixture_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["cargo", "metadata"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(manifest_metadata(root)))
+        return run(cmd, *args, **kwargs)
+
+    return mock.patch.object(subprocess, "run", side_effect=fixture_run)
+
+
 def load_real_workspace_graph():
-    meta = json.loads(
-        subprocess.check_output(
-            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-            cwd=ROOT,
-            text=True,
-        )
-    )
+    meta = manifest_metadata()
     crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph = gl.workspace_graph_from_metadata(meta, root=ROOT)
     manifests = gl.inspect_standalone_manifests(crate_dirs, root=ROOT)
     return crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph, manifests
@@ -458,9 +488,9 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         )
 
     def test_ui_only_change_sound_dep_closure_and_skips(self):
-        """UI change affects fn64-ui + fn64-shell (nb) and fn64-abi (dev).
-        - Runs always-on workspace checks + fn64-ui/fn64-shell/fn64-abi affected targets
-          (including fn64-shell feature lanes per B3, fn64-abi --all-targets per B4,
+        """UI change affects fn64-ui + fn64-shell (nb) and fn64-render-conformance (dev).
+        - Runs always-on workspace checks + fn64-ui/fn64-shell/fn64-render-conformance affected targets
+          (including fn64-shell feature lanes per B3, fn64-render-conformance --all-targets per B4,
           and non-unified standalone passes per B5).
         - Deduplicates the exact duplicate `-p fn64-ui` lane pass after desktop ran it.
         - Skips untouched suites (tools/stage-d, hardware-suite, cpu-runtime, render-wgpu,
@@ -469,7 +499,7 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertFalse(plan["exhaustive"])
         self.assertEqual(plan["seeds"], ["fn64-ui"])
         self.assertEqual(plan["affected_nb"], ["fn64-shell", "fn64-ui"])
-        self.assertEqual(plan["affected_dev"], ["fn64-abi"])
+        self.assertEqual(plan["affected_dev"], ["fn64-render-conformance"])
 
         sim = simulate_full_gate(plan, self.nonlight, self.light, self.lane_cmds)
         ran_ci_cmds = [c for _, c, _ in sim["ran_ci"]]
@@ -503,11 +533,11 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertTrue(any("wasm-extensions" in c for c in ran_lane_cmds))
         self.assertTrue(any("field-costs" in c for c in ran_lane_cmds))
 
-        # B4: fn64-abi dev-depends on fn64-ui -> ABI --all-targets clippy & cargo hack MUST run
-        self.assertTrue(any("clippy -p fn64-abi --all-targets --features recomp-rs" in c for c in ran_ci_cmds))
-        self.assertTrue(any("clippy -p fn64-abi --all-targets --features dynamic-mapped-runtime" in c for c in ran_ci_cmds))
+        # B4: UI changes reach conformance through a dev edge, leaving ABI-only commands out.
+        self.assertFalse(any("clippy -p fn64-abi" in c for c in ran_ci_cmds))
+        self.assertTrue(any("fn64-render-conformance --test abi_render" in c for c in ran_lane_cmds))
         hack_cmds = [c for c in ran_lane_cmds if c.startswith("cargo hack ")]
-        self.assertTrue(any("-p fn64-abi " in c for c in hack_cmds), hack_cmds)
+        self.assertTrue(any("-p fn64-render-conformance " in c for c in hack_cmds), hack_cmds)
         self.assertTrue(any("-p fn64-shell -p fn64-ui" in c for c in hack_cmds), hack_cmds)
         self.assertFalse(any("--workspace" in c for c in hack_cmds), hack_cmds)
         self.assertFalse(any("fn64-cpu-runtime" in c for c in hack_cmds), hack_cmds)
@@ -737,7 +767,7 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         (repo / "scripts" / "helper.sh").write_text("#!/bin/sh\necho hi\n")
         self.git(repo, "add", ".")
         self.git(repo, "commit", "-qm", "base")
-        self.git(repo, "push", "-q", "origin", "main")
+        self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         (repo / "scripts" / "helper.sh").write_text("#!/bin/sh\necho hi2\n")
 
         real_run = subprocess.run
@@ -747,7 +777,7 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: simulated grep failure")
             return real_run(cmd, *a, **kw)
 
-        with mock.patch.object(gl.subprocess, "run", side_effect=fail_grep):
+        with mock.patch.object(gl.subprocess, "run", side_effect=fail_grep), offline_metadata(repo):
             plan = gl.compute_full_plan(base=None, root=repo)
         self.assertTrue(plan["exhaustive"], plan)
         self.assertIn("git grep failed (128)", plan["reason"])
@@ -765,9 +795,10 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         (repo / "docs" / "a.md").write_text("a\n")
         self.git(repo, "add", ".")
         self.git(repo, "commit", "-qm", "base")
-        self.git(repo, "push", "-q", "origin", "main")
+        self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 
-        clean_plan = gl.compute_full_plan(base=None, root=repo)
+        with offline_metadata(repo):
+            clean_plan = gl.compute_full_plan(base=None, root=repo)
         self.assertTrue(clean_plan["exhaustive"])
 
         (repo / "crates" / "a" / "src" / "lib.rs").write_text("pub fn f() -> u32 { 1 }\n")
@@ -778,7 +809,8 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         self.git(repo, "add", "docs/staged.md")
         (repo / "docs" / "untracked.md").write_text("u\n")
 
-        plan = gl.compute_full_plan(base=None, root=repo)
+        with offline_metadata(repo):
+            plan = gl.compute_full_plan(base=None, root=repo)
         self.assertFalse(plan["exhaustive"], plan)
         self.assertEqual(
             plan["changed_files"],
@@ -1066,14 +1098,9 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
     def setUpClass(cls):
         for k in GATE_ENV_KEYS:
             os.environ.pop(k, None)
-        meta = json.loads(
-            subprocess.check_output(
-                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                cwd=ROOT,
-                text=True,
-            )
-        )
+        meta = manifest_metadata()
         cls.crate_dirs, cls.deps = pa_mod.workspace_graph(meta)
+        cls.consumers = pa_mod.cross_package_source_consumers(cls.crate_dirs)
         _, cls.build_deps = pa_mod.workspace_graph(meta, include_dev=False)
         cls.rules = json.loads((ROOT / ".github" / "ci" / "affected-rules.json").read_text())
         cls.full_only = pa_mod.full_only_test_crates(json.loads((ROOT / ".github" / "ci" / "feature-lanes.json").read_text()))
@@ -1096,7 +1123,8 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
 
     def make_real_plan(self, files: list[str]) -> dict:
         return pa_mod.make_plan(files, self.rules, self.crate_dirs, self.deps,
-                                full_only=self.full_only, build_deps=self.build_deps)
+                                full_only=self.full_only, build_deps=self.build_deps,
+                                source_consumers=self.consumers)
 
     def selected(self, pl):
         commands = self.nonlight + [("light", c) for c in self.light] + self.lanes
@@ -1104,10 +1132,19 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
 
     def test_renderer_keeps_policy_and_real_consumers(self):
         path = "crates/fn64-render-wgpu/src/lib.rs"
-        with mock.patch.object(pa_mod, "changed_files", return_value=[path]):
+        with mock.patch.object(pa_mod, "changed_files", return_value=[path]), offline_metadata(ROOT):
             pl = pa_mod.plan("HEAD", False)
+        self.assertEqual(pl["crates"], [
+            "fn64-render-conformance", "fn64-render-wgpu", "fn64-rt64-characterization",
+            "fn64-session", "fn64-shell",
+        ])
         self.assertEqual(pl["mode"], "affected")
         ran = self.selected(pl)
+        render_tests = [c for c in ran if "fn64-render-conformance --test abi_render" in c]
+        self.assertTrue(any("--features" not in c for c in render_tests), render_tests)
+        self.assertTrue(any("dynamic-mapped-runtime,issue-clock-test" in c for c in render_tests), render_tests)
+        self.assertTrue(all("--test determinism_gate --test session_teardown" in c for c in render_tests))
+        self.assertTrue(any("field-costs" in c and "fn64-render-conformance" in c for c in ran))
         for lint in ("lint-docs", "lint-unsafe-safety", "lint-guest-panics", "lint-hot-path-env",
                      "lint-per-rom", "lint-clean-room-names", "knob-registry", "check-save-format"):
             self.assertIn(f"python3 scripts/{lint}.py", ran)
@@ -1147,7 +1184,8 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
             ran = self.selected(self.make_real_plan([f"crates/{crate}/src/lib.rs"]))
             self.assertTrue(any("wasm-extensions" in c for c in ran), crate)
         ui = self.make_real_plan(["crates/fn64-ui/src/lib.rs"])
-        self.assertIn("fn64-abi", ui["crates"])  # ABI uses UI only in tests
+        self.assertIn("fn64-render-conformance", ui["crates"])
+        self.assertNotIn("fn64-abi", ui["crates"])
         self.assertNotIn("tools/stage-d/Cargo.toml", ui["needed"])
         self.assertIn("crates/fn64-shell/play/Cargo.toml", ui["needed"])
         leaf = self.selected(self.make_real_plan(["crates/fn64-certification/src/lib.rs"]))

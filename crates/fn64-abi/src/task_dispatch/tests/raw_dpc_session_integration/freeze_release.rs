@@ -175,31 +175,26 @@ fn check_release(earlier_picture: bool, audio_before_clear: bool) {
     teardown();
 }
 
-#[test]
-fn clear_freeze_after_the_task_ended_raises_dp() {
+pub fn clear_freeze_after_the_task_ended_raises_dp() {
     check_release(false, false);
 }
 
-#[test]
-fn clear_freeze_after_an_audio_task_raises_dp() {
+pub fn clear_freeze_after_an_audio_task_raises_dp() {
     check_release(false, true);
 }
 
-#[test]
-fn clear_freeze_after_an_earlier_picture_raises_dp() {
+pub fn clear_freeze_after_an_earlier_picture_raises_dp() {
     check_release(true, false);
 }
 
-#[test]
-fn clear_freeze_after_an_earlier_picture_and_an_audio_task_raises_dp() {
+pub fn clear_freeze_after_an_earlier_picture_and_an_audio_task_raises_dp() {
     check_release(true, true);
 }
 
 /// The #1026 stall. The first list ends inside a TextureRectangle, so its
 /// release parks the half command. The second list starts at the ring's base
 /// again and ends below that half, as the stalled game's did.
-#[test]
-fn a_parked_command_does_not_hold_back_the_next_rsp_list() {
+pub fn a_parked_command_does_not_hold_back_the_next_rsp_list() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_threaded_session_backend(rdram.len());
@@ -269,8 +264,7 @@ fn draw_in_parts(words: &[u32], ends: &[usize]) -> Vec<u8> {
 ///
 /// LoadBlock changes the size of the tile it loads through, so the list sends
 /// the size again before it draws with that tile.
-#[test]
-fn a_list_cut_anywhere_draws_the_same_picture() {
+pub fn a_list_cut_anywhere_draws_the_same_picture() {
     let mut words = fill_load_and_copy_texrect_words();
     let after_load = words.len() - 8;
     words.splice(
@@ -286,8 +280,7 @@ fn a_list_cut_anywhere_draws_the_same_picture() {
 }
 
 /// The commands before a cut one run when they are exposed, FullSync included.
-#[test]
-fn commands_before_a_cut_one_run_at_once() {
+pub fn commands_before_a_cut_one_run_at_once() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -397,8 +390,7 @@ fn resume_rectangle(rdram: &mut [u8], bus: Bus, setup: &[u32], frozen: bool, ove
 
 /// The bytes exposed by an END are fetched then. What the guest writes over
 /// them before the next END is not part of the command.
-#[test]
-fn a_resumed_command_keeps_the_bytes_it_was_exposed_with() {
+pub fn a_resumed_command_keeps_the_bytes_it_was_exposed_with() {
     let mut setup = fill_load_and_copy_texrect_words();
     let after_load = setup.len() - 8;
     setup.splice(
@@ -503,8 +495,7 @@ impl fn64_render::RawDpcBackend for CommandLog {
 
 impl fn64_render::SettingsSink for CommandLog {}
 
-#[test]
-fn a_resumed_command_keeps_its_bytes_on_the_route_without_a_session() {
+pub fn a_resumed_command_keeps_its_bytes_on_the_route_without_a_session() {
     for bus in [Bus::Rdram, Bus::Xbus] {
         for frozen in [false, true] {
             crate::load_rom(Vec::new());
@@ -547,8 +538,7 @@ fn park_then_freeze(rdram: &mut [u8]) {
 
 /// A CPU START waits for its END. A freeze release between the two neither
 /// uses it up nor fetches the half command it replaced.
-#[test]
-fn a_release_between_start_and_end_keeps_the_new_start() {
+pub fn a_release_between_start_and_end_keeps_the_new_start() {
     const NEW_LIST: u32 = 0x400;
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
@@ -575,8 +565,7 @@ fn a_release_between_start_and_end_keeps_the_new_start() {
 
 /// A new RSP list with no commands leaves nothing to clear the busy bits of
 /// the half command it replaced.
-#[test]
-fn an_empty_rsp_list_after_a_parked_command_leaves_the_dp_idle() {
+pub fn an_empty_rsp_list_after_a_parked_command_leaves_the_dp_idle() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -609,8 +598,7 @@ enum BusChange {
 /// The rest of a parked command was accepted on the old bus. A release that
 /// also changes the bus finishes it from there, and the new bus serves the
 /// START that waits for its END.
-#[test]
-fn a_bus_change_at_the_release_leaves_the_parked_command_on_its_own_bus() {
+pub fn a_bus_change_at_the_release_leaves_the_parked_command_on_its_own_bus() {
     const NEW_LIST: u32 = 0x400;
     for (old_bus, new_bus, change_bus) in [
         (Bus::Rdram, Bus::Xbus, SET_XBUS),
@@ -705,8 +693,7 @@ fn paced_program(cut: u32, end: u32, continuation: u32) -> [u32; 15] {
     ]
 }
 
-#[test]
-fn paced_rsp_cut_inside_texrect_matches_uninterrupted_draw() {
+pub fn paced_rsp_cut_inside_texrect_matches_uninterrupted_draw() {
     let mut words = fill_load_and_copy_texrect_words();
     let after_load = words.len() - 8;
     words.splice(
@@ -753,8 +740,7 @@ fn paced_rsp_cut_inside_texrect_matches_uninterrupted_draw() {
     }
 }
 
-#[test]
-fn paced_rsp_cut_cannot_join_a_truncated_task_to_the_next_kick() {
+pub fn paced_rsp_cut_cannot_join_a_truncated_task_to_the_next_kick() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -782,8 +768,7 @@ fn paced_rsp_cut_cannot_join_a_truncated_task_to_the_next_kick() {
     crate::teardown_and_reset_session();
 }
 
-#[test]
-fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
+pub fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
     use super::audio_priority_join::{
         register_gated_threaded_backend, start_gated_batch, wait_for_batch_body,
     };
@@ -820,13 +805,13 @@ fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
 
 pub(super) fn register_threaded_session_backend_for_fills(rdram_len: usize) {
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = backend.create(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
         height: FILL_TARGET_HEIGHT,
         tv_type: fn64_runtime::TvType::default(),
     });
-    set_threaded_render_backend(Box::new(backend), rdram_len);
+    set_threaded_render_backend(backend.into_backend(), rdram_len);
     set_raw_dpc_session(session);
 }
 
@@ -851,8 +836,7 @@ fn multi_run_rdram_program(runs: &[(u32, u32)]) -> Vec<u32> {
 /// textured rectangle, a partial-width aliased overwrite, and a final FullSync
 /// must match the uninterrupted single-list picture bit-for-bit and raise DP
 /// exactly once at retirement.
-#[test]
-fn multi_member_coalesced_batch_preserves_overwrite_alias_and_full_sync_order() {
+pub fn multi_member_coalesced_batch_preserves_overwrite_alias_and_full_sync_order() {
     let member0 = whole_target_fill_words();
     let mut member1 = fill_load_and_copy_texrect_words();
     let after_load = member1.len() - 8;
@@ -905,8 +889,7 @@ fn multi_member_coalesced_batch_preserves_overwrite_alias_and_full_sync_order() 
 
 /// A multi-member coalesced batch followed by FREEZE/release and a split
 /// TextureRectangle keeps exact framebuffer contents and DP interrupt ordering.
-#[test]
-fn multi_member_batch_followed_by_freeze_release_and_split_texrect_stays_coherent() {
+pub fn multi_member_batch_followed_by_freeze_release_and_split_texrect_stays_coherent() {
     let mut setup_and_texrect = fill_load_and_copy_texrect_words();
     let after_load = setup_and_texrect.len() - 8;
     setup_and_texrect.splice(

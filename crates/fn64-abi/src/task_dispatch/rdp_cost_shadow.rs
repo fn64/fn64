@@ -257,7 +257,7 @@ fn row(session: u32, ordinal: u64, task: &Task, join: Option<Join>) -> String {
 enum Sink {
     /// The one file every session of this process writes to.
     File(&'static Mutex<File>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "render-test-support"))]
     Memory(std::rc::Rc<RefCell<String>>),
 }
 
@@ -269,7 +269,7 @@ impl Sink {
                 .expect("FN64_RDP_COST_SHADOW file lock poisoned")
                 .write_all(text.as_bytes())
                 .unwrap_or_else(|error| panic!("writing FN64_RDP_COST_SHADOW: {error}")),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "render-test-support"))]
             Self::Memory(kept) => kept.borrow_mut().push_str(text),
         }
     }
@@ -456,7 +456,7 @@ pub(crate) fn end_session() {
 }
 
 /// Arm this thread's shadow in memory and return what it writes.
-#[cfg(test)]
+#[cfg(any(test, feature = "render-test-support"))]
 pub(crate) fn arm_in_memory() -> std::rc::Rc<RefCell<String>> {
     let kept = std::rc::Rc::new(RefCell::new(String::new()));
     let sink = Sink::Memory(std::rc::Rc::clone(&kept));
@@ -464,5 +464,6 @@ pub(crate) fn arm_in_memory() -> std::rc::Rc<RefCell<String>> {
     kept
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "render-test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub(crate) mod tests;

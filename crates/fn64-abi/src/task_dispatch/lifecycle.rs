@@ -427,7 +427,7 @@ impl ThreadedRenderBackend {
             return None;
         }
         let completion = if wait {
-            #[cfg(test)]
+            #[cfg(feature = "render-test-support")]
             run_before_blocking_render_join_hook();
             match self.completion_rx.recv() {
                 Ok(completion) => completion,
@@ -486,7 +486,7 @@ impl ThreadedRenderBackend {
         if !self.in_flight {
             return;
         }
-        #[cfg(test)]
+        #[cfg(feature = "render-test-support")]
         run_before_blocking_render_join_hook();
         self.in_flight = false;
         self.completion_ready
@@ -538,7 +538,7 @@ fn set_render_worker_qos_user_initiated() {
     );
 }
 
-#[cfg(test)]
+#[cfg(feature = "render-test-support")]
 thread_local! {
     static BEFORE_BLOCKING_RENDER_JOIN: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
@@ -548,9 +548,10 @@ thread_local! {
 /// committed to waiting, immediately before its `recv`. Tests use it to
 /// release a gated worker only after the emulation thread reached the join,
 /// forcing the "worker unfinished at the join" interleaving.
-#[cfg(test)]
+#[cfg(feature = "render-test-support")]
 pub(crate) fn set_before_blocking_render_join_hook(hook: impl FnOnce() + 'static) {
     BEFORE_BLOCKING_RENDER_JOIN.with(|cell| {
+        // host-invariant: each test arms only one release hook per worker join.
         assert!(
             cell.replace(Some(Box::new(hook))).is_none(),
             "a blocking-join hook is already installed"
@@ -560,12 +561,12 @@ pub(crate) fn set_before_blocking_render_join_hook(hook: impl FnOnce() + 'static
 
 /// Remove an installed hook that no join consumed. Returns whether one was
 /// installed.
-#[cfg(test)]
+#[cfg(feature = "render-test-support")]
 pub(crate) fn clear_before_blocking_render_join_hook() -> bool {
     BEFORE_BLOCKING_RENDER_JOIN.with(|cell| cell.borrow_mut().take().is_some())
 }
 
-#[cfg(test)]
+#[cfg(feature = "render-test-support")]
 fn run_before_blocking_render_join_hook() {
     // `try_with`: a backend dropped during thread-local destruction joins
     // its in-flight worker after this slot may already be gone.
@@ -3411,7 +3412,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
     VI_JOIN_SKIPS.with(|cell| cell.set(0));
     VI_CONCURRENT_PRESENTS.with(|cell| cell.set(0));
 
-    #[cfg(test)]
+    #[cfg(feature = "render-test-support")]
     {
         let _ = clear_before_blocking_render_join_hook();
     }

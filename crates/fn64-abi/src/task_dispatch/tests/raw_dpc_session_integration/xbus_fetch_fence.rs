@@ -29,7 +29,7 @@ use super::audio_priority_join::{
 };
 use super::*;
 
-mod graphics_pi;
+pub mod graphics_pi;
 
 const MEMBER0: (u32, u32) = (0x100, 0x120);
 const MEMBER1: (u32, u32) = (0x200, 0x228);
@@ -395,8 +395,7 @@ fn assert_fetch_state_is_self_consistent(dpc: GuestDpc) {
     }
 }
 
-#[test]
-fn handoff_ends_the_fetch_and_keeps_the_command_busy_until_the_deadline() {
+pub fn handoff_ends_the_fetch_and_keeps_the_command_busy_until_the_deadline() {
     if xbus_batch_requested() {
         assert_batched_fetch();
     } else {
@@ -447,8 +446,7 @@ fn assert_batched_fetch() {
 /// Guest overwrites of both members' DMEM command words and of the RDRAM
 /// texture source, made after handoff and before retirement, cannot reach the
 /// worker's owned inputs.
-#[test]
-fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
+pub fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
     if xbus_batch_requested() {
         assert_batched_overwrites();
     } else {
@@ -482,8 +480,7 @@ fn assert_batched_overwrites() {
 /// handoff, 40,000 cycles later, or only after the emulation thread has begun
 /// blocking on it.** An early worker never retires before `deadline - 1`.
 /// Host speed changes only how long the deadline join waits.
-#[test]
-fn dp_retires_at_the_workload_deadline_however_late_the_worker_finishes() {
+pub fn dp_retires_at_the_workload_deadline_however_late_the_worker_finishes() {
     if xbus_batch_requested() {
         assert_batched_deadline();
     } else {
@@ -536,8 +533,7 @@ fn assert_batched_deadline() {
 /// A later graphics task joins the outstanding batch and pulls its retirement
 /// in to the next cycle, ahead of its workload deadline, so the new task's
 /// handoff queues behind it.
-#[test]
-fn a_later_graphics_task_pulls_the_retirement_to_the_next_cycle() {
+pub fn a_later_graphics_task_pulls_the_retirement_to_the_next_cycle() {
     if xbus_batch_requested() {
         assert_batched_later_graphics();
     } else {
@@ -799,8 +795,7 @@ fn rdp_wins_inside_rect(before_join: &[u8]) -> Vec<u8> {
     expected
 }
 
-#[test]
-fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline() {
+pub fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline() {
     let stores = overlap_stores();
     for class in [
         OverlapClass::Disjoint,
@@ -914,8 +909,7 @@ fn assert_batched_stores(stores: &[GuestStore]) {
 }
 
 #[cfg(feature = "recomp-rs")]
-#[test]
-fn cpu_rdram_store_into_parked_xbus_target_flushes_before_store_and_survives_retirement() {
+pub fn cpu_rdram_store_into_parked_xbus_target_flushes_before_store_and_survives_retirement() {
     if !xbus_batch_requested() {
         return;
     }
@@ -995,8 +989,7 @@ fn cpu_rdram_store_into_parked_xbus_target_flushes_before_store_and_survives_ret
 }
 
 #[cfg(feature = "recomp-rs")]
-#[test]
-fn cpu_rdram_store_into_later_overlapping_member_flushes_wire_order_prefix_and_preserves_newer_pixels()
+pub fn cpu_rdram_store_into_later_overlapping_member_flushes_wire_order_prefix_and_preserves_newer_pixels()
 {
     if !xbus_batch_requested() {
         return;

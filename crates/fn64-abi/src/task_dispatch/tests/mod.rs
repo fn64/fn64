@@ -19,23 +19,6 @@ macro_rules! no_rust_hidden_sidecar {
     };
 }
 
-fn install_running_task_lineage(
-    task_addr: RdramAddr,
-    admission_generation: RspTaskAdmissionGeneration,
-) {
-    with_host(|host| {
-        host.rsp_task_lineages.insert(
-            task_addr.offset(),
-            RspTaskLineage {
-                admission_generation,
-                original_header: OsTaskHeader::default(),
-                data_identity: None,
-                phase: RspTaskLineagePhase::Running,
-            },
-        );
-    });
-}
-
 fn write_test_task_header(rdram: &mut [u8], task_offset: usize, header: OsTaskHeader) {
     for (index, word) in [
         header.task_type,
@@ -94,14 +77,6 @@ fn boot_overlay_audio_header() -> OsTaskHeader {
         ucode_size: 8,
         ..OsTaskHeader::default()
     }
-}
-
-fn prepare_renderer_rdram(rdram: &mut Vec<u8>) {
-    rdram.resize(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE, 0);
-    with_host(|host| {
-        host.runtime_rdram = rdram.as_mut_ptr();
-        host.runtime_rdram_len = rdram.len();
-    });
 }
 
 const VERIFIED_AUDIO_TASK_OFFSET: u32 = 0x80;
@@ -649,7 +624,6 @@ mod counted_wait;
 mod dispatch_a;
 mod dispatch_b;
 mod dispatch_c;
-mod raw_dpc_session_integration;
 mod render_ir_integration;
 #[cfg(feature = "recomp-rs")]
 mod write_watch;

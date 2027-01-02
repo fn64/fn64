@@ -385,8 +385,7 @@ fn run(tail: Tail, baseline: bool, fast: bool) -> Observation {
     .unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-#[test]
-fn early_rdp_stream_matches_exit_batch_before_break_and_after_blocking_join() {
+pub fn early_rdp_stream_matches_exit_batch_before_break_and_after_blocking_join() {
     for tail in [Tail::Private, Tail::DepthClear] {
         let reference = run(tail, true, false);
         for fast in [true, false] {
@@ -398,16 +397,14 @@ fn early_rdp_stream_matches_exit_batch_before_break_and_after_blocking_join() {
     }
 }
 
-#[test]
-fn early_rdp_revalidates_mutated_sources_and_defers_partial_commands() {
+pub fn early_rdp_revalidates_mutated_sources_and_defers_partial_commands() {
     for tail in [Tail::LateDma, Tail::LateEnd] {
         assert!(run(tail, false, false) == run(tail, true, true));
     }
 }
 
 #[cfg(feature = "recomp-rs")]
-#[test]
-fn early_rdp_cpu_store_flushes_color_and_depth_without_moving_the_interrupt() {
+pub fn early_rdp_cpu_store_flushes_color_and_depth_without_moving_the_interrupt() {
     for target in [FILL_TARGET_ADDR, Z_PIXEL] {
         let tail = Tail::PrivateWithCpuStore(target);
         let reference = run(tail, true, false);

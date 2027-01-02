@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn raw_dpc_task_batch_enabled() -> bool {
+pub(in crate::task_dispatch) fn raw_dpc_task_batch_enabled() -> bool {
     !crate::diag_env::diag_env("FN64_RAW_DPC_TASK_BATCH").is_some_and(|value| value == "0")
 }
 

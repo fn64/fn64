@@ -592,7 +592,7 @@ pub(crate) fn flush_pending_gpu_invalidations_after_publish() {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "render-test-support"))]
 pub(crate) fn record_test_gpu_resident_range(range: fn64_render::ir::PhysicalRange) {
     record_gpu_resident_range(range);
 }

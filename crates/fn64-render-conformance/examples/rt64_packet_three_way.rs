@@ -1,8 +1,8 @@
-//! **Is the wgpu port's WM2000 frame 0 validated against an independent
+//! **Is the wgpu port's captured frame 0 validated against an independent
 //! AUTHORITY, or only against a same-lineage implementation?**
 //!
 //! `crates/fn64-abi/src/task_dispatch/tests/raw_dpc_session_integration.rs`'s
-//! `wm2000_frame_zero_agrees_exactly_when_alpha_dither_is_disabled` reports 0
+//! noise-free comparison reports 0
 //! differing pixels of 115,200 between `WgpuBackend` and
 //! `fn64-render-reference`. Both of those derive from public SGI documentation
 //! and this project's reading of it, so their agreement proves internal
@@ -18,7 +18,7 @@
 //! inherits the trait default, which refuses every range by name. The port's
 //! raw-RDP path is the `RawDpcAbiSession` seam, so it is driven through
 //! `osDpSetNextBuffer_recomp`, the production `libultra` shim. See
-//! `docs/rt64/RT64-WM2000-THREE-WAY.md` §5.
+//! the three-way comparison report in `docs/rt64` §5.
 //!
 //! # The controlled variable
 //!
@@ -39,14 +39,11 @@
 use std::error::Error;
 use std::io;
 
+use fn64_abi::raw_dpc_session_integration::{PACKET_ENTRY_ENV, PACKET_ENV};
+use fn64_render::RawDpcBackend;
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
 use fn64_render_rt64::Rt64Backend;
-use fn64_render::{RawDpcBackend};
-
-/// The packet dump, same variable the existing two-way comparison reads.
-const WM2000_PACKET_ENV: &str = "FN64_WM2000_PACKET_TSV";
-const WM2000_PACKET_ENTRY_ENV: &str = "FN64_WM2000_PACKET_ENTRY";
 
 /// Where the replay stages the captured words in guest RDRAM. Same address
 /// the reference path in the two-way harness uses, so the byte stream every
@@ -76,27 +73,27 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
         assert_eq!(
             fields.len(),
             5,
-            "{WM2000_PACKET_ENV} line {} has {} tab-separated fields, expected 5",
+            "{PACKET_ENV} line {} has {} tab-separated fields, expected 5",
             index + 1,
             fields.len()
         );
         let parse_hex = |field: &str, name: &str| -> u64 {
             let stripped = field.strip_prefix("0x").unwrap_or_else(|| {
                 panic!(
-                    "{WM2000_PACKET_ENV} line {} field {name} is {field:?}, expected 0x-prefixed hex",
+                    "{PACKET_ENV} line {} field {name} is {field:?}, expected 0x-prefixed hex",
                     index + 1
                 )
             });
             u64::from_str_radix(stripped, 16).unwrap_or_else(|e| {
                 panic!(
-                    "{WM2000_PACKET_ENV} line {} field {name} is {field:?}: {e}",
+                    "{PACKET_ENV} line {} field {name} is {field:?}: {e}",
                     index + 1
                 )
             })
         };
         let row_entry: u64 = fields[0].parse().unwrap_or_else(|e| {
             panic!(
-                "{WM2000_PACKET_ENV} line {} entry field is {:?}: {e}",
+                "{PACKET_ENV} line {} entry field is {:?}: {e}",
                 index + 1,
                 fields[0]
             )
@@ -107,7 +104,7 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
         assert_eq!(
             fields[1],
             "RDP",
-            "{WM2000_PACKET_ENV} line {} is on the {} lane; this replay drives the raw-RDP lane",
+            "{PACKET_ENV} line {} is on the {} lane; this replay drives the raw-RDP lane",
             index + 1,
             fields[1]
         );
@@ -119,7 +116,7 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
     }
     assert!(
         !rows.is_empty(),
-        "{WM2000_PACKET_ENV} carries no rows for decode entry {entry}"
+        "{PACKET_ENV} carries no rows for decode entry {entry}"
     );
     for pair in rows.windows(2) {
         assert_eq!(
@@ -143,16 +140,16 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
 }
 
 fn load_captured_packet() -> Option<CapturedPacket> {
-    let path = std::env::var_os(WM2000_PACKET_ENV)?;
-    let entry: u64 = match std::env::var(WM2000_PACKET_ENTRY_ENV) {
+    let path = std::env::var_os(PACKET_ENV)?;
+    let entry: u64 = match std::env::var(PACKET_ENTRY_ENV) {
         Ok(raw) if !raw.trim().is_empty() => raw
             .trim()
             .parse()
-            .unwrap_or_else(|e| panic!("{WM2000_PACKET_ENTRY_ENV} is {raw:?}: {e}")),
+            .unwrap_or_else(|e| panic!("{PACKET_ENTRY_ENV} is {raw:?}: {e}")),
         _ => 0,
     };
     let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{WM2000_PACKET_ENV} names {path:?}, unreadable: {e}"));
+        .unwrap_or_else(|e| panic!("{PACKET_ENV} names {path:?}, unreadable: {e}"));
     Some(parse_packet_dump(&text, entry))
 }
 
@@ -191,7 +188,7 @@ fn replay_target_extent(commands: &[(usize, u8, u32, u32)]) -> (u32, u32) {
 }
 
 /// The packet's own `SetColorImage` destination address.
-fn wm2000_color_image_addr(commands: &[(usize, u8, u32, u32)]) -> u32 {
+fn color_image_addr(commands: &[(usize, u8, u32, u32)]) -> u32 {
     commands
         .iter()
         .find(|&&(_, cmd6, _, _)| cmd6 == 0x3f)
@@ -201,7 +198,7 @@ fn wm2000_color_image_addr(commands: &[(usize, u8, u32, u32)]) -> u32 {
 
 /// Rewrite `alpha_dither` (other-mode high, bits 4:5) in every `SetOtherMode`
 /// (`0x2f`), asserting that no other bit moves.
-fn wm2000_packet_with_alpha_dither(packet: &CapturedPacket, mode: u32) -> CapturedPacket {
+fn packet_with_alpha_dither(packet: &CapturedPacket, mode: u32) -> CapturedPacket {
     assert!(
         mode < 4,
         "alpha_dither is a two-bit field; {mode} does not fit"
@@ -292,7 +289,7 @@ fn render_port(
     commands: &[(usize, u8, u32, u32)],
 ) -> Result<Vec<u8>, String> {
     let (target_width, target_height) = replay_target_extent(commands);
-    let color_image_addr = wm2000_color_image_addr(commands);
+    let color_image_addr = color_image_addr(commands);
     let target_bytes = (target_width * target_height * 2) as usize;
     let (mut rdram, start, end) = stage(packet, commands);
 
@@ -351,7 +348,7 @@ fn render_with<B: RenderBackend + RawDpcBackend>(
     commands: &[(usize, u8, u32, u32)],
 ) -> Result<Vec<u8>, String> {
     let (target_width, target_height) = replay_target_extent(commands);
-    let color_image_addr = wm2000_color_image_addr(commands);
+    let color_image_addr = color_image_addr(commands);
     let target_bytes = (target_width * target_height * 2) as usize;
     let (mut rdram, start, end) = stage(packet, commands);
 
@@ -431,7 +428,7 @@ fn report(label: &str, image: &Result<Vec<u8>, String>) {
 fn main() -> Result<(), Box<dyn Error>> {
     let Some(packet) = load_captured_packet() else {
         return Err(io::Error::other(format!(
-            "{WM2000_PACKET_ENV} unset; this comparison requires the captured WM2000 packet"
+            "{PACKET_ENV} unset; this comparison requires the captured packet"
         ))
         .into());
     };
@@ -445,7 +442,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     // The census-measured identity of entry 0, checked so a synthetic
     // stand-in cannot masquerade as the capture.
-    assert_eq!(as_captured.len(), 366, "WM2000 entry 0 is 366 commands");
+    assert_eq!(as_captured.len(), 366, "packet entry 0 is 366 commands");
     let fillrects = as_captured
         .iter()
         .filter(|&&(_, c, _, _)| c == 0x36)
@@ -465,7 +462,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // The control: alpha_dither -> Disabled (encoding 3) in the ONE shared
     // word stream all three backends decode.
-    let controlled = wm2000_packet_with_alpha_dither(&packet, 3);
+    let controlled = packet_with_alpha_dither(&packet, 3);
     let commands = walk_raw_rdp_commands(&controlled.words);
     // Decoded off the wire by hand, not through any backend's accessor.
     for &(_, cmd6, w0, _) in &commands {
@@ -480,7 +477,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (width, height) = replay_target_extent(&commands);
     println!(
         "[three-way] target {width}x{height}, color image {:#010x}",
-        wm2000_color_image_addr(&commands)
+        color_image_addr(&commands)
     );
 
     let port = render_port(&controlled, &commands);
@@ -544,7 +541,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // prim colour and must change, while the 719 fill pixels come from
     // `SetFillColor` and must not. The expected count is therefore 114,481 --
     // not "some pixels", and not the whole target.
-    let perturbed = wm2000_packet_with_prim_red(&controlled, 0x20);
+    let perturbed = packet_with_prim_red(&controlled, 0x20);
     let perturbed_commands = walk_raw_rdp_commands(&perturbed.words);
     let port_p = render_port(&perturbed, &perturbed_commands);
     let reference_p = render_with(ReferenceBackend::new(), &perturbed, &perturbed_commands);
@@ -578,7 +575,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// `SetPrimColor`'s word 1 is RGBA8888, so red is bits 31:24. Only that byte
 /// moves; the assertion below is what makes this a control rather than a
 /// second packet.
-fn wm2000_packet_with_prim_red(packet: &CapturedPacket, red: u8) -> CapturedPacket {
+fn packet_with_prim_red(packet: &CapturedPacket, red: u8) -> CapturedPacket {
     let commands = walk_raw_rdp_commands(&packet.words);
     let mut words = packet.words.clone();
     let mut rewritten = 0usize;

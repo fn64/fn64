@@ -3085,7 +3085,7 @@ pub use timer::*;
 pub use vi::*;
 pub use voice::*;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "render-test-support"))]
 mod test_support;
 
 // Cleanup plan task 5.6: replays the recorded black-box observations of the

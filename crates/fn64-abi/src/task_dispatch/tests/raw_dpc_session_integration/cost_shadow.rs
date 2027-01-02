@@ -181,8 +181,7 @@ const BATCH_COUNTS: [(&str, u64); 8] = [
     ("work", 122),
 ];
 
-#[test]
-fn a_batch_the_rsp_outlasts_is_unchanged() {
+pub fn a_batch_the_rsp_outlasts_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
@@ -204,8 +203,7 @@ fn a_batch_the_rsp_outlasts_is_unchanged() {
     assert_fields(&summary, &[("work_rsp_bound", 1), ("live_rsp_bound", 1)]);
 }
 
-#[test]
-fn a_batch_charged_by_its_estimate_is_unchanged() {
+pub fn a_batch_charged_by_its_estimate_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
@@ -224,8 +222,7 @@ fn a_batch_charged_by_its_estimate_is_unchanged() {
     assert_fields(&summary, &[("work_rsp_bound", 0), ("live_rsp_bound", 0)]);
 }
 
-#[test]
-fn a_batch_capped_at_a_field_is_unchanged() {
+pub fn a_batch_capped_at_a_field_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
@@ -246,8 +243,7 @@ fn a_batch_capped_at_a_field_is_unchanged() {
     );
 }
 
-#[test]
-fn a_batch_joined_by_later_graphics_is_unchanged() {
+pub fn a_batch_joined_by_later_graphics_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
@@ -262,8 +258,7 @@ fn a_batch_joined_by_later_graphics_is_unchanged() {
 
 /// Without a render worker the same task is drawn inside its dispatch, as one
 /// batch or, with `FN64_RAW_DPC_TASK_BATCH=0`, stream by stream.
-#[test]
-fn a_task_drawn_during_its_dispatch_is_unchanged() {
+pub fn a_task_drawn_during_its_dispatch_is_unchanged() {
     let (_, row, summary) = unchanged_by_the_shadow(CompatibilityV2, |rdram| {
         register_session_backend(rdram.len());
         let mut steps = vec![step(rdram)];
@@ -334,8 +329,7 @@ fn a_task_drawn_during_its_dispatch_is_unchanged() {
 
 /// The guest's own register writes start the list, and its DP interrupt still
 /// follows one cycle later whatever the shadow makes of the fill.
-#[test]
-fn a_list_started_by_the_cpu_is_unchanged() {
+pub fn a_list_started_by_the_cpu_is_unchanged() {
     let (steps, row, summary) = unchanged_by_the_shadow(CompatibilityV2, |rdram| {
         register_session_backend_for_fills(rdram.len());
         poison_fill_target(rdram);
@@ -377,8 +371,7 @@ fn a_list_started_by_the_cpu_is_unchanged() {
     assert_fields(&summary, &[("tasks_cpu", 1)]);
 }
 
-#[test]
-fn the_work_policy_charges_the_work_between_the_rsp_and_one_field() {
+pub fn the_work_policy_charges_the_work_between_the_rsp_and_one_field() {
     if !xbus_batch_requested() {
         return;
     }
@@ -401,8 +394,7 @@ fn the_work_policy_charges_the_work_between_the_rsp_and_one_field() {
 }
 
 /// A peer that would price the next list differently must not look the same.
-#[test]
-fn the_digest_binds_the_drawing_state_only_where_it_is_charged() {
+pub fn the_digest_binds_the_drawing_state_only_where_it_is_charged() {
     for policy in [CompatibilityV2, WorkV3] {
         let (steps, _) = run(
             policy,
@@ -423,8 +415,7 @@ fn the_digest_binds_the_drawing_state_only_where_it_is_charged() {
     }
 }
 
-#[test]
-fn hw1_released_policy_prices_first_end_and_overlaps_second_end() {
+pub fn hw1_released_policy_prices_first_end_and_overlaps_second_end() {
     if !xbus_batch_requested() {
         return;
     }
@@ -436,8 +427,7 @@ fn hw1_released_policy_prices_first_end_and_overlaps_second_end() {
     assert_fields(&row, &[("work", 122), ("live_estimate", 134)]);
 }
 
-#[test]
-fn hw1_dependency_join_preserves_the_released_deadline() {
+pub fn hw1_dependency_join_preserves_the_released_deadline() {
     if !xbus_batch_requested() {
         return;
     }

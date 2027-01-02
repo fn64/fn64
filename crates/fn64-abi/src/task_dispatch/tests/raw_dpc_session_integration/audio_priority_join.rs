@@ -11,7 +11,7 @@
 //! later graphics task's.
 //!
 //! **These tests drive the real path, not a model of it.** The backend is a
-//! genuine `fn64_render_wgpu::WgpuBackend` registered through the production
+//! genuine `Box<dyn ProbeBackend>` registered through the production
 //! `set_threaded_render_backend`, so `execute_raw_dpc_task_batch` really runs
 //! on the dedicated `fn64-rdp` worker thread, and guest time moves only
 //! through `advance_virtual_time` (the host's `commit_time_target`). The only
@@ -57,7 +57,7 @@ pub(super) fn rsp_cycles_landing_at(master: u64) -> u64 {
 /// real backend, and produces the real result once released. The wrapper
 /// tells no lies: it only delays.
 struct GatedRawDpcBackend {
-    inner: fn64_render_wgpu::WgpuBackend,
+    inner: Box<dyn ProbeBackend>,
     events: std::sync::mpsc::Sender<DispatchEvent>,
     /// Signalled by the worker once it is inside
     /// `execute_raw_dpc_task_batch`, so the test can be certain the
@@ -340,7 +340,7 @@ enum DispatchEvent {
 
 impl GatedRawDpcBackend {
     fn tmem_prefix(&self) -> Vec<Option<u8>> {
-        let physical = self.inner.physical_tmem();
+        let physical = &self.inner;
         (0..PUBLISHED_TMEM_LEN)
             .map(|address| physical.valid_byte(address))
             .collect()
@@ -442,7 +442,7 @@ fn register_gated_threaded_backend_with(
     outcome: GatedBatchOutcome,
 ) -> GateHandles {
     let (mut inner, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = inner.create(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
         height: FILL_TARGET_HEIGHT,
@@ -467,7 +467,7 @@ fn register_gated_threaded_backend_with(
 }
 
 pub(super) fn register_observed_local_backend(rdram_len: usize) -> GateHandles {
-    let (inner, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
+    let (inner, session) = backend(Readback::Default);
     let (backend, gate) = gated_backend(inner, false, GatedBatchOutcome::Real);
     // An unexpected synchronous batch must fail the trace check without blocking.
     gate.release.send(()).unwrap();
@@ -477,7 +477,7 @@ pub(super) fn register_observed_local_backend(rdram_len: usize) -> GateHandles {
 }
 
 fn gated_backend(
-    inner: fn64_render_wgpu::WgpuBackend,
+    inner: Box<dyn ProbeBackend>,
     forward_concurrent_vi: bool,
     outcome: GatedBatchOutcome,
 ) -> (Box<GatedRawDpcBackend>, GateHandles) {
@@ -510,7 +510,7 @@ fn gated_backend(
 /// A backend that plans with `inner` but fails every task batch it executes.
 /// Dropping the handles opens the gate, so nothing blocks.
 pub(super) fn failing_batch_backend(
-    inner: fn64_render_wgpu::WgpuBackend,
+    inner: Box<dyn ProbeBackend>,
 ) -> Box<dyn fn64_render::FullBackend> {
     gated_backend(inner, false, GatedBatchOutcome::BackendError).0
 }
@@ -730,8 +730,7 @@ const VI_INTERVAL: u64 = 60_000;
 /// wrapper withholds the real one here); see
 /// `vi_edge_presents_committed_front_buffer_while_worker_is_blocked` for the
 /// presenter path.
-#[test]
-fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_joining() {
+pub fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_joining() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1006,13 +1005,11 @@ fn vi_edge_presents_committed_front_buffer_while_worker_is_blocked(delivery: Gat
     teardown_gated();
 }
 
-#[test]
-fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_source_field() {
+pub fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_source_field() {
     vi_edge_presents_committed_front_buffer_while_worker_is_blocked(GatedDelivery::Source);
 }
 
-#[test]
-fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_post_vi_field() {
+pub fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_post_vi_field() {
     vi_edge_presents_committed_front_buffer_while_worker_is_blocked(GatedDelivery::PostVi);
 }
 
@@ -1025,8 +1022,7 @@ fn sw_zero(rt: u32, offset: u32) -> u32 {
 /// held.** The handoff completed command fetch, so the following RSP task
 /// never waits on the worker, and its own SP completion lands on the guest
 /// clock before the graphics batch's deadline.
-#[test]
-fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
+pub fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
     const SENTINEL_DMEM: u32 = 0x300;
     const SENTINEL: u32 = 0x0a0d;
     crate::load_rom(Vec::new());
@@ -1112,8 +1108,7 @@ fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
 /// `coalesced_dp_runs.len() == 1`) must route asynchronously onto the threaded
 /// `fn64-rdp` worker rather than executing synchronously on the emulation
 /// thread. Regression guard for the former `coalesced_dp_runs.len() > 1` gate.
-#[test]
-fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
+pub fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
     const DRAM_DPC_START: u32 = 0x0010_0000;
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
@@ -1168,8 +1163,7 @@ fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
 /// proves teardown waits for `fn64-rdp` to finish and exit cleanly without
 /// publishing abandoned TMEM/DP state, and leaves the thread ready for a fresh
 /// session immediately afterward.
-#[test]
-fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
+pub fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
     const DRAM_DPC_START: u32 = 0x0010_0000;
     let _ = crate::teardown_and_reset_session();
     crate::load_rom(Vec::new());
@@ -1245,8 +1239,7 @@ fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
 /// is still outstanding, so its rollback is refused; the drop must not panic
 /// a second time (a panic inside a destructor during unwinding aborts the
 /// process), and session teardown must still reclaim the abandoned state.
-#[test]
-fn a_backend_error_at_the_retirement_join_unwinds_without_aborting() {
+pub fn a_backend_error_at_the_retirement_join_unwinds_without_aborting() {
     let _ = crate::teardown_and_reset_session();
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
@@ -1295,8 +1288,7 @@ fn a_backend_error_at_the_retirement_join_unwinds_without_aborting() {
 /// registered backends are dropped (the shell's teardown guard path). The
 /// shutdown join must not re-raise the worker's panic inside that unwind:
 /// a second panic there aborts the process.
-#[test]
-fn dropping_backends_during_an_unwind_tolerates_a_panicked_in_flight_worker() {
+pub fn dropping_backends_during_an_unwind_tolerates_a_panicked_in_flight_worker() {
     struct DropBackendsOnUnwind;
     impl Drop for DropBackendsOnUnwind {
         fn drop(&mut self) {
@@ -1350,13 +1342,11 @@ pub(super) fn wait_for_batch_body(gate: &GateHandles) {
         .expect("the released raw-DPC worker never finished its batch body");
 }
 
-#[test]
-fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers() {
+pub fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers() {
     join_prior_owner(false);
 }
 
-#[test]
-fn perf_join_inside_an_rsp_segment_is_charged_once() {
+pub fn perf_join_inside_an_rsp_segment_is_charged_once() {
     join_prior_owner(true);
 }
 
@@ -1441,8 +1431,7 @@ fn join_prior_owner(measure: bool) {
     teardown_gated();
 }
 
-#[test]
-fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundary() {
+pub fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundary() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1509,8 +1498,7 @@ fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundar
 }
 
 #[cfg(feature = "field-costs")]
-#[test]
-fn field_costs_charge_the_real_drawing_join_inside_sound() {
+pub fn field_costs_charge_the_real_drawing_join_inside_sound() {
     use fn64_runtime::field_costs::{begin, finish, Sound};
     use fn64_runtime::{RspMemAddr, RspMemoryBank, M_AUDTASK, OS_TASK_DMEM_OFFSET};
 
@@ -1565,8 +1553,7 @@ fn field_costs_charge_the_real_drawing_join_inside_sound() {
 
 const PIPE_AND_CLOCK: u32 = (1 << 5) | (1 << 3);
 
-#[test]
-fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
+pub fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1617,8 +1604,7 @@ fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     teardown_gated();
 }
 
-#[test]
-fn suspended_poll_with_prior_dp_end_submission_settles_once_and_cancels_cleanly_on_cpu_halt() {
+pub fn suspended_poll_with_prior_dp_end_submission_settles_once_and_cancels_cleanly_on_cpu_halt() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1711,13 +1697,11 @@ fn suspended_poll_with_prior_dp_end_submission_settles_once_and_cancels_cleanly_
     teardown_gated();
 }
 
-#[test]
-fn poll_resume_after_pre_suspend_gated_join_does_not_resurrect_dpc_tx_bits() {
+pub fn poll_resume_after_pre_suspend_gated_join_does_not_resurrect_dpc_tx_bits() {
     join_then_suspend(false);
 }
 
-#[test]
-fn perf_join_before_rsp_suspension_is_charged_once() {
+pub fn perf_join_before_rsp_suspension_is_charged_once() {
     join_then_suspend(true);
 }
 
@@ -1784,13 +1768,11 @@ fn join_then_suspend(measure: bool) {
     teardown_gated();
 }
 
-#[test]
-fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits() {
+pub fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits() {
     retire_while_polling(false);
 }
 
-#[test]
-fn resumed_poll_keeps_pipeline_idle_after_full_sync() {
+pub fn resumed_poll_keeps_pipeline_idle_after_full_sync() {
     retire_while_polling(true);
 }
 
@@ -1870,8 +1852,7 @@ fn retire_while_polling(running: bool) {
     teardown_gated();
 }
 
-#[test]
-fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_panic() {
+pub fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_panic() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1963,8 +1944,7 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
     teardown_gated();
 }
 
-#[test]
-fn memory_rules_predicate_read_and_write_do_not_panic_while_async_dpc_worker_owns_backend() {
+pub fn memory_rules_predicate_read_and_write_do_not_panic_while_async_dpc_worker_owns_backend() {
     use crate::memory_rules::{
         clear_rule_group, install_rule_group, try_execute_on_vi_boundary, MemoryRule,
         MemoryRuleAction, MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate, MemoryRuleWidth,
@@ -2102,8 +2082,7 @@ fn memory_rules_predicate_read_and_write_do_not_panic_while_async_dpc_worker_own
 /// until AFTER `publish_raw_dpc` completes so `validate_install` never fails
 /// with `StaleCandidateGeneration`, and the post-publish drain must preserve
 /// Batch 2's published pixels in RDRAM and leave GPU state coherent.
-#[test]
-fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline() {
+pub fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline() {
     use crate::memory_rules::{
         clear_rule_group, install_rule_group, try_execute_on_vi_boundary, MemoryRule,
         MemoryRuleAction, MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate, MemoryRuleWidth,
@@ -2159,12 +2138,7 @@ fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline
         crate::load_rom(Vec::new());
         let mut rdram = rdram_with_texture_source();
         let gate = if deferred_gpu_resident {
-            let knobs = fn64_render_wgpu::WgpuKnobs {
-                dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
-                ..fn64_render_wgpu::WgpuKnobs::default()
-            };
-            let (mut inner, session) =
-                fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+            let (mut inner, session) = backend(Readback::DeferredGpuResident);
             if inner
                 .create(&fn64_render::RenderConfig {
                     width: FILL_TARGET_WIDTH,
@@ -2324,12 +2298,11 @@ fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline
     }
 }
 
-mod early_rdp;
+pub mod early_rdp;
 #[cfg(feature = "recomp-rs")]
-mod trace_tests;
+pub mod trace_tests;
 
-#[test]
-fn raw_rsp_live_dpc_end_poll_sees_the_previous_batch_drain() {
+pub fn raw_rsp_live_dpc_end_poll_sees_the_previous_batch_drain() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());

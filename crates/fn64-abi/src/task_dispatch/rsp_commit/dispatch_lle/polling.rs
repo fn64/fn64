@@ -283,11 +283,6 @@ fn sees_new_status(task: &PollingTask) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn advance_lle_poll() {
-    crate::guest_crash::panic_on_crash(try_advance_lle_poll());
-}
-
-#[cfg(test)]
 pub(crate) fn set_lle_poll_steps(steps: u64) {
     POLLING.with(|pending| {
         if let Some(task) = pending.borrow_mut().as_mut() {

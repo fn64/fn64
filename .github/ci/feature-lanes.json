@@ -244,12 +244,71 @@
           ]
         },
         {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-conformance",
+            "--test",
+            "abi_render",
+            "--test",
+            "determinism_gate",
+            "--test",
+            "session_teardown"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
+          ]
+        },
+        {
           "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
             "-p",
             "fn64-abi",
+            "--features",
+            "recomp-rs"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
+          ]
+        },
+        {
+          "affected_gate": "skip",
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-conformance",
+            "--test",
+            "abi_render",
+            "--test",
+            "determinism_gate",
+            "--test",
+            "session_teardown",
             "--features",
             "recomp-rs"
           ],
@@ -300,6 +359,36 @@
             "run",
             "-p",
             "fn64-abi",
+            "--features",
+            "dynamic-mapped-runtime,issue-clock-test,render-test-support"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-conformance",
+            "--test",
+            "abi_render",
+            "--test",
+            "determinism_gate",
+            "--test",
+            "session_teardown",
             "--features",
             "dynamic-mapped-runtime,issue-clock-test"
           ],
@@ -478,6 +567,8 @@
             "fn64-runtime",
             "-p",
             "fn64-abi",
+            "-p",
+            "fn64-render-conformance",
             "-p",
             "fn64-audio",
             "-p",

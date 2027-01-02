@@ -1133,7 +1133,7 @@ pub(crate) fn begin_catalog_nested_writer(
 /// The token is thread-bound because the guarded state lives in thread-local
 /// storage. Nested scopes are supported and restore the immediately preceding
 /// state, including while unwinding from an expected loud trap.
-#[cfg(all(test, feature = "recomp-rs"))]
+#[cfg(any(test, feature = "render-test-support"))]
 #[must_use = "dropping the guard restores the prior executable-write preflight state"]
 pub(crate) struct TestExecutableWritePreflightState {
     prior_ranges: ExecutableRanges<1>,
@@ -1142,7 +1142,7 @@ pub(crate) struct TestExecutableWritePreflightState {
     _thread_bound: std::marker::PhantomData<Rc<()>>,
 }
 
-#[cfg(all(test, feature = "recomp-rs"))]
+#[cfg(any(test, feature = "render-test-support"))]
 impl Drop for TestExecutableWritePreflightState {
     fn drop(&mut self) {
         EXECUTABLE_WRITE_RANGES.with(|ranges| {
@@ -1164,7 +1164,7 @@ impl Drop for TestExecutableWritePreflightState {
     }
 }
 
-#[cfg(all(test, feature = "recomp-rs"))]
+#[cfg(any(test, feature = "render-test-support"))]
 pub(crate) fn scoped_test_executable_write_preflight_state(
     ranges: Vec<(u32, u32)>,
     pending: Vec<(u32, u32)>,

@@ -8,7 +8,7 @@ fn in_both_modes(test: &str, check: impl FnOnce(bool)) {
     if let Some(mode) = crate::diag_env::diag_env(CHILD) {
         return check(mode == "1");
     }
-    let module = module_path!().split_once("::").unwrap().1;
+    let module = "task_dispatch::tests::raw_dpc_session_integration::committed_observations";
     for mode in ["1", "0"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("{module}::{test}")])
@@ -77,8 +77,7 @@ fn check_history(expected: &[RspRdpObservationKind], batch_sizes: &[usize]) {
     teardown();
 }
 
-#[test]
-fn raw_sp_xbus_commits_once() {
+pub fn raw_sp_xbus_commits_once() {
     in_both_modes("raw_sp_xbus_commits_once", |batched| {
         let _rdram = setup(&[
             addiu_zero(2, 2),
@@ -104,8 +103,7 @@ fn raw_sp_xbus_commits_once() {
     });
 }
 
-#[test]
-fn mmio_full_sync_commits_once() {
+pub fn mmio_full_sync_commits_once() {
     in_both_modes("mmio_full_sync_commits_once", |_| {
         let mut rdram = setup(&[0x0000_000d]);
         let words = FULL_SYNC_WORDS;
@@ -130,8 +128,7 @@ fn mmio_full_sync_commits_once() {
     });
 }
 
-#[test]
-fn mixed_sources_follow_overlay_recognition() {
+pub fn mixed_sources_follow_overlay_recognition() {
     in_both_modes("mixed_sources_follow_overlay_recognition", |batched| {
         let words = one_load_block_words();
         let end = DRAM + words.len() as u32 * 4;
@@ -209,8 +206,7 @@ fn mixed_sources_follow_overlay_recognition() {
     });
 }
 
-#[test]
-fn register_coverage_split_detach_rebind_fills_only_the_new_target() {
+pub fn register_coverage_split_detach_rebind_fills_only_the_new_target() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     prepare_renderer_rdram(&mut rdram);

@@ -6,6 +6,16 @@
 # Fail fast is OFF: we want the full pass/fail picture, not first-failure.
 fail-fast = false
 
+# Start the covered-window child and long save-history runs while other
+# tests can still overlap their four close requests and disk work.
+[[profile.default.overrides]]
+filter = 'package(=fn64-shell) & test(=game::test_game::a_warning_has_to_be_up_for_long_enough_since_the_window_was_covered)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(=fn64-shell) & test(/^save_states::session::tests::(random::random_history|v26::frozen_replay|recovery::a_load_that_did_not_happen_keeps_the_older_backups)/)'
+priority = 50
+
 # These wait for processes and files without a deadline of their own, so a busy
 # disk cannot fail them (they take up to 5 s). This limit is what fails a real
 # hang. It stays under the 600 s that their stand-in processes live.

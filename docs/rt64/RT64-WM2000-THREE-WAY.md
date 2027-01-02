@@ -321,11 +321,11 @@ seam"). That refusal was left intact; the comparison uses
 ```sh
 FN64_RT64_DIR=<RT64_DIR> \
 FN64_WM2000_PACKET_TSV=<packet.tsv> \
-cargo run -p fn64-render-rt64 --features rt64 --example rt64_wm2000_three_way
+cargo run -p fn64-render-conformance --features parity-runner --example rt64_packet_three_way
 ```
 
 The example is
-[`crates/fn64-render-rt64/examples/rt64_wm2000_three_way.rs`](../crates/fn64-render-rt64/examples/rt64_wm2000_three_way.rs).
+[`crates/fn64-render-conformance/examples/rt64_packet_three_way.rs`](../../crates/fn64-render-conformance/examples/rt64_packet_three_way.rs).
 It reuses the existing comparison's harness shape — the same packet parser
 with its contiguity check, the same `alpha_dither` control, the same
 `copy_logical_bytes` readback through `fn64-runtime`'s single authority on the
@@ -335,14 +335,10 @@ The packet dump is game-derived and is **not** tracked in git. It must be
 supplied via `FN64_WM2000_PACKET_TSV`; the example refuses by name when the
 variable is unset rather than passing silently.
 
-It lives as an example rather than a test because `fn64-abi` cannot depend on
-`fn64-render-rt64` (that crate dev-depends on `fn64-abi`, so the dependency
-would be circular), and because the `rt64` feature is opt-in and not built by
-CI.
-
-The only production-tree change this card makes is adding `fn64-render-wgpu`
-as a **dev-dependency** of `fn64-render-rt64`, so all three backends can be
-compared in one process. No implementation was touched.
+The example now lives in `fn64-render-conformance`. Its opt-in `parity-runner`
+feature brings the three backends into one process. The private packet and
+the pinned RT64 checkout are required to reproduce this measurement. Neither
+the ABI nor the RT64 adapter needs a wgpu development dependency.
 
 ---
 

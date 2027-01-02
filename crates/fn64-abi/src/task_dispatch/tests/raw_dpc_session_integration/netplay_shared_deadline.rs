@@ -61,8 +61,7 @@ fn observe(rdram: &[u8]) -> Observed {
     }
 }
 
-#[test]
-fn a_missing_si_poll_at_a_raw_dpc_retirement_deadline_leaves_the_renderer_untouched() {
+pub fn a_missing_si_poll_at_a_raw_dpc_retirement_deadline_leaves_the_renderer_untouched() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -183,8 +182,7 @@ const SP_DMA_BYTES: u32 = 0x800;
 /// a read is not the write the pre-DPC gate used to exclude: the host must
 /// still commit the SP DMA, hold the missing poll at the SI turn, and never
 /// join the gated worker for the later retirement.
-#[test]
-fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirement() {
+pub fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirement() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -316,8 +314,7 @@ fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirem
 /// Exact interleaving closed: the worker is inside a handed-off batch, then
 /// has finished it, while the emulation thread is still short of the
 /// retirement deadline. Neither instant may change the digest a peer reports.
-#[test]
-fn a_digest_during_a_handed_off_batch_ignores_worker_progress_and_binds_the_batch() {
+pub fn a_digest_during_a_handed_off_batch_ignores_worker_progress_and_binds_the_batch() {
     let sample = |sp_rsp_cycles| {
         crate::load_rom(Vec::new());
         let mut rdram = rdram_with_texture_source();

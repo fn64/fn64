@@ -126,7 +126,7 @@ impl Stream {
                 .map(|flag| (flag, machine.pending_dp_submissions().len()));
             worker.start_private_prefix(capture, storage, started)
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "render-test-support"))]
         if self.offered {
             if let Some(hook) = AFTER_PREFIX.take() {
                 hook();

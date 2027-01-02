@@ -139,7 +139,7 @@ impl Tally {
 /// `entry \t lane \t pc \t w0 \t w1`, produced by
 /// `fn64-render-reference`'s `gbi::census::packet`. Two other in-tree parsers
 /// already read it (`raw_dpc_session_integration.rs`,
-/// `examples/rt64_wm2000_three_way.rs`); this is a third reader of the same
+/// `examples/rt64_packet_three_way.rs`); this is a third reader of the same
 /// committed shape, not a new format.
 pub(crate) mod captured {
     /// Where the operator points this runner at a packet dump.

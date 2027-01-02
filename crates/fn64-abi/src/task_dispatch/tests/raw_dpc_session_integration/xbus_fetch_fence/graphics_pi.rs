@@ -329,8 +329,7 @@ fn exercise(case: Case) -> Option<u64> {
     sp
 }
 
-#[test]
-fn per_run_publication_orders_early_vs_late_fills_against_pi_dma_and_ties() {
+pub fn per_run_publication_orders_early_vs_late_fills_against_pi_dma_and_ties() {
     use Case::*;
     let run = |case| on_fresh_emulation_thread(move || exercise(case));
     assert_eq!(run(PiOnly), None);
@@ -340,8 +339,7 @@ fn per_run_publication_orders_early_vs_late_fills_against_pi_dma_and_ties() {
     }
 }
 
-#[test]
-fn early_publish_same_cycle_ties_follow_queue_order_in_both_directions() {
+pub fn early_publish_same_cycle_ties_follow_queue_order_in_both_directions() {
     // 1. [Pi, DpcPublish] at exact same cycle: PI starts at 0 (block 1 at FIRST=2369),
     //    Early batch handed off at FIRST - EARLY_PREFIX -> DpcPublish at 2369 with higher token.
     //    PI writes first, Run 0 overwrites block 1 -> F/B (127 diff bytes).
@@ -420,8 +418,7 @@ fn early_publish_same_cycle_ties_follow_queue_order_in_both_directions() {
     });
 }
 
-#[test]
-fn intra_member_aba_reentry_preserves_intervening_pi_outside_final_rect_and_invalidates_stale_resident()
+pub fn intra_member_aba_reentry_preserves_intervening_pi_outside_final_rect_and_invalidates_stale_resident()
 {
     on_fresh_emulation_thread(|| {
         let image1 = expected_whole_target_image(COLOR);
@@ -549,8 +546,7 @@ fn intra_member_aba_reentry_preserves_intervening_pi_outside_final_rect_and_inva
     });
 }
 
-#[test]
-fn early_publication_is_deterministic_across_fast_and_slow_workers() {
+pub fn early_publication_is_deterministic_across_fast_and_slow_workers() {
     let run_with_worker = |release_before_advance: bool| {
         on_fresh_emulation_thread(move || {
             let image = expected_whole_target_image(COLOR);
@@ -594,8 +590,7 @@ fn early_publication_is_deterministic_across_fast_and_slow_workers() {
     assert_eq!(fast, slow, "worker speed must never alter guest-visible RDRAM");
 }
 
-#[test]
-fn later_graphics_pull_in_after_early_publish_commits_remaining_runs_without_replaying_early_run() {
+pub fn later_graphics_pull_in_after_early_publish_commits_remaining_runs_without_replaying_early_run() {
     on_fresh_emulation_thread(|| {
         let image = expected_whole_target_image(COLOR);
         let (markers, source) = build_markers(&image);

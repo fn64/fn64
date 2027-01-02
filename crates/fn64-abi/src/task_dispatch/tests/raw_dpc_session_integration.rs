@@ -3,14 +3,11 @@
 //! capture through the same `dispatch_dpc_submission` seam) routed through
 //! the registered `RawDpcAbiSession` plan/execute/publish conveyor.
 //!
-//! Every test here registers a real `fn64_render_wgpu::WgpuBackend` paired
-//! with its `RawDpcAbiSession` (dev-dependency only, per Cargo.toml's own
-//! comment -- fn64-abi stays backend-agnostic in production) and drives the
-//! real `crate::task_dispatch::dispatch_dpc_submission` producer entry
-//! point end to end against a real 8 MiB RDRAM allocation and a real
-//! `DeviceFabric` admission, exactly the shape a genuine sp_dp/MMIO call
-//! site reaches.
+//! The conformance tests supply the concrete backends. Keep the fixtures
+//! beside the private dispatch machinery so the tests need no access to
+//! HostState, guest pointers, or scheduler internals.
 
+use crate::test_support::*;
 use super::*;
 
 const SET_TEXTURE_IMAGE: u8 = 0x3d;
@@ -128,15 +125,15 @@ fn make_texrect_s_probe_visible(rdram: &mut [u8]) {
 /// pass a pointer into for the duration of the test.
 fn register_session_backend(rdram_len: usize) {
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram_len);
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram_len);
     set_raw_dpc_session(session);
 }
 
 fn register_threaded_session_backend(rdram_len: usize) {
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_threaded_render_backend(Box::new(backend), rdram_len);
+        backend(Readback::Default);
+    set_threaded_render_backend(backend.into_backend(), rdram_len);
     set_raw_dpc_session(session);
 }
 
@@ -181,8 +178,7 @@ fn admit_dmem_submission(start: u32, end: u32) -> fn64_runtime::DpcSubmission {
 // `dispatch_dpc_submission`'s `Rdram` arm identically).
 // ---------------------------------------------------------------------
 
-#[test]
-fn dram_producer_routes_through_the_session_when_registered() {
+pub fn dram_producer_routes_through_the_session_when_registered() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -205,8 +201,7 @@ fn dram_producer_routes_through_the_session_when_registered() {
     teardown();
 }
 
-#[test]
-fn dram_producer_falls_back_to_legacy_path_when_no_session_registered() {
+pub fn dram_producer_falls_back_to_legacy_path_when_no_session_registered() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     // Register only a plain reference backend (no session): the legacy
@@ -215,8 +210,8 @@ fn dram_producer_falls_back_to_legacy_path_when_no_session_registered() {
     // branch -- `try_dispatch_raw_dpc_via_session` gates on the session,
     // not on the concrete backend type.
     let (backend, _unused_session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram.len());
 
     let words = one_load_block_words();
     let bytes = words_to_rdram_bytes(&words);
@@ -247,8 +242,7 @@ fn dram_producer_falls_back_to_legacy_path_when_no_session_registered() {
 /// Before this contract existed the same stream panicked here (the plan
 /// seam blanket-rejected `FullSync`), so a passing assertion of admission is
 /// itself the regression evidence.
-#[test]
-fn dram_producer_admits_a_full_sync_site_and_schedules_dp_completion() {
+pub fn dram_producer_admits_a_full_sync_site_and_schedules_dp_completion() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -301,8 +295,7 @@ fn dram_producer_admits_a_full_sync_site_and_schedules_dp_completion() {
 /// The two-phase contract's reserve half is a real gate, not decoration: a DP
 /// completion already pending makes an incoming FullSync submission fail
 /// before the backend runs, and leaves the prior pending completion intact.
-#[test]
-fn dram_producer_full_sync_is_rejected_when_the_dp_slot_is_already_occupied() {
+pub fn dram_producer_full_sync_is_rejected_when_the_dp_slot_is_already_occupied() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -347,8 +340,7 @@ fn dram_producer_full_sync_is_rejected_when_the_dp_slot_is_already_occupied() {
 // DPC_END writes with `DPC_STATUS_XBUS_DMEM_DMA` set use in production.
 // ---------------------------------------------------------------------
 
-#[test]
-fn xbus_producer_routes_through_the_session_when_registered() {
+pub fn xbus_producer_routes_through_the_session_when_registered() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -380,8 +372,7 @@ fn xbus_producer_routes_through_the_session_when_registered() {
 }
 
 /// nemu64-test's "RDP STATUS: Run from DMEM (xbus) (overflowing dmem)".
-#[test]
-fn an_xbus_range_past_dmem_goes_on_at_its_start() {
+pub fn an_xbus_range_past_dmem_goes_on_at_its_start() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -419,8 +410,7 @@ fn an_xbus_range_past_dmem_goes_on_at_its_start() {
     teardown();
 }
 
-#[test]
-fn xbus_producer_preserves_exact_source_bytes_into_the_submission_identity() {
+pub fn xbus_producer_preserves_exact_source_bytes_into_the_submission_identity() {
     // Hostile: the legacy `dispatch_captured_raw_rdp` path stages a
     // synthetic RDRAM suffix; this session path must not. Proves the T4
     // path's `OwnedRawDpcSubmission::from_xbus_payload` sees the exact same
@@ -470,8 +460,7 @@ fn xbus_producer_preserves_exact_source_bytes_into_the_submission_identity() {
 // `production.rs`'s unit-level fixtures.
 // ---------------------------------------------------------------------
 
-#[test]
-fn dropping_the_transaction_before_completion_cancels_and_leaves_no_pending_submission() {
+pub fn dropping_the_transaction_before_completion_cancels_and_leaves_no_pending_submission() {
     // Hostile: a submission the fabric admitted, then never driven to
     // completion (this test builds the transaction and drops it directly
     // rather than calling the producer seam), must cancel -- exactly
@@ -496,8 +485,7 @@ fn dropping_the_transaction_before_completion_cancels_and_leaves_no_pending_subm
     teardown();
 }
 
-#[test]
-fn ordinal_and_fabric_state_advance_together_only_on_successful_publication() {
+pub fn ordinal_and_fabric_state_advance_together_only_on_successful_publication() {
     // Joint-publication characterization at the real producer seam, mirroring
     // `production.rs`'s `publish_raw_dpc_jointly_commits_physical_slot_fabric_and_published_outcome`
     // but through `dispatch_dpc_submission` rather than calling
@@ -589,8 +577,7 @@ fn xbus_batch_requested() -> bool {
     crate::diag_env::diag_env("FN64_RAW_DPC_TASK_BATCH").as_deref() != Some("0")
 }
 
-#[test]
-fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
+pub fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
     // Real RSP DPC command bytes staged directly into DMEM at DPC_START
     // (XBUS reads command words from DMEM, not RDRAM) -- the same
     // TMEM-only admitted fixture every other producer test in this module
@@ -844,8 +831,7 @@ fn assert_xbus_batch_receipts(
 /// The threaded transactional path retains the FullSync schedule receipt and
 /// joins it to the real DeviceFabric DP notification. Host worker readiness
 /// completes the batch, but does not itself fabricate the interrupt edge.
-#[test]
-fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() {
+pub fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() {
     const DPC_START: u32 = 0x100;
     const DPC_START_2: u32 = 0x200;
     let first_words = one_load_block_words();
@@ -1007,8 +993,7 @@ fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() 
 /// renders nothing and leaves its range latched, as a frozen END write does;
 /// CLR_FREEZE then releases it through the raw MMIO path (#412, the
 /// task_batch.rs:636 trap).
-#[test]
-fn frozen_dpc_status_poll_resumes_after_cpu_release() {
+pub fn frozen_dpc_status_poll_resumes_after_cpu_release() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_threaded_session_backend(rdram.len());
@@ -1033,7 +1018,7 @@ fn frozen_dpc_status_poll_resumes_after_cpu_release() {
     assert!(lle_poll_pending());
     assert!(crate::pi::write_live_device_mmio(status, 0x04));
     let _ = crate::advance_virtual_time(crate::sim_time() + 1_000_000);
-    advance_lle_poll();
+    crate::guest_crash::panic_on_crash(try_advance_lle_poll());
     assert!(!lle_poll_pending());
     assert_eq!(
         with_host(|host| host.device_fabric.snapshot().dpc_status) & fn64_runtime::DPC_STATUS_FREEZE,
@@ -1042,8 +1027,7 @@ fn frozen_dpc_status_poll_resumes_after_cpu_release() {
     teardown();
 }
 
-#[test]
-fn rsp_task_completing_under_dp_freeze_latches_its_range_until_clear_freeze() {
+pub fn rsp_task_completing_under_dp_freeze_latches_its_range_until_clear_freeze() {
     const DPC_START: u32 = 0x100;
     let bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
     let dpc_end = DPC_START + bytes.len() as u32;
@@ -1251,13 +1235,11 @@ fn assert_tmem_came_from_uniform_source(tmem: &[Option<u8>], byte: u8, context: 
     );
 }
 
-#[test]
-fn rsp_tmem_source_without_an_overwrite_uses_the_cmd_end_preimage() {
+pub fn rsp_tmem_source_without_an_overwrite_uses_the_cmd_end_preimage() {
     assert_tmem_came_from_initial_source(&rsp_tmem_source_at_cmd_end(TextureSourceOverwrite::None));
 }
 
-#[test]
-fn rsp_tmem_source_overwritten_before_cmd_end_uses_the_new_bytes() {
+pub fn rsp_tmem_source_overwritten_before_cmd_end_uses_the_new_bytes() {
     let tmem = rsp_tmem_source_at_cmd_end(TextureSourceOverwrite::BeforeCmdEnd);
     assert_tmem_came_from_uniform_source(
         &tmem,
@@ -1266,15 +1248,13 @@ fn rsp_tmem_source_overwritten_before_cmd_end_uses_the_new_bytes() {
     );
 }
 
-#[test]
-fn rsp_tmem_source_overwritten_after_cmd_end_retains_the_submitted_preimage() {
+pub fn rsp_tmem_source_overwritten_after_cmd_end_retains_the_submitted_preimage() {
     assert_tmem_came_from_initial_source(&rsp_tmem_source_at_cmd_end(
         TextureSourceOverwrite::AfterCmdEnd,
     ));
 }
 
-#[test]
-fn rsp_driven_xbus_pending_loop_falls_back_to_legacy_path_when_no_session_registered() {
+pub fn rsp_driven_xbus_pending_loop_falls_back_to_legacy_path_when_no_session_registered() {
     // Same real RSP-driven XBUS submission as the sibling test above, but
     // with no session registered: must take the legacy
     // `dispatch_captured_raw_rdp` path unchanged (proven the same way as
@@ -1323,8 +1303,8 @@ fn rsp_driven_xbus_pending_loop_falls_back_to_legacy_path_when_no_session_regist
     install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
 
     let (backend, _unused_session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram.len());
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         dispatch_lle_task(
@@ -1358,8 +1338,7 @@ fn rsp_driven_xbus_pending_loop_falls_back_to_legacy_path_when_no_session_regist
 // full ABI producer seam, not just in fn64-render's own unit tests.
 // ---------------------------------------------------------------------
 
-#[test]
-fn mismatched_backend_and_session_registration_traps_before_any_mutation() {
+pub fn mismatched_backend_and_session_registration_traps_before_any_mutation() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
 
@@ -1368,10 +1347,10 @@ fn mismatched_backend_and_session_registration_traps_before_any_mutation() {
     // `set_raw_dpc_session`'s doc comment warns fn64-abi cannot detect on
     // its own.
     let (backend_a, _session_a) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let (_backend_b, session_b) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend_a), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend_a.into_backend(), rdram.len());
     set_raw_dpc_session(session_b);
 
     let words = one_load_block_words();
@@ -1597,13 +1576,13 @@ fn partial_width_fill_words() -> Vec<u32> {
 /// fill does not require a GPU.
 fn register_session_backend_for_fills(rdram_len: usize) {
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = backend.create(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
         height: FILL_TARGET_HEIGHT,
         tv_type: fn64_runtime::TvType::default(),
     });
-    set_render_backend(Box::new(backend), rdram_len);
+    set_render_backend(backend.into_backend(), rdram_len);
     set_raw_dpc_session(session);
 }
 
@@ -1629,8 +1608,7 @@ fn dispatch_words(rdram: &mut [u8], words: &[u32]) {
 /// three `RenderTarget` writes would have panicked with
 /// `EffectCountMismatch`. Completing without a panic is therefore itself the
 /// evidence that the branch exists and was taken.
-#[test]
-fn dram_producer_routes_a_partial_width_fill_through_the_session() {
+pub fn dram_producer_routes_a_partial_width_fill_through_the_session() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -1771,8 +1749,7 @@ fn expected_whole_target_image(fill_color: u32) -> Vec<u8> {
 /// A first draft used `0x0100`, whose S span is half a texel -- every pixel
 /// sampled the same texel and the row-distinctness assertion failed. That
 /// failure is the reason both assertions exist rather than one.
-#[test]
-fn a_fill_a_tmem_load_and_a_texrect_reach_guest_rdram_together() {
+pub fn a_fill_a_tmem_load_and_a_texrect_reach_guest_rdram_together() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     make_texrect_s_probe_visible(&mut rdram);
@@ -2023,8 +2000,7 @@ const MULTI_IS_TEXRECT: [bool; 6] = [false, true, false, true, false, true];
 ///
 /// A composition that dropped a command, applied them in the wrong order,
 /// or let an earlier command win an overlap disagrees with derivation 1.
-#[test]
-fn three_fills_and_three_texrects_reach_guest_rdram_in_command_order() {
+pub fn three_fills_and_three_texrects_reach_guest_rdram_in_command_order() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     make_texrect_s_probe_visible(&mut rdram);
@@ -2301,8 +2277,7 @@ fn fill_load_and_one_cycle_texrect_words() -> Vec<u32> {
 /// Copy packet writes at the same coordinate (or the combiner was bypassed
 /// -- the mutant this test exists to kill). The Copy comparison is a real
 /// second dispatch through the same seam, not a recomputation.
-#[test]
-fn a_one_cycle_texrect_reaches_guest_rdram_carrying_combiner_output() {
+pub fn a_one_cycle_texrect_reaches_guest_rdram_carrying_combiner_output() {
     // The Copy execution first, in its own session, so its inside pixels
     // are available as the raw-texel reference. Same load, same tile, same
     // rectangle -- only the cycle type and the combiner's participation
@@ -2448,8 +2423,7 @@ fn a_one_cycle_texrect_reaches_guest_rdram_carrying_combiner_output() {
 /// reads as zero and counts a `NeverWritten` diag instead of refusing, so
 /// what this pins is the outcome: every pixel is either the fill's or the
 /// zero texel, and the texrect really drew some.
-#[test]
-fn a_fill_composed_with_a_texrect_and_no_tmem_load_draws_power_on_texels() {
+pub fn a_fill_composed_with_a_texrect_and_no_tmem_load_draws_power_on_texels() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -2487,8 +2461,7 @@ fn a_fill_composed_with_a_texrect_and_no_tmem_load_draws_power_on_texels() {
     teardown();
 }
 
-#[test]
-fn an_admitted_whole_target_fill_writes_its_image_into_guest_rdram() {
+pub fn an_admitted_whole_target_fill_writes_its_image_into_guest_rdram() {
     const FILL_COLOR: u32 = 0x0842_1085;
 
     crate::load_rom(Vec::new());
@@ -2553,8 +2526,7 @@ fn an_admitted_whole_target_fill_writes_its_image_into_guest_rdram() {
 /// Those surviving poison bytes are the assertion that catches it: they are
 /// checked against the ORIGINAL poison, not against a whole-target
 /// expectation, so nothing but an exactly-sized copy can pass.
-#[test]
-fn an_admitted_partial_width_fill_writes_only_its_own_disjoint_rows() {
+pub fn an_admitted_partial_width_fill_writes_only_its_own_disjoint_rows() {
     const FILL_COLOR: u32 = 0x213c_4d59;
     // Mirrors `partial_width_fill_words`'s own `fill_rectangle(4, 2, 14, 4)`.
     const X0: u32 = 4;
@@ -2664,8 +2636,7 @@ fn an_admitted_partial_width_fill_writes_only_its_own_disjoint_rows() {
 /// disagree at every pixel in the rectangle. This test makes that
 /// discrimination hold at the RDRAM copyback too, not only in the
 /// backend-local buffer the sibling test reads.
-#[test]
-fn an_admitted_odd_origin_fill_writes_target_relative_columns_into_guest_rdram() {
+pub fn an_admitted_odd_origin_fill_writes_target_relative_columns_into_guest_rdram() {
     const FILL_COLOR: u32 = 0x213c_4d59;
     // Mirrors `odd_origin_fill_words`'s own `fill_rectangle(5, 1, 11, 3)`.
     const X0: u32 = 5;
@@ -2718,6 +2689,7 @@ fn an_admitted_odd_origin_fill_writes_target_relative_columns_into_guest_rdram()
     teardown();
 }
 
+#[cfg(feature = "recomp-rs")]
 thread_local! {
     /// Every `GuestWriteEvent` the copyback's write barrier publishes during
     /// `an_admitted_fill_reaches_the_write_barrier_journal`.
@@ -2725,11 +2697,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-// False positive (dead_code): only called from
-// an_admitted_fill_reaches_the_write_barrier_journal, which is
-// #[cfg(feature = "recomp-rs")] -- invisible to a check/test run without
-// that feature.
-#[cfg_attr(not(feature = "recomp-rs"), allow(dead_code))]
+#[cfg(feature = "recomp-rs")]
 fn record_copyback_write(event: fn64_cpu_runtime::GuestWriteEvent) {
     OBSERVED_COPYBACK_WRITES.with(|events| events.borrow_mut().push(event));
 }
@@ -2754,8 +2722,7 @@ fn record_copyback_write(event: fn64_cpu_runtime::GuestWriteEvent) {
 /// target would produce no event even with the barrier intact -- which is
 /// why the ordinary fill tests could never have caught this.
 #[cfg(feature = "recomp-rs")]
-#[test]
-fn an_admitted_fill_reaches_the_write_barrier_journal() {
+pub fn an_admitted_fill_reaches_the_write_barrier_journal() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -2823,8 +2790,7 @@ fn an_admitted_fill_reaches_the_write_barrier_journal() {
 /// list is nonempty. This proves that gate empirically rather than by
 /// reading the `if`: a TMEM-only dispatch over poisoned target bytes must
 /// leave every one of them alone.
-#[test]
-fn a_tmem_only_submission_writes_no_guest_target_byte() {
+pub fn a_tmem_only_submission_writes_no_guest_target_byte() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -2848,8 +2814,7 @@ fn a_tmem_only_submission_writes_no_guest_target_byte() {
 /// **T-18:** the pre-existing TMEM-only path is undisturbed by Phase 4. A
 /// TMEM-only capture stages no guest render-target write, so it still takes
 /// the zero-write commit branch and still completes.
-#[test]
-fn tmem_only_captures_still_take_the_zero_write_branch() {
+pub fn tmem_only_captures_still_take_the_zero_write_branch() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -2869,8 +2834,7 @@ fn tmem_only_captures_still_take_the_zero_write_branch() {
 /// INDEPENDENT: a fill followed by a FullSync must exercise both admissions,
 /// with the fill's guest-visible write and the FullSync's DP completion each
 /// happening exactly once and neither aliasing the other.
-#[test]
-fn a_fill_followed_by_a_full_sync_admits_both_independently() {
+pub fn a_fill_followed_by_a_full_sync_admits_both_independently() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
@@ -2943,7 +2907,7 @@ fn a_fill_followed_by_a_full_sync_admits_both_independently() {
 /// recording, and no fallback arm. Anything this type could add would make
 /// the thing under test something other than `WgpuBackend`.
 struct ObservingBackend {
-    inner: std::rc::Rc<std::cell::RefCell<fn64_render_wgpu::WgpuBackend>>,
+    inner: std::rc::Rc<std::cell::RefCell<Box<dyn ProbeBackend>>>,
 }
 
 impl fn64_render::RenderBackend for ObservingBackend {
@@ -3049,9 +3013,9 @@ impl fn64_render::SettingsSink for ObservingBackend {}
 /// own. Returns the shared handle the test reads published content through.
 fn register_observed_session_backend_for_fills(
     rdram_len: usize,
-) -> std::rc::Rc<std::cell::RefCell<fn64_render_wgpu::WgpuBackend>> {
+) -> std::rc::Rc<std::cell::RefCell<Box<dyn ProbeBackend>>> {
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     // Allowed to fail on an adapterless host, exactly as
     // `register_session_backend_for_fills` documents: `create_inner`
     // records the configured extent BEFORE it requests a device, and the
@@ -3131,8 +3095,7 @@ fn expected_fill_halfword_via_expansion(fill_color: u32, x: u32) -> u16 {
 /// checked. §3.4's lesson: an arbitrary witness would have supported
 /// collapsing these two helpers into one, which is exactly what must not
 /// happen.
-#[test]
-fn expanded_round_trip_is_the_identity_on_five_bits() {
+pub fn expanded_round_trip_is_the_identity_on_five_bits() {
     for raw in 0..=u16::MAX {
         let fill_color = (u32::from(raw) << 16) | u32::from(raw);
         for x in [0u32, 1] {
@@ -3157,8 +3120,7 @@ fn expanded_round_trip_is_the_identity_on_five_bits() {
 /// ignored column parity, or that used the wrong half, would produce a
 /// uniform image and fail here. A single-halfword fill color could not
 /// distinguish those cases.
-#[test]
-fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
+pub fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
     const FILL_COLOR: u32 = 0x0842_1085;
 
     crate::load_rom(Vec::new());
@@ -3192,10 +3154,9 @@ fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
     );
 
     let handle = backend.borrow();
-    let registry = handle
+    let residents = handle
         .color_targets()
         .expect("an admitted whole-target fill must have built the color-target registry");
-    let residents = registry.residents();
     assert_eq!(
         residents.len(),
         1,
@@ -3203,20 +3164,17 @@ fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
     );
     let resident = &residents[0];
     assert_eq!(
-        resident.key().address().get(),
+        resident.address,
         FILL_TARGET_ADDR,
         "the resident must be keyed to the SetColorImage address the command stream named"
     );
     assert_eq!(
-        resident.generation(),
-        fn64_render_wgpu::TargetGeneration::FIRST,
+        resident.generation,
+        factories().first_generation,
         "a first publication must be generation FIRST, not an advanced one"
     );
     assert_eq!(
-        resident
-            .try_device_bytes()
-            .expect("host-materialized resident")
-            .device_bytes(),
+        resident.bytes,
         expected.as_slice(),
         "every published byte must equal the hand-derived RDP fill-cycle image"
     );
@@ -3240,8 +3198,7 @@ fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
 /// column-aligned to the target, so a port that collapsed three strided row
 /// accesses into one contiguous range would overwrite the untouched
 /// columns and fail here.
-#[test]
-fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
+pub fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
     const FIRST_FILL_COLOR: u32 = 0x0842_1085;
     const SECOND_FILL_COLOR: u32 = 0x213c_4d59;
     // Mirrors `partial_width_fill_words`'s own `fill_rectangle(4, 2, 14, 4)`.
@@ -3283,19 +3240,15 @@ fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
     let handle = backend.borrow();
     let residents = handle
         .color_targets()
-        .expect("the registry must exist after two admitted fills")
-        .residents();
+        .expect("the registry must exist after two admitted fills");
     assert_eq!(residents.len(), 1, "both fills target the same address");
     let resident = &residents[0];
     assert_eq!(
-        resident.generation().get(),
-        fn64_render_wgpu::TargetGeneration::FIRST.get() + 1,
+        resident.generation,
+        factories().first_generation + 1,
         "a second publication to the same key must advance exactly one generation"
     );
-    let resident_bytes = resident
-        .try_device_bytes()
-        .expect("host-materialized resident")
-        .device_bytes();
+    let resident_bytes = resident.bytes;
     assert_eq!(
         resident_bytes,
         expected.as_slice(),
@@ -3349,8 +3302,7 @@ fn odd_origin_fill_words() -> Vec<u32> {
     words
 }
 
-#[test]
-fn a_dispatched_odd_origin_fill_decodes_at_target_relative_columns() {
+pub fn a_dispatched_odd_origin_fill_decodes_at_target_relative_columns() {
     const FIRST_FILL_COLOR: u32 = 0x0842_1085;
     const SECOND_FILL_COLOR: u32 = 0x213c_4d59;
     // Mirrors `odd_origin_fill_words`'s own `fill_rectangle(5, 1, 11, 3)`.
@@ -3390,12 +3342,8 @@ fn a_dispatched_odd_origin_fill_decodes_at_target_relative_columns() {
     let handle = backend.borrow();
     let residents = handle
         .color_targets()
-        .expect("the registry must exist after two admitted fills")
-        .residents();
-    let published = residents[0]
-        .try_device_bytes()
-        .expect("host-materialized resident")
-        .device_bytes();
+        .expect("the registry must exist after two admitted fills");
+    let published = residents[0].bytes;
     assert_eq!(
         published,
         expected.as_slice(),
@@ -3448,7 +3396,7 @@ fn a_dispatched_odd_origin_fill_decodes_at_target_relative_columns() {
 /// the copy's position relative to a failing commit, not about a
 /// bytes/ranges disagreement (which `M5`/the digest check already covers).
 struct OverReportingBackend {
-    inner: std::rc::Rc<std::cell::RefCell<fn64_render_wgpu::WgpuBackend>>,
+    inner: std::rc::Rc<std::cell::RefCell<Box<dyn ProbeBackend>>>,
 }
 
 impl fn64_render::RenderBackend for OverReportingBackend {
@@ -3554,13 +3502,12 @@ impl fn64_render::SettingsSink for OverReportingBackend {}
 /// Nonclaim: this asserts ordering, not recovery. The dispatch panics either
 /// way; what differs is whether guest memory was already modified when it
 /// did.
-#[test]
-fn a_rejected_guest_commit_leaves_guest_rdram_untouched() {
+pub fn a_rejected_guest_commit_leaves_guest_rdram_untouched() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
 
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = backend.create(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
         height: FILL_TARGET_HEIGHT,
@@ -3622,8 +3569,7 @@ fn a_rejected_guest_commit_leaves_guest_rdram_untouched() {
 /// backend's, per `set_raw_dpc_session`'s own doc comment), session second
 /// -- proving `try_dispatch_raw_dpc_via_session` no longer takes its
 /// `if !registered { return None; }` early return.
-#[test]
-fn shell_shaped_registration_reaches_the_raw_dpc_session_seam() {
+pub fn shell_shaped_registration_reaches_the_raw_dpc_session_seam() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
 
@@ -3636,8 +3582,8 @@ fn shell_shaped_registration_reaches_the_raw_dpc_session_seam() {
 
     // The two public calls, in the documented order.
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
 
     assert!(
@@ -3687,13 +3633,12 @@ fn shell_shaped_registration_reaches_the_raw_dpc_session_seam() {
 ///
 /// This drives the **production** caller, not `present()` directly -- the
 /// panic was in the caller, so the caller is what has to be exercised.
-#[test]
-fn a_registered_wgpu_backend_survives_the_first_vi_present() {
+pub fn a_registered_wgpu_backend_survives_the_first_vi_present() {
     crate::load_rom(Vec::new());
     let rdram = rdram_with_texture_source();
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
 
     // The host must own the same allocation `present_render_backend` reads
@@ -3765,7 +3710,7 @@ fn ntsc_replicate_presentation(
 /// the production path just called. Same mechanism as
 /// `OverReportingBackend`, minus its single deliberate lie.
 struct SharedWgpuBackend {
-    inner: std::rc::Rc<std::cell::RefCell<fn64_render_wgpu::WgpuBackend>>,
+    inner: std::rc::Rc<std::cell::RefCell<Box<dyn ProbeBackend>>>,
 }
 
 impl fn64_render::RenderBackend for SharedWgpuBackend {
@@ -3891,14 +3836,13 @@ impl fn64_render::SettingsSink for SharedWgpuBackend {}
 /// halfword at each column with no swap and no reversal. The transformation
 /// the predecessor asserted is now asserted to be WRONG, so a regression to
 /// the raw copy breaks this test just as loudly in the other direction.
-#[test]
-fn an_admitted_fill_presents_through_the_real_vi_retrace_path() {
+pub fn an_admitted_fill_presents_through_the_real_vi_retrace_path() {
     const FILL_COLOR: u32 = 0x0842_1085;
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
 
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = backend.create(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
         height: FILL_TARGET_HEIGHT,
@@ -3956,7 +3900,7 @@ fn an_admitted_fill_presents_through_the_real_vi_retrace_path() {
         .presented_field()
         .expect("a successful present must retain its field");
     assert_eq!(
-        (field.width, field.height),
+        field.size(),
         (FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT),
         "the presented field must be exactly the guest-programmed active output rectangle"
     );
@@ -4048,11 +3992,9 @@ fn an_admitted_fill_presents_through_the_real_vi_retrace_path() {
 /// This is a direct `present()` call on purpose: the production retrace path
 /// only ever constructs `PresentRequest::live`, so the resident variant has
 /// no production caller to drive it through.
-#[test]
-fn a_backend_resident_present_is_refused_by_name_not_generically() {
-    use fn64_render::RenderBackend as _;
+pub fn a_backend_resident_present_is_refused_by_name_not_generically() {
     let (mut backend, _session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let error = backend
         .present(fn64_render::PresentRequest::backend_resident(
             fn64_render::ViPresentation::default(),
@@ -4094,13 +4036,12 @@ fn a_backend_resident_present_is_refused_by_name_not_generically() {
 /// bit 16 on RGBA32 as a hardware no-op (verified below).
 /// Fade, repeat-line, and reserved pixel types still refuse loudly, so a
 /// shell arm is still not claimed complete.
-#[test]
-fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_path() {
+pub fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_path() {
     crate::load_rom(Vec::new());
     let rdram = rdram_with_texture_source();
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
-    set_render_backend(Box::new(backend), rdram.len());
+        backend(Readback::Default);
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
     let mut rdram = rdram;
     with_host(|host| {
@@ -4138,8 +4079,7 @@ fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_pa
 /// Companion check on the production retrace path: VI STATUS bit 16
 /// (dither restoration) on an RGBA32 framebuffer is admitted as a hardware
 /// no-op and produces the exact same pixels as bit 16 clear.
-#[test]
-fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_retrace_path() {
+pub fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_retrace_path() {
     const ORIGIN: u32 = 0x4000;
     const WIDTH: u32 = 8;
     const HEIGHT: u32 = 4;
@@ -4164,7 +4104,7 @@ fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_
     }
 
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     let _ = backend.create(&fn64_render::RenderConfig {
         width: WIDTH,
         height: HEIGHT,
@@ -4208,8 +4148,7 @@ fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_
     let plain_field = inner
         .borrow()
         .presented_field()
-        .expect("plain RGBA32 present must retain its field")
-        .clone();
+        .expect("plain RGBA32 present must retain its field");
 
     let dither_presentation = build_rgba32_presentation(true);
     crate::task_dispatch::present_render_backend(
@@ -4223,12 +4162,11 @@ fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_
     let dither_field = inner
         .borrow()
         .presented_field()
-        .expect("RGBA32 bit-16 present must retain its field")
-        .clone();
+        .expect("RGBA32 bit-16 present must retain its field");
 
-    assert_eq!((dither_field.width, dither_field.height), (WIDTH, HEIGHT));
+    assert_eq!(dither_field.size(), (WIDTH, HEIGHT));
     assert_eq!(
-        dither_field.rgba8, plain_field.rgba8,
+        dither_field.rgba8(), plain_field.rgba8(),
         "VI STATUS bit 16 on RGBA32 must match bit 16 clear pixel-for-pixel"
     );
     for y in 0..HEIGHT {
@@ -4347,13 +4285,12 @@ fn tmem_only_published_state() -> Vec<Option<u8>> {
 /// `0..len`, as `Option<u8>` per byte so an invalid (never-loaded) lane is
 /// distinguishable from a loaded zero.
 fn published_tmem_bytes(
-    backend: &std::rc::Rc<std::cell::RefCell<fn64_render_wgpu::WgpuBackend>>,
+    backend: &std::rc::Rc<std::cell::RefCell<Box<dyn ProbeBackend>>>,
     len: u16,
 ) -> Vec<Option<u8>> {
     let handle = backend.borrow();
-    let physical = handle.physical_tmem();
     (0..len)
-        .map(|address| physical.valid_byte(address))
+        .map(|address| handle.valid_byte(address))
         .collect()
 }
 
@@ -4373,8 +4310,7 @@ fn published_tmem_bytes(
 /// fill's target is poisoned first (so "the bytes changed" is falsifiable),
 /// and the TMEM bytes are checked against a source pattern that is not
 /// all-zero and not equal to the poison.
-#[test]
-fn a_composed_fill_and_tmem_packet_lands_both_halves() {
+pub fn a_composed_fill_and_tmem_packet_lands_both_halves() {
     const FILL_COLOR: u32 = 0x0842_1085;
 
     crate::load_rom(Vec::new());
@@ -4494,8 +4430,7 @@ fn a_composed_fill_and_tmem_packet_lands_both_halves() {
 ///
 /// The two orders are also proven to be genuinely different streams, so
 /// this is not a claim about two identical inputs.
-#[test]
-fn both_composed_orders_dispatch_and_land_both_halves() {
+pub fn both_composed_orders_dispatch_and_land_both_halves() {
     const FILL_COLOR: u32 = 0x0842_1085;
 
     let tmem_first = tmem_then_fill_words(FILL_COLOR);
@@ -4594,8 +4529,7 @@ fn both_composed_orders_dispatch_and_land_both_halves() {
 /// fail the comparison; a triangle that wrote anything at all would displace
 /// the fill's bytes and fail it too. Both are the failures the old refusal
 /// existed to prevent, and both are still caught here.
-#[test]
-fn a_fill_tmem_and_triangle_packet_completes_and_publishes_exactly_the_fill_image() {
+pub fn a_fill_tmem_and_triangle_packet_completes_and_publishes_exactly_the_fill_image() {
     const FILL_COLOR: u32 = 0x0842_1085;
     const RAW_TRIANGLE_BASE_EDGE: u8 = 0x08;
     const SET_COMBINE: u8 = 0x3c;
@@ -4669,8 +4603,7 @@ fn a_fill_tmem_and_triangle_packet_completes_and_publishes_exactly_the_fill_imag
 /// but an exactly-sized set of three disjoint copies can pass. This is the
 /// sibling of `an_admitted_partial_width_fill_writes_only_its_own_disjoint_rows`,
 /// carried into the composed path -- mutant (e) in this card's report.
-#[test]
-fn a_composed_packet_with_a_partial_width_fill_keeps_its_disjoint_rows() {
+pub fn a_composed_packet_with_a_partial_width_fill_keeps_its_disjoint_rows() {
     const FIRST_FILL_COLOR: u32 = 0x0842_1085;
     const FILL_COLOR: u32 = 0x213c_4d59;
     // Mirrors `partial_width_fill_words`'s own `fill_rectangle(4, 2, 14, 4)`.
@@ -4806,8 +4739,7 @@ fn a_composed_packet_with_a_partial_width_fill_keeps_its_disjoint_rows() {
 /// output that came out constant would mean the projection carried empty or
 /// stale bytes, which is exactly the defect, and would satisfy every other
 /// assertion here.
-#[test]
-fn a_texel0_referencing_one_cycle_texrect_reaches_guest_rdram() {
+pub fn a_texel0_referencing_one_cycle_texrect_reaches_guest_rdram() {
     // **Positive control, before anything executes.** This crate cannot
     // reach `CombineParams`, so the assertion is on the wire words the
     // fixture actually emits, decoded by the same bit positions
@@ -4923,11 +4855,11 @@ fn a_texel0_referencing_one_cycle_texrect_reaches_guest_rdram() {
 ///
 /// Produced by `examples/wm2000-census` with `FN64_GBI_PACKET_DUMP=1`; see
 /// `docs/rt64/RT64-WM2000-REPLAY.md` for the exact command.
-const WM2000_PACKET_ENV: &str = "FN64_WM2000_PACKET_TSV";
+pub const PACKET_ENV: &str = "FN64_WM2000_PACKET_TSV";
 
 /// Which decode entry to replay out of the dump. Unset means entry 0 --
 /// WM2000's frame 0, the census-measured triangle-free 366-command shape.
-const WM2000_PACKET_ENTRY_ENV: &str = "FN64_WM2000_PACKET_ENTRY";
+pub const PACKET_ENTRY_ENV: &str = "FN64_WM2000_PACKET_ENTRY";
 
 /// One decode entry's command words, reconstructed from a packet dump.
 struct CapturedPacket {
@@ -4961,7 +4893,7 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
         assert_eq!(
             fields.len(),
             5,
-            "{WM2000_PACKET_ENV} line {} has {} tab-separated fields, expected 5 \
+            "{PACKET_ENV} line {} has {} tab-separated fields, expected 5 \
              (entry/lane/pc/w0/w1)",
             index + 1,
             fields.len()
@@ -4969,21 +4901,21 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
         let parse_hex = |field: &str, name: &str| -> u64 {
             let stripped = field.strip_prefix("0x").unwrap_or_else(|| {
                 panic!(
-                    "{WM2000_PACKET_ENV} line {} field {name} is {field:?}, expected a 0x-prefixed \
+                    "{PACKET_ENV} line {} field {name} is {field:?}, expected a 0x-prefixed \
                      hex literal",
                     index + 1
                 )
             });
             u64::from_str_radix(stripped, 16).unwrap_or_else(|e| {
                 panic!(
-                    "{WM2000_PACKET_ENV} line {} field {name} is {field:?}: {e}",
+                    "{PACKET_ENV} line {} field {name} is {field:?}: {e}",
                     index + 1
                 )
             })
         };
         let row_entry: u64 = fields[0].parse().unwrap_or_else(|e| {
             panic!(
-                "{WM2000_PACKET_ENV} line {} entry field is {:?}: {e}",
+                "{PACKET_ENV} line {} entry field is {:?}: {e}",
                 index + 1,
                 fields[0]
             )
@@ -4994,7 +4926,7 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
         assert_eq!(
             fields[1],
             "RDP",
-            "{WM2000_PACKET_ENV} line {} is on the {} lane; this replay drives the raw-RDP lane, \
+            "{PACKET_ENV} line {} is on the {} lane; this replay drives the raw-RDP lane, \
              which is the only one WM2000 uses (docs/rt64/RT64-WM2000-CENSUS.md §1: gbi_lane_commands 0)",
             index + 1,
             fields[1]
@@ -5006,7 +4938,7 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
     }
     assert!(
         !rows.is_empty(),
-        "{WM2000_PACKET_ENV} carries no rows for decode entry {entry}; capture it with \
+        "{PACKET_ENV} carries no rows for decode entry {entry}; capture it with \
          FN64_GBI_PACKET_DUMP_ENTRIES={entry}"
     );
     // The contiguity check that makes the concatenation legitimate.
@@ -5040,16 +4972,16 @@ fn parse_packet_dump(text: &str, entry: u64) -> CapturedPacket {
 /// fixture and got a silent pass would read this test's green as evidence
 /// the replay ran.
 fn load_captured_packet() -> Option<CapturedPacket> {
-    let path = crate::diag_env::diag_env(WM2000_PACKET_ENV)?;
-    let entry: u64 = match crate::diag_env::diag_env(WM2000_PACKET_ENTRY_ENV) {
+    let path = crate::diag_env::diag_env(PACKET_ENV)?;
+    let entry: u64 = match crate::diag_env::diag_env(PACKET_ENTRY_ENV) {
         Some(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or_else(|e| {
-            panic!("{WM2000_PACKET_ENTRY_ENV} is {raw:?}, expected a decode entry index: {e}")
+            panic!("{PACKET_ENTRY_ENV} is {raw:?}, expected a decode entry index: {e}")
         }),
         _ => 0,
     };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
-            "{WM2000_PACKET_ENV} names {:?}, which could not be read: {e}",
+            "{PACKET_ENV} names {:?}, which could not be read: {e}",
             std::path::Path::new(&path)
         )
     });
@@ -5139,11 +5071,10 @@ fn replay_target_extent(commands: &[(usize, u8, u32, u32)]) -> (u32, u32) {
 /// histogram) than the one that produced this fixture (the word dump), so
 /// their agreement is two independent counters on one packet, not one
 /// counter read twice.
-#[test]
-fn a_real_wm2000_packet_replayed_through_wgpu_backend() {
+pub fn a_real_wm2000_packet_replayed_through_wgpu_backend() {
     let Some(packet) = load_captured_packet() else {
         eprintln!(
-            "[replay] {WM2000_PACKET_ENV} unset -- NOT RUN. This test replays a captured WM2000 \
+            "[replay] {PACKET_ENV} unset -- NOT RUN. This test replays a captured WM2000 \
              packet, which is game-derived and therefore out of tree. See \
              docs/rt64/RT64-WM2000-REPLAY.md for the capture command."
         );
@@ -5224,14 +5155,13 @@ fn a_real_wm2000_packet_replayed_through_wgpu_backend() {
     // harness limit as if it were a port frontier.
     let (target_width, target_height) = replay_target_extent(&commands);
     {
-        let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new()
-            .expect("WgpuBackend::try_new is infallible here");
+        let (mut backend, session) = backend(Readback::Default);
         let _ = backend.create(&fn64_render::RenderConfig {
             width: target_width,
             height: target_height,
             tv_type: fn64_runtime::TvType::default(),
         });
-        set_render_backend(Box::new(backend), rdram.len());
+        set_render_backend(backend.into_backend(), rdram.len());
         set_raw_dpc_session(session);
     }
 
@@ -5333,14 +5263,13 @@ fn wm2000_port_image(packet: &CapturedPacket, commands: &[(usize, u8, u32, u32)]
     let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
     let (target_width, target_height) = replay_target_extent(commands);
     {
-        let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new()
-            .expect("WgpuBackend::try_new is infallible here");
+        let (mut backend, session) = backend(Readback::Default);
         let _ = backend.create(&fn64_render::RenderConfig {
             width: target_width,
             height: target_height,
             tv_type: fn64_runtime::TvType::default(),
         });
-        set_render_backend(Box::new(backend), rdram.len());
+        set_render_backend(backend.into_backend(), rdram.len());
         set_raw_dpc_session(session);
     }
     let color_image_addr = wm2000_color_image_addr(commands);
@@ -5401,7 +5330,6 @@ fn wm2000_reference_image_perturbed(
     palette_fill: Option<u16>,
     texture_fill: Option<u8>,
 ) -> Result<Vec<u8>, String> {
-    use fn64_render::RenderBackend as _;
 
     let (target_width, target_height) = replay_target_extent(commands);
     let color_image_addr = wm2000_color_image_addr(commands);
@@ -5430,7 +5358,7 @@ fn wm2000_reference_image_perturbed(
         .filter(|&&(_, cmd6, _, _)| cmd6 == 0x1f)
         .map_or(loaded_end, |&(offset, _, _, _)| start + offset as u32);
 
-    let mut backend = fn64_render_reference::ReferenceBackend::new();
+    let mut backend = (factories().reference)(None);
     backend
         .create(&fn64_render::RenderConfig {
             width: target_width,
@@ -5495,14 +5423,13 @@ fn wm2000_port_image_perturbed(
     let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
     let (target_width, target_height) = replay_target_extent(commands);
     {
-        let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new()
-            .expect("WgpuBackend::try_new is infallible here");
+        let (mut backend, session) = backend(Readback::Default);
         let _ = backend.create(&fn64_render::RenderConfig {
             width: target_width,
             height: target_height,
             tv_type: fn64_runtime::TvType::default(),
         });
-        set_render_backend(Box::new(backend), rdram.len());
+        set_render_backend(backend.into_backend(), rdram.len());
         set_raw_dpc_session(session);
     }
     if let Some(value) = palette_fill {
@@ -5615,11 +5542,10 @@ fn rgba16_histogram(image: &[u8]) -> Vec<(u16, usize)> {
 /// asserts is that the fixture is the real packet (the same census
 /// positive control the replay test uses) and that the comparison ran.
 /// The finding is printed and the diff is quantified.
-#[test]
-fn wm2000_frame_zero_compared_against_the_reference_rasterizer() {
+pub fn wm2000_frame_zero_compared_against_the_reference_rasterizer() {
     let Some(packet) = load_captured_packet() else {
         eprintln!(
-            "[oracle] {WM2000_PACKET_ENV} unset -- NOT RUN. See \
+            "[oracle] {PACKET_ENV} unset -- NOT RUN. See \
              docs/rt64/RT64-WM2000-VALIDATION.md for the capture command."
         );
         return;
@@ -5712,10 +5638,9 @@ fn wm2000_frame_zero_compared_against_the_reference_rasterizer() {
 /// Reported, not asserted: the finding is the measurement either way, and
 /// pinning one answer would ratchet a frontier this card is measuring
 /// rather than moving.
-#[test]
-fn wm2000_frame_zero_palette_invariance_probe() {
+pub fn wm2000_frame_zero_palette_invariance_probe() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[palette] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[palette] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -5774,10 +5699,9 @@ fn wm2000_frame_zero_palette_invariance_probe() {
 /// through the independent software rasterizer is what separates "the port
 /// is not sampling" from "there is nothing to sample". This is the
 /// positive control for the invariance finding.
-#[test]
-fn wm2000_frame_zero_palette_invariance_reference_control() {
+pub fn wm2000_frame_zero_palette_invariance_reference_control() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[palette-ctl] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[palette-ctl] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -5837,10 +5761,9 @@ fn wm2000_frame_zero_palette_invariance_reference_control() {
 /// `LoadBlock` copies into TMEM word 0 and that the drawing tile samples.
 ///
 /// Reported, not asserted.
-#[test]
-fn wm2000_frame_zero_texture_data_sensitivity_probe() {
+pub fn wm2000_frame_zero_texture_data_sensitivity_probe() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[texdata] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[texdata] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -5902,10 +5825,9 @@ fn wm2000_frame_zero_texture_data_sensitivity_probe() {
 /// The command words are edited in the replayed copy only; the fixture on
 /// disk is untouched and the census identity assertions still run against
 /// the unmodified stream.
-#[test]
-fn wm2000_frame_zero_combiner_constant_probe() {
+pub fn wm2000_frame_zero_combiner_constant_probe() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[combiner] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[combiner] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let base_commands = walk_raw_rdp_commands(&packet.words);
@@ -5983,10 +5905,9 @@ fn wm2000_frame_zero_combiner_constant_probe() {
 /// companion `wm2000_frame_zero_oracle_split_is_a_property_of_its_noise_seed`
 /// proves it by control: changing only the oracle's seed moves the split
 /// while the port's output does not move at all.
-#[test]
-fn wm2000_frame_zero_blender_runs_and_the_residual_is_oracle_dither() {
+pub fn wm2000_frame_zero_blender_runs_and_the_residual_is_oracle_dither() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[blend] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[blend] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -6121,10 +6042,9 @@ fn wm2000_packet_with_alpha_dither(packet: &CapturedPacket, mode: u32) -> Captur
 /// destination, so the composite is `255 * 223/255 = 223`, whose five-bit
 /// channel is `223 >> 3 = 27` -> `0xdef7`. With dither disabled both sides
 /// must produce exactly that, and the 719 fill pixels stay `0x0001`.
-#[test]
-fn wm2000_frame_zero_agrees_exactly_when_alpha_dither_is_disabled() {
+pub fn wm2000_frame_zero_agrees_exactly_when_alpha_dither_is_disabled() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[dither-off] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[dither-off] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -6207,10 +6127,9 @@ fn wm2000_frame_zero_agrees_exactly_when_alpha_dither_is_disabled() {
 /// The refusal is recorded as the measurement instead: **`Pattern` is
 /// refused, not compared**, and `Disabled` is the mode that carries the
 /// validation.
-#[test]
-fn wm2000_frame_zero_pattern_alpha_dither_is_refused_by_name_not_compared() {
+pub fn wm2000_frame_zero_pattern_alpha_dither_is_refused_by_name_not_compared() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[dither-pattern] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[dither-pattern] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let controlled = wm2000_packet_with_alpha_dither(&packet, 0);
@@ -6267,10 +6186,9 @@ fn wm2000_frame_zero_pattern_alpha_dither_is_refused_by_name_not_compared() {
 /// `the_wm2000_image_comparator_detects_a_single_perturbed_pixel` proves
 /// the same property for the as-captured comparison; this proves it for the
 /// controlled one, which is the comparison the validation now rests on.
-#[test]
-fn the_noise_free_comparison_detects_a_single_perturbed_pixel() {
+pub fn the_noise_free_comparison_detects_a_single_perturbed_pixel() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[dither-off-mutation] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[dither-off-mutation] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let controlled = wm2000_packet_with_alpha_dither(&packet, 3);
@@ -6315,10 +6233,9 @@ fn the_noise_free_comparison_detects_a_single_perturbed_pixel() {
 /// Without this control, "the port emits one value where the oracle emits
 /// two" reads as a missing port stage. With it, the missing stage is named
 /// as one whose reference implementation declares itself non-silicon.
-#[test]
-fn wm2000_frame_zero_oracle_split_is_a_property_of_its_noise_seed() {
+pub fn wm2000_frame_zero_oracle_split_is_a_property_of_its_noise_seed() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[seed] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[seed] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -6360,7 +6277,6 @@ fn wm2000_reference_image_seeded(
     commands: &[(usize, u8, u32, u32)],
     seed: u64,
 ) -> Result<Vec<u8>, String> {
-    use fn64_render::RenderBackend as _;
 
     let (target_width, target_height) = replay_target_extent(commands);
     let color_image_addr = wm2000_color_image_addr(commands);
@@ -6375,7 +6291,7 @@ fn wm2000_reference_image_seeded(
         .filter(|&&(_, cmd6, _, _)| cmd6 == 0x1f)
         .map_or(loaded_end, |&(offset, _, _, _)| start + offset as u32);
 
-    let mut backend = fn64_render_reference::ReferenceBackend::new().with_noise_seed(seed);
+    let mut backend = (factories().reference)(Some(seed));
     backend
         .create(&fn64_render::RenderConfig {
             width: target_width,
@@ -6402,10 +6318,9 @@ fn wm2000_reference_image_seeded(
 /// `Primitive`. This sweeps `SetPrimColor` across several values and
 /// reports each side's response independently, so "the port ignores
 /// SetPrimColor" is measured rather than inferred from one coincidence.
-#[test]
-fn wm2000_frame_zero_primitive_color_response_sweep() {
+pub fn wm2000_frame_zero_primitive_color_response_sweep() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[prim] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[prim] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let base_commands = walk_raw_rdp_commands(&packet.words);
@@ -6446,10 +6361,9 @@ fn wm2000_frame_zero_primitive_color_response_sweep() {
 /// and separately asserts the comparator reports zero differences for two
 /// identical images. Both directions are needed: an always-differ
 /// comparator would pass the first check alone.
-#[test]
-fn the_wm2000_image_comparator_detects_a_single_perturbed_pixel() {
+pub fn the_wm2000_image_comparator_detects_a_single_perturbed_pixel() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[mutant] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[mutant] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let commands = walk_raw_rdp_commands(&packet.words);
@@ -6496,10 +6410,9 @@ fn the_wm2000_image_comparator_detects_a_single_perturbed_pixel() {
 /// builds a trimmed version of the real packet and confirms the identity
 /// check rejects it, so "the fixture is the real capture" is a measured
 /// property rather than an assumed one.
-#[test]
-fn a_trimmed_wm2000_packet_fails_the_census_identity_control() {
+pub fn a_trimmed_wm2000_packet_fails_the_census_identity_control() {
     let Some(packet) = load_captured_packet() else {
-        eprintln!("[control] {WM2000_PACKET_ENV} unset -- NOT RUN.");
+        eprintln!("[control] {PACKET_ENV} unset -- NOT RUN.");
         return;
     };
     let real = walk_raw_rdp_commands(&packet.words);
@@ -6521,20 +6434,14 @@ fn a_trimmed_wm2000_packet_fails_the_census_identity_control() {
     );
 }
 
-#[test]
-fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
+pub fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
     crate::load_rom(Vec::new());
     let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
     let width = 32u32;
     let height = 24u32;
     let cfb_addr = 0x0010_0000u32;
 
-    let knobs = fn64_render_wgpu::WgpuKnobs {
-        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
-        ..fn64_render_wgpu::WgpuKnobs::default()
-    };
-    let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let (mut backend, session) = backend(Readback::DeferredGpuResident);
     let has_gpu = backend
         .create(&fn64_render::RenderConfig {
             width,
@@ -6546,7 +6453,7 @@ fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
         teardown();
         return;
     }
-    set_render_backend(Box::new(backend), rdram.len());
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -6612,8 +6519,7 @@ fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
 }
 
 #[cfg(feature = "recomp-rs")]
-#[test]
-fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_whole_surface() {
+pub fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_whole_surface() {
     crate::load_rom(Vec::new());
     let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
     // 64x64 RGBA16 = 8192 bytes (two 4 KiB physical pages: 0x10_0000 and 0x10_1000).
@@ -6621,12 +6527,7 @@ fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_
     let height = 64u32;
     let cfb_addr = 0x0010_0000u32;
 
-    let knobs = fn64_render_wgpu::WgpuKnobs {
-        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
-        ..fn64_render_wgpu::WgpuKnobs::default()
-    };
-    let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let (mut backend, session) = backend(Readback::DeferredGpuResident);
     let has_gpu = backend
         .create(&fn64_render::RenderConfig {
             width,
@@ -6638,7 +6539,7 @@ fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_
         teardown();
         return;
     }
-    set_render_backend(Box::new(backend), rdram.len());
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -6709,8 +6610,7 @@ fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_
     teardown();
 }
 
-#[test]
-fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surrounding_gpu_pixels() {
+pub fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surrounding_gpu_pixels() {
     // Prepare a synthetic ROM whose first 16 bytes carry distinct green RGBA5551
     // halfwords (0x07C1) so a partial raw PI DMA onto a red GPU-resident
     // framebuffer must preserve surrounding red pixels AND land green bytes.
@@ -6724,12 +6624,7 @@ fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surroundin
     let height = 24u32;
     let cfb_addr = 0x0010_0000u32;
 
-    let knobs = fn64_render_wgpu::WgpuKnobs {
-        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
-        ..fn64_render_wgpu::WgpuKnobs::default()
-    };
-    let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let (mut backend, session) = backend(Readback::DeferredGpuResident);
     if backend
         .create(&fn64_render::RenderConfig {
             width,
@@ -6741,7 +6636,7 @@ fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surroundin
         teardown();
         return;
     }
-    set_render_backend(Box::new(backend), rdram.len());
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -6798,20 +6693,14 @@ fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surroundin
     teardown();
 }
 
-#[test]
-fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
+pub fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
     crate::load_rom(Vec::new());
     let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
     let width = 32u32;
     let height = 24u32;
     let cfb_addr = 0x0010_0000u32;
 
-    let knobs = fn64_render_wgpu::WgpuKnobs {
-        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
-        ..fn64_render_wgpu::WgpuKnobs::default()
-    };
-    let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let (mut backend, session) = backend(Readback::DeferredGpuResident);
     if backend
         .create(&fn64_render::RenderConfig {
             width,
@@ -6823,7 +6712,7 @@ fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
         teardown();
         return;
     }
-    set_render_backend(Box::new(backend), rdram.len());
+    set_render_backend(backend.into_backend(), rdram.len());
     set_raw_dpc_session(session);
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -6917,16 +6806,15 @@ fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
     teardown();
 }
 
-mod audio_priority_join;
-mod committed_observations;
-mod cost_shadow;
-mod freeze_release;
-mod netplay_shared_deadline;
-mod rejection_rollback;
-mod xbus_fetch_fence;
+pub mod audio_priority_join;
+pub mod committed_observations;
+pub mod cost_shadow;
+pub mod freeze_release;
+pub mod netplay_shared_deadline;
+pub mod rejection_rollback;
+pub mod xbus_fetch_fence;
 
-#[test]
-fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
+pub fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
     use fn64_runtime::{RspMemAddr, RspMemoryBank};
 
     const Z: u32 = 0x6000;
@@ -6993,8 +6881,7 @@ fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
     });
 }
 
-#[test]
-fn trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
+pub fn trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
     use fn64_runtime::{RspMemAddr, RspMemoryBank};
 
     const PKT1_START: u32 = 0x3000;
@@ -7126,8 +7013,7 @@ fn trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resu
     });
 }
 
-#[test]
-fn trailing_dp_start_and_freeze_after_submission_in_completed_slice_are_preserved() {
+pub fn trailing_dp_start_and_freeze_after_submission_in_completed_slice_are_preserved() {
     use fn64_runtime::{DPC_STATUS_FREEZE, RspMemAddr, RspMemoryBank};
 
     const PKT1_START: u32 = 0x3000;
@@ -7200,8 +7086,7 @@ fn trailing_dp_start_and_freeze_after_submission_in_completed_slice_are_preserve
     });
 }
 
-#[test]
-fn threaded_trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
+pub fn threaded_trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
     use fn64_runtime::{InterruptSource, RspMemAddr, RspMemoryBank};
 
     const PKT1_START: u32 = 0x3000;
@@ -7357,8 +7242,7 @@ fn threaded_trailing_dp_start_jump_after_in_slice_submission_survives_suspension
     });
 }
 
-#[test]
-fn threaded_trailing_dp_start_and_mode_bits_after_submission_in_completed_slice_are_preserved() {
+pub fn threaded_trailing_dp_start_and_mode_bits_after_submission_in_completed_slice_are_preserved() {
     use fn64_runtime::{
         DPC_STATUS_FLUSH, DPC_STATUS_FREEZE, DPC_STATUS_XBUS_DMEM_DMA, InterruptSource,
         RspMemAddr, RspMemoryBank,
@@ -7450,4 +7334,294 @@ fn threaded_trailing_dp_start_and_mode_bits_after_submission_in_completed_slice_
         host.runtime_rdram = std::ptr::null_mut();
         host.runtime_rdram_len = 0;
     });
+}
+
+pub enum Readback {
+    Default,
+    DeferredGpuResident,
+}
+
+pub struct Resident<'a> {
+    pub address: u32,
+    pub generation: u64,
+    pub bytes: &'a [u8],
+}
+
+pub trait Field {
+    fn size(&self) -> (u32, u32);
+    fn rgba8(&self) -> &[u8];
+    fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]>;
+}
+
+pub trait ProbeBackend: Send + std::ops::DerefMut<Target = dyn FullBackend> {
+    fn into_backend(self: Box<Self>) -> Box<dyn FullBackend + Send>;
+    fn valid_byte(&self, address: u16) -> Option<u8>;
+    fn color_targets(&self) -> Option<Vec<Resident<'_>>>;
+    fn presented_field(&self) -> Option<Box<dyn Field>>;
+    fn enable_presented_source_field_delivery(&mut self);
+}
+
+pub struct Factories {
+    pub backend: fn(Readback) -> (Box<dyn ProbeBackend>, fn64_render::RawDpcAbiSession),
+    pub reference: fn(Option<u64>) -> Box<dyn FullBackend>,
+    pub first_generation: u64,
+}
+
+// Fixtures start fresh threads and child processes. Each process uses one
+// immutable pair of constructors, never a shared device or session.
+static FACTORIES: std::sync::OnceLock<&'static Factories> = std::sync::OnceLock::new();
+
+pub fn install(factories: &'static Factories) {
+    assert!(std::ptr::eq(*FACTORIES.get_or_init(|| factories), factories));
+}
+
+fn factories() -> &'static Factories {
+    FACTORIES.get().expect("conformance backend constructors")
+}
+
+fn backend(mode: Readback) -> (Box<dyn ProbeBackend>, fn64_render::RawDpcAbiSession) {
+    (factories().backend)(mode)
+}
+
+pub fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_wrap_end(mut backend: Box<dyn fn64_render::FullBackend>, session: fn64_render::RawDpcAbiSession) {
+    crate::load_rom(vec![0u8; 0x1000]);
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let tex_addr = 0x2000u32;
+    let fb_addr = 0x10000u32;
+    let width = 8u32;
+    let height = 4u32;
+    let texels: Vec<u8> = (0..16u16)
+        .map(|i| (((i + 1) & 0x1f) << 11) | (((i * 2 + 1) & 0x1f) << 6) | 1)
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram)
+        .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(tex_addr), &texels);
+
+    let _ = fn64_render::RenderBackend::create(
+        backend.as_mut(),
+        &fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        },
+    );
+    set_render_backend(backend, rdram.len());
+    set_raw_dpc_session(session);
+
+    let mut full_words = Vec::new();
+    // SetColorImage: RGBA16, width=8, addr=fb_addr
+    full_words.extend([(0x3fu32 << 24) | (2 << 19) | (width - 1), fb_addr]);
+    // SetScissor: [0,0]..[width*4, height*4]
+    full_words.extend([(0x2du32 << 24), ((width * 4) << 12) | (height * 4)]);
+    // SetTextureImage: RGBA16, width=4, addr=tex_addr
+    full_words.extend([(0x3du32 << 24) | (2 << 19) | 3, tex_addr]);
+    // SetTile: tile 0, RGBA16, line=1, tmem=0
+    full_words.extend([(0x35u32 << 24) | (2 << 19) | (1 << 9), 0]);
+    // SetTileSize: tile 0, 0..3x3 (10.2)
+    full_words.extend([(0x32u32 << 24), (12 << 12) | 12]);
+    // LoadSync
+    full_words.extend([0x26u32 << 24, 0]);
+    // LoadTile: tile 0, 0..3x3 (10.2)
+    full_words.extend([(0x34u32 << 24), (12 << 12) | 12]);
+    // SetOtherMode: COPY cycle (cycle_type = 2 at bits 53:52 -> hi bit 21) + SetCombine (TEXEL0)
+    full_words.extend([(0x2fu32 << 24) | (2 << 20), 0]);
+    full_words.extend([(0x3cu32 << 24) | 0x0012_7fff, 0xffff_f3f8]);
+    let split_word = full_words.len() + 2;
+    // TextureRectangle (0x24): [0,0]..[3,3] inclusive in Copy mode (4x4 texels)
+    full_words.extend([
+        (0x24u32 << 24) | ((3 * 4) << 12) | (3 * 4),
+        0,
+        0,
+        (4u32 << 26) | (1u32 << 10),
+    ]);
+    // FullSync
+    full_words.extend([0x29u32 << 24, 0]);
+
+    let part0 = full_words[..split_word].to_vec();
+    let part1 = full_words[split_word..].to_vec();
+    let seg0_start = 0x8000 - (part0.len() * 4) as u32;
+    let seg0_end = 0x8000u32;
+    let seg1_start = 0x6000u32;
+    let seg1_end = seg1_start + (part1.len() * 4) as u32;
+
+    let mut scratch = vec![0u8; 0x100];
+    let history =
+        fn64_audio::rsp::runtime::RspMachine::new(&mut scratch).take_deferred_dpc_history();
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg0_start, seg0_end, part0),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg1_start, seg1_end, part1),
+    ]);
+    let dispatch =
+        dispatch_raw_dpc_task_batch_via_session(rdram.as_mut_ptr(), runs, &history, None)
+            .expect("valid wrapped raw-DPC task batch must succeed");
+    let (full_sync, observations) = match dispatch {
+        RawDpcTaskBatchDispatch::Complete(sync, obs, _, _) => (sync, obs),
+        RawDpcTaskBatchDispatch::Pending(pending) => {
+            let (sync, _) = poll_pending_raw_dpc_task_batch(pending, true)
+                .err()
+                .expect("blocking wait must complete task batch");
+            (sync, Vec::new())
+        }
+    };
+    assert_eq!(full_sync, fn64_render::DpFullSyncStatus::Reached);
+    assert_eq!(observations.len(), 2);
+
+    // Post-wrap hardware DPC registers must reflect the final segment [seg1_start, seg1_end).
+    let (dpc_start, dpc_end, dpc_current) = with_host(|host| {
+        let f = &mut host.device_fabric;
+        (
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0000))
+                .unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0004))
+                .unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0008))
+                .unwrap(),
+        )
+    });
+    assert_eq!(
+        (dpc_start, dpc_end, dpc_current),
+        (seg1_start, seg1_end, seg1_end)
+    );
+
+    // Verify real non-zero RGBA16 texels reached guest RDRAM at fb_addr.
+    let row0 = fn64_runtime::RdramView::from_storage(&rdram)
+        .read_logical_bytes(fn64_runtime::RdramAddr::from_offset(fb_addr), 8);
+    assert_eq!(row0, &texels[..8]);
+
+    clear_raw_dpc_session();
+    RENDER_BACKEND.with(|cell| {
+        cell.borrow_mut().take();
+    });
+    RDRAM_LEN.with(|cell| cell.set(0));
+}
+
+pub fn xbus_last_word_reaches_the_renderer_once_after_dmem_reuse(backend: Box<dyn fn64_render::FullBackend>, session: fn64_render::RawDpcAbiSession) {
+    use fn64_runtime::{RspMemAddr, RspMemoryBank};
+
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    set_render_backend(backend, rdram.len());
+    set_raw_dpc_session(session);
+    let full_sync = 0xe900_0000_0000_0000u64.to_be_bytes();
+    let program = [
+        0x2402_0ff8u32,
+        0x4082_4000, // START = 0xff8
+        0x2403_0002,
+        0x4083_5800, // select XBUS
+        0x2404_1000,
+        0x4084_4800, // END = 0x1000
+        0xac00_0ff8, // overwrite the opcode before BREAK
+        0x4084_4800, // repeat END
+        0x0000_000d,
+    ];
+    let imem: Vec<_> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+    let first = with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Dmem, 0xff8),
+                &full_sync,
+            )
+            .unwrap();
+        memory
+            .write_bytes(RspMemAddr::from_parts(RspMemoryBank::Imem, 0), &imem)
+            .unwrap();
+        host.device_fabric.evidence_snapshot().next_event_sequence
+    });
+    // SAFETY: the registered RDRAM allocation remains live and exclusive through dispatch.
+    let result =
+        unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+    assert_eq!(result.dp_full_sync, fn64_render::DpFullSyncStatus::Reached);
+    with_host(|host| {
+        let fabric = &host.device_fabric;
+        assert_eq!(
+            &fabric.rsp_memory().bank(RspMemoryBank::Dmem)[0xff8..],
+            &[0; 8]
+        );
+        let state = fabric.snapshot();
+        assert_eq!(
+            (state.dpc_start, state.dpc_current, state.dpc_end),
+            (0xff8, 0x1000, 0x1000)
+        );
+        assert!(state.pending_dpc.is_none());
+        // One fabric token. A batch also reserves a site and interrupt for FullSync.
+        let span = if raw_dpc_task_batch_enabled() { 3 } else { 1 };
+        assert_eq!(
+            host.device_fabric.evidence_snapshot().next_event_sequence,
+            first + span
+        );
+    });
+    let events = crate::copy_rsp_rdp_observations();
+    assert!(!events.is_empty());
+    if raw_dpc_task_batch_enabled() {
+        assert_eq!(events.len(), 1);
+    }
+    for event in events {
+        assert_eq!(
+            event.kind,
+            RspRdpObservationKind::XbusDpcCommitted {
+                start: 0xff8,
+                end: 0x1000,
+                command_sha256: Sha256::digest(full_sync).into(),
+            }
+        );
+    }
+    drop_backends();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
+
+// Preserve the packet fixture's historical libtest names in the conformance driver.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! captured_packet_cases {
+    ($cases:ident) => {
+        $cases!($crate::raw_dpc_session_integration,
+            a_real_wm2000_packet_replayed_through_wgpu_backend,
+            a_trimmed_wm2000_packet_fails_the_census_identity_control,
+            the_wm2000_image_comparator_detects_a_single_perturbed_pixel,
+            wm2000_frame_zero_agrees_exactly_when_alpha_dither_is_disabled,
+            wm2000_frame_zero_blender_runs_and_the_residual_is_oracle_dither,
+            wm2000_frame_zero_combiner_constant_probe,
+            wm2000_frame_zero_compared_against_the_reference_rasterizer,
+            wm2000_frame_zero_oracle_split_is_a_property_of_its_noise_seed,
+            wm2000_frame_zero_palette_invariance_probe,
+            wm2000_frame_zero_palette_invariance_reference_control,
+            wm2000_frame_zero_pattern_alpha_dither_is_refused_by_name_not_compared,
+            wm2000_frame_zero_primitive_color_response_sweep,
+            wm2000_frame_zero_texture_data_sensitivity_probe,
+        );
+    };
+}
+
+// The workspace may enable these features through other dependents of the ABI.
+// Register cases against the ABI's actual build, including in workspace runs.
+#[cfg(feature = "recomp-rs")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_recomp_rs {
+    ($($case:item)*) => { $($case)* };
+}
+#[cfg(not(feature = "recomp-rs"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_recomp_rs {
+    ($($case:item)*) => {  };
+}
+#[cfg(feature = "field-costs")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_field_costs {
+    ($($case:item)*) => { $($case)* };
+}
+#[cfg(not(feature = "field-costs"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_field_costs {
+    ($($case:item)*) => {  };
 }

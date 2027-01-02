@@ -16,7 +16,7 @@ use super::rdp_cost_shadow;
 
 thread_local! {
     static WALKER: Cell<RdpWorkWalker> = const { Cell::new(RdpWorkWalker::new()) };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "render-test-support"))]
     static TEST_POLICY: Cell<Option<RdpRetirementPolicyId>> = const { Cell::new(None) };
 }
 
@@ -24,7 +24,7 @@ thread_local! {
 /// name, or [`RdpRetirementPolicyId::DEFAULT`].
 pub fn rdp_retirement_policy() -> RdpRetirementPolicyId {
     static POLICY: OnceLock<RdpRetirementPolicyId> = OnceLock::new();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "render-test-support"))]
     if let Some(policy) = TEST_POLICY.get() {
         return policy;
     }
@@ -117,7 +117,7 @@ pub(crate) fn forget_drawing_state() {
 }
 
 /// Choose this test thread's policy.
-#[cfg(test)]
+#[cfg(any(test, feature = "render-test-support"))]
 pub(crate) fn set_test_policy(policy: RdpRetirementPolicyId) {
     TEST_POLICY.set(Some(policy));
 }

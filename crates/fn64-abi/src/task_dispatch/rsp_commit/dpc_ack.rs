@@ -300,7 +300,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(feature = "render-test-support")]
 pub(crate) fn unwind_refused_dpc_cancellations() -> u64 {
     UNWIND_REFUSED_DPC_CANCELLATIONS.with(std::cell::Cell::get)
 }

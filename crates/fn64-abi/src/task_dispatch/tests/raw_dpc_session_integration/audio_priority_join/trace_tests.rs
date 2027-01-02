@@ -2,8 +2,7 @@ use super::*;
 
 use fn64_runtime::rcp_trace::{self as trace, Event};
 
-#[test]
-fn rcp_trace_links_batch_to_retirement_and_labels_rsp_dma() {
+pub fn rcp_trace_links_batch_to_retirement_and_labels_rsp_dma() {
     const LIST: u32 = 0x0010_0000;
     crate::load_rom(Vec::new());
     let previous =
@@ -154,17 +153,14 @@ fn assert_signal(task: bool, poll: bool) {
     assert_eq!(writes, [(0x1004, if poll { 8 } else { 2 })]);
 }
 
-#[test]
-fn rcp_trace_shim_signal() {
+pub fn rcp_trace_shim_signal() {
     assert_signal(true, false)
 }
 
-#[test]
-fn rcp_trace_resumed_signal() {
+pub fn rcp_trace_resumed_signal() {
     assert_signal(false, true)
 }
 
-#[test]
-fn rcp_trace_raw_signal() {
+pub fn rcp_trace_raw_signal() {
     assert_signal(false, false)
 }

@@ -65,5 +65,14 @@ pub fn pump_stages_timed() -> bool {
     time_pump_stages()
 }
 
+#[cfg(any(test, feature = "render-test-support"))]
+#[path = "tests/render.rs"]
+mod render_fixtures;
+#[cfg(test)]
+use render_fixtures::{install_running_task_lineage, prepare_renderer_rdram};
+#[cfg(feature = "render-test-support")]
+#[doc(hidden)]
+pub use render_fixtures::raw_dpc_session_integration;
+
 #[cfg(test)]
 mod tests;

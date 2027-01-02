@@ -252,6 +252,19 @@ runs them, except what `affected_gate` leaves out of an affected-scope gate (bel
 main-watch's `--full` gate runs every lane on every new `main`, then bisects and reverts. A feature configuration broken only by two lanes together reaches
 `main` and stays there until that pass, as a workspace test failure already does.
 
+The ABI lane runs the cross-backend tests in `fn64-render-conformance`. Run
+`cargo nextest run -p fn64-render-conformance --test abi_render --test determinism_gate --test session_teardown`
+for the default set. The same command accepts `--features recomp-rs` or
+`--features dynamic-mapped-runtime,issue-clock-test`. The field-cost lane also selects the
+drawing-join case. The conformance driver supplies the concrete renderers and registers the
+tests under their original names. The ABI's `render-test-support` feature keeps fixtures that
+need private dispatch state inside the ABI, with no dependency on wgpu. Cargo can enable ABI
+features through another member in a workspace run, so the ABI controls registration of
+feature-specific cases.
+
+Nextest starts the shell's covered-window child and long save-history tests early so their
+waits overlap other tests. The window timing and child-process checks remain in the test.
+
 A lane's `affected_gate` field says what an affected-scope gate (one that gates only the changed
 crates and their reverse dependencies) does with it: `run`, the default, `shadow` or `skip`. A shadow lane
 still runs and can still fail the gate. Each of its commands also adds a line (run id, HEAD,
@@ -850,7 +863,7 @@ gated. Linux and Windows columns say what the other platforms need.
 | `fn64-abi` `profile.rs` ctor section | bound to object format | `.init_array` (already) | `.CRT$XCU` |
 | `fn64-abi` `slow_batch_probe.rs` raw clock and thread id | gated diagnostic | `clock_gettime(CLOCK_MONOTONIC_RAW)`, `gettid` | `QueryPerformanceCounter`, `GetCurrentThreadId` |
 | `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
-| `fn64-abi` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283); until then the `session_teardown` binary is empty |
+| `fn64-render-conformance` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283); until then the `session_teardown` binary is empty |
 | `fn64-abi` `tests/c_smoke.rs` link-line fallback | gated test helper | present | MSVC library list |
 | `crates/fn64-abi/examples/raw_worker_state.rs` | bound dev tool (Mach thread info) | none | none |
 | `fn64-shell` `app_identity.rs` Dock icon (objc2) | bound (AppKit) | none: winit window icon | none: winit window icon |

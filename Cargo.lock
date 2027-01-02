@@ -1028,9 +1028,7 @@ dependencies = [
  "fn64-diag",
  "fn64-render",
  "fn64-render-reference",
- "fn64-render-wgpu",
  "fn64-runtime",
- "fn64-ui",
  "libc",
  "proptest",
  "sha2",
@@ -1278,15 +1276,20 @@ dependencies = [
 name = "fn64-render-conformance"
 version = "0.1.0"
 dependencies = [
+ "corosensei",
+ "fn64-abi",
+ "fn64-audio",
  "fn64-render",
  "fn64-render-ir",
  "fn64-render-reference",
  "fn64-render-rt64",
  "fn64-render-wgpu",
  "fn64-runtime",
+ "fn64-ui",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
 ]
 
@@ -1319,7 +1322,6 @@ dependencies = [
  "fn64-release-harness",
  "fn64-render",
  "fn64-render-reference",
- "fn64-render-wgpu",
  "fn64-runtime",
  "serde",
  "serde_json",

@@ -449,7 +449,8 @@ jobs:
       - run: cargo nextest run -p fn64-render-wgpu --features host-gpu-tests,conformance-runner,rt64-port-characterization
       # cfg(macos) test code: proc_taskinfo thread census and virtual-size
       # reclamation, QoS, Mach-O init section.
-      - run: cargo nextest run -p fn64-abi --test session_teardown --test c_smoke
+      - run: cargo nextest run -p fn64-abi --test c_smoke
+      - run: cargo nextest run -p fn64-render-conformance --test session_teardown
       # AppKit dock icon, CLOCK_MONOTONIC_RAW census anchor, renamex_np no-clobber.
       - run: cargo nextest run -p fn64-shell
       # Cmd-key mapping in the winit translator.

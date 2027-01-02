@@ -99,22 +99,19 @@ const TARGETLESS_FILL: [u32; 2] = [0xF600_4004, 0];
 /// LoadTLUT with no texture image and no color image.
 const TARGETLESS_LOAD_TLUT: [u32; 2] = [0x3000_0000, 0x0700_4000];
 
-#[test]
-fn a_rejected_fill_rolls_back_before_the_guest_parks() {
+pub fn a_rejected_fill_rolls_back_before_the_guest_parks() {
     let (report, status) = guest_submits(&TARGETLESS_FILL, false);
     assert_eq!(report.export, "plan_raw_dpc", "{report}");
     assert_eq!(status, 0x400);
 }
 
-#[test]
-fn a_rejected_load_tlut_rolls_back_before_the_guest_parks() {
+pub fn a_rejected_load_tlut_rolls_back_before_the_guest_parks() {
     let (report, status) = guest_submits(&TARGETLESS_LOAD_TLUT, false);
     assert_eq!(report.export, "plan_raw_dpc", "{report}");
     assert_eq!(status, 0x400);
 }
 
-#[test]
-fn a_rejected_xbus_fill_rolls_back_before_the_guest_parks() {
+pub fn a_rejected_xbus_fill_rolls_back_before_the_guest_parks() {
     let (report, status) = guest_submits(&TARGETLESS_FILL, true);
     assert_eq!(report.export, "plan_raw_dpc", "{report}");
     assert_eq!(status, 0x401);
@@ -122,8 +119,7 @@ fn a_rejected_xbus_fill_rolls_back_before_the_guest_parks() {
 
 /// The whole commands before a cut one are dispatched under a shortened range.
 /// Rejecting them must undo the END the guest wrote, not the shortened one.
-#[test]
-fn a_rejected_prefix_of_a_cut_range_rolls_back_the_written_end() {
+pub fn a_rejected_prefix_of_a_cut_range_rolls_back_the_written_end() {
     let words = [TARGETLESS_FILL[0], TARGETLESS_FILL[1], 0x2400_0000, 0];
     let (report, status) = guest_submits(&words, false);
     assert_eq!(report.export, "plan_raw_dpc", "{report}");
@@ -132,8 +128,7 @@ fn a_rejected_prefix_of_a_cut_range_rolls_back_the_written_end() {
 
 /// A FullSync that finds the DP completion slot taken is refused before the
 /// backend is entered.
-#[test]
-fn a_full_sync_refused_by_a_busy_dp_rolls_back_before_the_guest_parks() {
+pub fn a_full_sync_refused_by_a_busy_dp_rolls_back_before_the_guest_parks() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -159,8 +154,7 @@ fn a_full_sync_refused_by_a_busy_dp_rolls_back_before_the_guest_parks() {
 
 /// The fabric and the capture type validate the same ranges, so no MMIO write
 /// reaches this refusal. Hand the capture fewer words than its range holds.
-#[test]
-fn a_refused_capture_admission_rolls_back_before_the_guest_parks() {
+pub fn a_refused_capture_admission_rolls_back_before_the_guest_parks() {
     for source in [
         fn64_runtime::DpcSubmissionSource::Rdram,
         fn64_runtime::DpcSubmissionSource::Dmem,
@@ -211,8 +205,7 @@ fn guest_batch_fault(rdram: &mut [u8], words: Vec<u32>) -> crate::GuestCrashRepo
     })
 }
 
-#[test]
-fn a_task_batch_the_planner_rejects_leaves_no_transaction() {
+pub fn a_task_batch_the_planner_rejects_leaves_no_transaction() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend(rdram.len());
@@ -225,12 +218,11 @@ fn a_task_batch_the_planner_rejects_leaves_no_transaction() {
 
 /// The first member is active in the fabric while the backend executes, so an
 /// execution failure is the batch refusal that owns a live transaction.
-#[test]
-fn a_task_batch_the_backend_fails_rolls_back_before_the_guest_parks() {
+pub fn a_task_batch_the_backend_fails_rolls_back_before_the_guest_parks() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let (backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+        backend(Readback::Default);
     set_render_backend(failing_batch_backend(backend), rdram.len());
     set_raw_dpc_session(session);
     let before = crate::device_snapshot();

@@ -18,6 +18,8 @@ default = []
 # Tests only: lets a host crate's tests select the issue clock. Enable it from
 # `[dev-dependencies]`, never from a shipped build.
 issue-clock-test = []
+# Private dispatch probes for the cross-backend integration suite.
+render-test-support = []
 recomp-rs = ["dep:fn64-cpu-runtime"]
 dynamic-mapped-runtime = ["recomp-rs", "fn64-cpu-runtime/dynamic-mapped-runtime"]
 # The field probe's check of native turns (#1122). No other build turns it on.
@@ -80,18 +82,6 @@ fn64-clock-fixtures = { path = "tests/clock-code" }
 # docs/DECOUPLING.md.
 fn64-render-reference = { path = "../fn64-render-reference" }
 fn64-cpu-runtime = { path = "../fn64-cpu-runtime", features = ["dev-interpreter"] }
-# Only for tests proving the T4 raw-DPC session routing
-# (`set_raw_dpc_session`/`try_dispatch_raw_dpc_via_session`) actually reaches
-# a real plan/execute/publish backend end-to-end. Same rule as
-# fn64-render-reference above: never a non-test dependency. `WgpuBackend`'s
-# raw-DPC seam is pure Rust (`RawDpcCoordinator`/`PhysicalTmemState`, no GPU
-# device), so no `host-gpu-tests` feature or real adapter is needed here.
-fn64-render-wgpu = { path = "../fn64-render-wgpu" }
-# Only for `determinism_gate` tests verifying declarative `SettingDecl` scopes
-# and mechanical `simulation_settings_digest` folding for Simulation LOD/fog
-# hooks vs Presentation-only fog/audio packs (`default-features = false` avoids
-# pulling winit/wgpu into dev-deps).
-fn64-ui = { path = "../fn64-ui", default-features = false }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_System_SystemServices"] }
