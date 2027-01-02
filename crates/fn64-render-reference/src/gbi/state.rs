@@ -763,7 +763,7 @@ impl Tmem {
             }
             G_IM_SIZ_32B => {
                 // The load validates the descriptor's base (`tmem.rs`
-                // `assert_split_bank_load_base`); a later row wraps inside
+                // `check_split_bank_load_base`); a later row wraps inside
                 // its 2 KiB half.
                 let [r, g, b, a] = value.to_be_bytes();
                 let low = (base + x * 2) & (TMEM_HALF_BYTES - 1);
@@ -783,18 +783,20 @@ impl Tmem {
         row: usize,
         odd_row: bool,
         yuyv: [u8; 4],
-    ) {
+    ) -> Result<(), RenderError> {
         let base = Self::row_base(tile, row);
-        assert!(
-            base < TMEM_HALF_BYTES,
-            "YUV texture load base {base:#05x} is outside low TMEM"
-        );
+        if base >= TMEM_HALF_BYTES {
+            return Err(decode_error(format!(
+                "YUV texture load base {base:#05x} is outside low TMEM"
+            )));
+        }
         let low = (base + pair * 2) & (TMEM_HALF_BYTES - 1);
         let [y0, u, y1, v] = yuyv;
         self.write_byte(low, odd_row, u);
         self.write_byte(low + 1, odd_row, v);
         self.write_byte(low + TMEM_HALF_BYTES, odd_row, y0);
         self.write_byte(low + TMEM_HALF_BYTES + 1, odd_row, y1);
+        Ok(())
     }
 
     #[inline]
@@ -839,17 +841,24 @@ impl Tmem {
         }
     }
 
-    pub(super) fn write_tlut(&mut self, base_word: u16, index: usize, value: u16) {
-        assert!(
-            base_word >= 256,
-            "G_LOADTLUT destination word {base_word} is outside high TMEM"
-        );
+    pub(super) fn write_tlut(
+        &mut self,
+        base_word: u16,
+        index: usize,
+        value: u16,
+    ) -> Result<(), RenderError> {
+        if base_word < 256 {
+            return Err(decode_error(format!(
+                "G_LOADTLUT destination word {base_word} is outside high TMEM"
+            )));
+        }
         let base = usize::from(base_word) * 8 + index * 8;
         let [hi, lo] = value.to_be_bytes();
         for bank in 0..4 {
             self.write_byte(base + bank * 2, false, hi);
             self.write_byte(base + bank * 2 + 1, false, lo);
         }
+        Ok(())
     }
 
     pub(super) fn read_tlut(&self, index: usize, mode: u8) -> [u8; 4] {

@@ -830,18 +830,18 @@ fn load_tlut_count_uses_all_ten_wire_bits() {
     // Public gbi.h encodes `count - 1` directly, without quarter-texel
     // scaling. Discarding the low two bits turns the normal 256-entry CI8
     // palette into 64 entries.
-    assert_eq!(load_tlut_span(0, 255 << 14, 1), (0, 256));
-    assert_eq!(load_tlut_span(0, 1023 << 14, 1), (0, 1024));
-    assert_eq!(load_tlut_span(0, 15 << 14, 1), (0, 16));
-    assert_eq!(load_tlut_span(568 << 14, 583 << 14, 1), (568, 16));
-    assert_eq!(load_tlut_span(1023 << 14, 1023 << 14, 1), (1023, 1));
-    assert_eq!(load_tlut_span(3 << 14 | 5 << 2, 18 << 14 | 5 << 2, 13), (68, 16));
+    assert_eq!(load_tlut_span(0, 255 << 14, 1).unwrap(), (0, 256));
+    assert_eq!(load_tlut_span(0, 1023 << 14, 1).unwrap(), (0, 1024));
+    assert_eq!(load_tlut_span(0, 15 << 14, 1).unwrap(), (0, 16));
+    assert_eq!(load_tlut_span(568 << 14, 583 << 14, 1).unwrap(), (568, 16));
+    assert_eq!(load_tlut_span(1023 << 14, 1023 << 14, 1).unwrap(), (1023, 1));
+    assert_eq!(load_tlut_span(3 << 14 | 5 << 2, 18 << 14 | 5 << 2, 13).unwrap(), (68, 16));
 }
 
 #[test]
-#[should_panic(expected = "G_LOADTLUT reversed S span")]
 fn load_tlut_rejects_an_inverted_palette() {
-    load_tlut_span(5 << 14, 4 << 14, 1);
+    let error = load_tlut_span(5 << 14, 4 << 14, 1).unwrap_err();
+    assert!(error.to_string().contains("G_LOADTLUT reversed S span"));
 }
 
 
@@ -1033,7 +1033,7 @@ fn yuv_tmem_splits_chroma_low_and_luma_high() {
         line: 1,
         ..Default::default()
     };
-    storage.write_yuv_pair(tile, 0, 0, false, [0x10, 0x20, 0x30, 0x40]);
+    storage.write_yuv_pair(tile, 0, 0, false, [0x10, 0x20, 0x30, 0x40]).unwrap();
     assert_eq!(&storage.bytes[0..2], &[0x20, 0x40]);
     assert_eq!(
         &storage.bytes[TMEM_HALF_BYTES..TMEM_HALF_BYTES + 2],
@@ -1043,7 +1043,6 @@ fn yuv_tmem_splits_chroma_low_and_luma_high() {
     assert_eq!(texture.sample(0, 0), [0x10, 0x20, 0x40, 255]);
     assert_eq!(texture.sample(1, 0), [0x30, 0x20, 0x40, 255]);
 }
-
 
 #[test]
 fn load_and_render_tiles_share_snapshotted_tmem_beyond_extent() {
@@ -1074,7 +1073,8 @@ fn load_and_render_tiles_share_snapshotted_tmem_beyond_extent() {
         7,
         u32::from(G_LOADBLOCK) << 24,
         (7 << 24) | (3 << 12),
-    );
+    )
+    .unwrap();
     // A separate render tile reinterprets the same TMEM word. Its active
     // clamp extent is only two texels, but mask=2 deliberately addresses
     // all four loaded texels.
@@ -1177,7 +1177,7 @@ fn ci4_samples_quadricated_tlut_at_palette_bank_address() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_4B, 1);
-    storage.write_tlut(256, 0x21, 0xf801);
+    storage.write_tlut(256, 0x21, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
     assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
 }
@@ -1194,7 +1194,7 @@ fn i16_uses_both_bytes_without_a_tlut_and_the_high_index_with_one() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x12f0);
-    storage.write_tlut(256, 0x12, 0xf801);
+    storage.write_tlut(256, 0x12, 0xf801).unwrap();
     let storage = std::rc::Rc::new(storage);
     let indexed = TmemTexture::new(storage.clone(), tile, 2);
     assert_eq!(indexed.sample(0, 0), [255, 0, 0, 255]);
@@ -1236,7 +1236,7 @@ fn tlut_mode_palettizes_eight_bit_texels_regardless_of_tile_format() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_8B, 0x42);
-    storage.write_tlut(256, 0x42, 0xf801);
+    storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
     assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
 }
@@ -1273,7 +1273,7 @@ fn tlut_mode_palettizes_sixteen_bit_texels_through_the_high_byte() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x42ff);
-    storage.write_tlut(256, 0x42, 0xf801);
+    storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
     assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
 }
@@ -1296,7 +1296,7 @@ fn tlut_mode_sixteen_bit_ignores_the_low_byte_and_the_declared_format() {
                 ..Default::default()
             };
             storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x4200 | u32::from(low));
-            storage.write_tlut(256, 0x42, 0xf801);
+            storage.write_tlut(256, 0x42, 0xf801).unwrap();
             let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
             assert_eq!(
                 texture.sample(0, 0),
@@ -1320,7 +1320,7 @@ fn tlut_mode_sixteen_bit_honors_the_ia16_palette_mode() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x42ff);
-    storage.write_tlut(256, 0x42, 0x807f);
+    storage.write_tlut(256, 0x42, 0x807f).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 3);
     assert_eq!(texture.sample(0, 0), [0x80, 0x80, 0x80, 0x7f]);
 }
@@ -1341,7 +1341,7 @@ fn tlut_mode_still_refuses_thirty_two_bit_texels() {
         ..Default::default()
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_32B, 0x42ff_1234);
-    storage.write_tlut(256, 0x42, 0xf801);
+    storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
     let _ = texture.sample(0, 0);
 }
@@ -1395,7 +1395,6 @@ fn load_tile_uses_settimg_stride_and_tile_coordinate_origin() {
     assert_eq!(decoded.sample(3.0, 1.0), [70, 71, 72, 255]);
 }
 
-
 #[test]
 fn load_tile_preserves_equal_fractional_bounds_as_subtexel_origin() {
     let base = 0x100usize;
@@ -1430,14 +1429,14 @@ fn load_tile_preserves_equal_fractional_bounds_as_subtexel_origin() {
         0,
         (u32::from(G_LOADTILE) << 24) | (5 << 12) | 2,
         (9 << 12) | 2,
-    );
+    )
+    .unwrap();
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("fractional tile must bind");
     assert_eq!(texture.origin_s, 1.25);
     assert_eq!(texture.origin_t, 0.5);
     assert_eq!(texture.sample(1.25, 0.5), [20, 20, 20, 20]);
     assert_eq!(texture.sample(2.25, 0.5), [30, 30, 30, 30]);
 }
-
 
 #[test]
 fn load_tile_unequal_fractional_edges_select_integer_span_and_retain_bounds() {
@@ -1461,12 +1460,12 @@ fn load_tile_unequal_fractional_edges_select_integer_span_and_retain_bounds() {
         0,
         u32::from(G_LOADTILE) << 24,
         2 << 12,
-    );
+    )
+    .unwrap();
     assert_eq!((tex.tiles[0].uls, tex.tiles[0].lrs), (0, 2));
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("fractional tile must bind");
     assert_eq!(texture.sample(0.0, 0.0), [0x7f; 4]);
 }
-
 
 #[test]
 fn load_tile_uses_rgba32_load_tile_for_split_storage() {
@@ -1498,7 +1497,8 @@ fn load_tile_uses_rgba32_load_tile_for_split_storage() {
         7,
         u32::from(G_LOADTILE) << 24,
         (7 << 24) | (4 << 12),
-    );
+    )
+    .unwrap();
     tex.tiles[0] = Tile {
         fmt: G_IM_FMT_RGBA,
         siz: G_IM_SIZ_32B,
@@ -1537,7 +1537,8 @@ fn load_block_counts_source_sized_texels_with_mismatched_load_tile() {
         7,
         u32::from(G_LOADBLOCK) << 24,
         (7 << 24) | (4 << 12) | 0x3ff,
-    );
+    )
+    .unwrap();
     assert_eq!(&tex.tmem.bytes[4088..], &[8, 9, 10, 11, 12, 13, 14, 15]);
     assert_eq!(&tex.tmem.bytes[..8], &[16, 17, 18, 19, 20, 21, 22, 23]);
     assert!(tex.tmem.valid[8..4088].iter().all(|&mask| mask == 0));
@@ -1569,7 +1570,8 @@ fn rgba32_image_through_sixteen_bit_load_tile_restarts_mirroring_each_row() {
         7,
         (u32::from(G_LOADTILE) << 24) | (4 << 12) | 4,
         (7 << 24) | (20 << 12) | 8,
-    );
+    )
+    .unwrap();
     assert_eq!(
         &tex.tmem.bytes[..16],
         &[44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59],
@@ -1597,17 +1599,16 @@ fn rgba32_mirrored_load_checks_the_padded_last_row_before_writing() {
     };
     // Two five-texel rows fit in 40 bytes, but their last DMA word
     // extends through byte 43. No partial load or bounds update may land.
-    let error = panic_text(|| {
-        load_tile_into_tmem(
-            &[0; 40],
-            &mut tex,
-            &[0; 16],
-            7,
-            u32::from(G_LOADTILE) << 24,
-            (7 << 24) | (16 << 12) | 4,
-        );
-    });
-    assert!(error.contains("G_LOADTILE source texel 10 exceeds RDRAM"), "{error}");
+    let error = load_tile_into_tmem(
+        &[0; 40],
+        &mut tex,
+        &[0; 16],
+        7,
+        u32::from(G_LOADTILE) << 24,
+        (7 << 24) | (16 << 12) | 4,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("G_LOADTILE source texel 10 exceeds RDRAM"), "{error}");
     assert!(!tex.tmem.is_initialized());
     assert_eq!(tex.tiles[7].lrs, 99);
 }
@@ -1629,7 +1630,8 @@ fn rgba32_block_through_sixteen_bit_tile_keeps_advancing_dxt_outside_mirrored_ro
         7,
         u32::from(G_LOADBLOCK) << 24,
         (7 << 24) | (4 << 12) | 0x400,
-    );
+    )
+    .unwrap();
     assert_eq!(&tex.tmem.valid[2048..2056], &[0xff; 8]);
     assert_eq!(&tex.tmem.valid[2060..2064], &[0xff; 4]);
 }
@@ -1671,7 +1673,8 @@ fn rgba32_load_block_packs_every_source_word_into_contiguous_half_slots() {
         7,
         u32::from(G_LOADBLOCK) << 24,
         (7 << 24) | (((WIDTH * HEIGHT - 1) as u32) << 12) | 0x200,
-    );
+    )
+    .unwrap();
     tex.tiles[0] = Tile {
         fmt: G_IM_FMT_RGBA,
         siz: G_IM_SIZ_32B,
@@ -1819,7 +1822,8 @@ fn loaded_i8_tex(rdram: &mut [u8], width: u16) -> TexState {
         0,
         u32::from(G_LOADTILE) << 24,
         (3 << 2) << 12 | (3 << 2),
-    );
+    )
+    .unwrap();
     tex
 }
 
@@ -1844,9 +1848,9 @@ fn load_tile_and_block_no_op_spans_leave_tmem_and_tile_size_untouched() {
         let mut after = tex.clone();
         let w0 = u32::from(opcode) << 24 | w0;
         if opcode == G_LOADTILE {
-            load_tile_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1);
+            load_tile_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1).unwrap();
         } else {
-            load_block_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1);
+            load_block_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1).unwrap();
         }
         assert!(*after.tmem == *tex.tmem, "[{label}] TMEM must be unchanged");
         assert_eq!(after.tiles[0], tile_before, "[{label}] tile size must be unchanged");
@@ -1867,7 +1871,8 @@ fn load_tile_inverted_s_wraps_to_a_real_3074_texel_row() {
         0,
         u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
         0,
-    );
+    )
+    .unwrap();
     for x in [0usize, 1, 2047, 3073] {
         assert_eq!(
             tex.tmem.bytes[Tmem::physical_byte(x, false)],
@@ -1897,7 +1902,8 @@ fn load_block_large_inversion_wraps_to_a_real_count() {
         0,
         u32::from(G_LOADBLOCK) << 24 | 2100 << 12,
         0,
-    );
+    )
+    .unwrap();
     for x in [0usize, 1996] {
         assert_eq!(
             tex.tmem.bytes[Tmem::physical_byte(x, false)],
@@ -1924,7 +1930,8 @@ fn wrapped_loads_transfer_the_final_dma_word_whole() {
         0,
         u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
         0,
-    );
+    )
+    .unwrap();
     for x in 3074..3080 {
         let address = Tmem::physical_byte(x, false);
         assert_eq!(tex.tmem.valid[address], u8::MAX, "LoadTile tail byte {x} is written");
@@ -1941,7 +1948,8 @@ fn wrapped_loads_transfer_the_final_dma_word_whole() {
         0,
         u32::from(G_LOADBLOCK) << 24 | 2100 << 12,
         0,
-    );
+    )
+    .unwrap();
     for x in 1997..2000 {
         let address = Tmem::physical_byte(x, false);
         assert_eq!(tex.tmem.valid[address], u8::MAX, "LoadBlock tail byte {x} is written");
@@ -1978,7 +1986,8 @@ fn load_block_with_odd_tl_writes_unexchanged_and_reads_back_through_a_zero_origi
         0,
         u32::from(G_LOADBLOCK) << 24 | 4093 << 12 | 1,
         0,
-    );
+    )
+    .unwrap();
     let source = (4 + 4093) * 2;
     for byte in 0..8 {
         assert_eq!(
@@ -2033,7 +2042,8 @@ fn rgba32_load_tile_rows_past_low_tmem_wrap_inside_their_bank() {
         0,
         u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
         1 << 2,
-    );
+    )
+    .unwrap();
     // Independent placement model: texel x of row r puts its R,G at
     // low-half byte (255*8 + r*8 + x*2) mod 2 KiB, exchanged by 4 on odd
     // rows, and its B,A at the same offset in the high half; the last
@@ -2094,7 +2104,8 @@ fn rgba32_load_block_past_1024_texels_lands_only_its_first_1024() {
         0,
         u32::from(G_LOADBLOCK) << 24 | (first as u32) << 12,
         0,
-    );
+    )
+    .unwrap();
     for k in [0usize, 1, 2, 1022, 1023] {
         let source = (first + k) * 4;
         assert_eq!(
@@ -2146,7 +2157,8 @@ fn strided_load_block_drops_words_whose_destination_passes_tmem_end() {
             0,
             u32::from(G_LOADBLOCK) << 24,
             (texels - 1) << 12 | 0x800,
-        );
+        )
+        .unwrap();
         tex
     };
 

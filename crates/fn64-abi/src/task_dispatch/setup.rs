@@ -361,7 +361,9 @@ pub(crate) fn try_with_render_backend<T>(
                 );
             }
             RENDER_LAST_ERROR.with(|last| last.replace(Some(reason.clone())));
-            Err(crate::guest_crash::raise_or_return_fault(
+            // Raw DPC owns a transaction and a speculative RDRAM image here.
+            // Let both drop before the MMIO/shim boundary parks the guest.
+            Err(crate::guest_crash::record_fault(
                 context,
                 format!("{context}: {reason}"),
             ))
@@ -373,7 +375,8 @@ pub(crate) fn with_render_backend<T>(
     context: &'static str,
     operation: impl FnOnce(&mut dyn FullBackend) -> Result<T, fn64_render::RenderError>,
 ) -> T {
-    crate::guest_crash::panic_on_crash(try_with_render_backend(context, operation))
+    try_with_render_backend(context, operation)
+        .unwrap_or_else(|report| crate::guest_crash::park_or_panic(report))
 }
 
 /// Deliver one completed CPU halfword store to the currently registered

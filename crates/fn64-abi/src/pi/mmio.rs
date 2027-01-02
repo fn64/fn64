@@ -1937,8 +1937,7 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
             if let Err(report) = unsafe {
                 crate::task_dispatch::try_dispatch_dpc_submission(rdram, submission, retained_tail)
             } {
-                let _ = crate::guest_crash::park_or_return_fault(report.clone());
-                crate::guest_crash::panic_on_crash::<()>(Err(report));
+                crate::guest_crash::park_or_panic(report);
             }
         }
         fn64_runtime::DeviceMmioWriteEffect::RspStartRequested { pc } => {

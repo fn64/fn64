@@ -586,7 +586,7 @@ unsafe fn try_dispatch_whole_dpc_submission(
     } else {
         unsafe {
             dispatch_captured_raw_rdp(rdram, &words, start, end, xbus, true, &mut transaction, ack)
-        }
+        }?
     };
     complete_committed_dpc(transaction, full_sync, observation, operation);
     Ok(())
@@ -640,7 +640,16 @@ pub(crate) unsafe fn dispatch_raw_rdp_xbus(
         })
         .collect::<Vec<_>>();
     let (full_sync, observation) = unsafe {
-        dispatch_captured_raw_rdp(rdram, &words, start, end, true, true, &mut transaction, ack)
+        crate::guest_crash::panic_on_crash(dispatch_captured_raw_rdp(
+            rdram,
+            &words,
+            start,
+            end,
+            true,
+            true,
+            &mut transaction,
+            ack,
+        ))
     };
     complete_committed_dpc(transaction, full_sync, observation, "dispatch_raw_rdp_xbus");
 }
@@ -668,7 +677,7 @@ pub(crate) unsafe fn dispatch_captured_raw_rdp(
     wait_for_completion: bool,
     transaction: &mut LiveDpcTransaction,
     ack: DpcAckGuard,
-) -> (fn64_render::DpFullSyncStatus, RspRdpObservationKind) {
+) -> Result<(fn64_render::DpFullSyncStatus, RspRdpObservationKind), crate::GuestCrashReport> {
     assert!(
         !words.is_empty() && words.len().is_multiple_of(2),
         "captured RSP DPC submission must contain a nonempty whole number of 64-bit commands"
@@ -747,7 +756,7 @@ pub(crate) unsafe fn dispatch_captured_raw_rdp(
         staged_end as u32,
         "dispatch_captured_raw_rdp",
     );
-    let result = with_render_backend("dispatch_captured_raw_rdp", |backend| {
+    let result = try_with_render_backend("dispatch_captured_raw_rdp", |backend| {
         let status = backend.process_rdp_commands(
             &mut image,
             staging_start as u32,
@@ -759,7 +768,7 @@ pub(crate) unsafe fn dispatch_captured_raw_rdp(
             status,
             dp_full_sync: backend.last_dp_full_sync(),
         })
-    });
+    })?;
     let rendered = require_committed_full_sync_evidence(result, "dispatch_captured_raw_rdp");
     let full_sync = require_matching_raw_dpc_completion(
         require_complete_raw_dpc_scan(inspected, "dispatch_captured_raw_rdp"),
@@ -805,7 +814,7 @@ pub(crate) unsafe fn dispatch_captured_raw_rdp(
     });
     let observation = dpc_observation(xbus, source_start, source_end, words);
     RAW_DPC_STAGING_SCRATCH.with(|cell| *cell.borrow_mut() = image);
-    (full_sync, observation)
+    Ok((full_sync, observation))
 }
 
 pub(crate) fn require_committed_full_sync_evidence(

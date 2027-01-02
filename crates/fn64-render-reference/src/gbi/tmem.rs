@@ -5,8 +5,10 @@
 // imports; see the file-split PR notes.
 #![allow(unused_imports)]
 
+use super::entries::decode_error;
 use super::types::Texture;
 use super::state::*;
+use fn64_render::RenderError;
 
 // --- Texture format decode (F3DEX2-CONCEPTS.md §5.1) --------------------
 //
@@ -105,12 +107,15 @@ pub(super) fn packed_nibble(byte: u8, texel_index: usize) -> u8 {
 
 /// Inclusive integer S endpoints. With SL=0, SH is the public macro's
 /// ten-bit count-minus-one. See HARDWARE-AMBIGUITY, LoadTLUT source span.
-pub(super) fn load_tlut_span(w0: u32, w1: u32, width: u16) -> (usize, usize) {
+pub(super) fn load_tlut_span(w0: u32, w1: u32, width: u16) -> Result<(usize, usize), RenderError> {
     let first = ((w0 >> 14) & 0x3ff) as usize;
     let last = ((w1 >> 14) & 0x3ff) as usize;
-    let count = last.checked_sub(first).expect("G_LOADTLUT reversed S span") + 1;
+    let count = last
+        .checked_sub(first)
+        .ok_or_else(|| decode_error("G_LOADTLUT reversed S span"))?
+        + 1;
     let row = ((w0 >> 2) & 0x3ff) as usize * usize::from(width);
-    (row + first, count)
+    Ok((row + first, count))
 }
 
 #[cfg(test)]
@@ -141,13 +146,13 @@ pub(super) fn source_texel(rdram: &[u8], base: usize, index: usize, size: u8) ->
     }
 }
 
-pub(super) fn assert_texture_source_range(
+pub(super) fn check_texture_source_range(
     rdram: &[u8],
     base: usize,
     last_index: usize,
     size: u8,
     command: &str,
-) {
+) -> Result<(), RenderError> {
     let last_byte = match size {
         G_IM_SIZ_4B => last_index / 2,
         G_IM_SIZ_8B => last_index,
@@ -155,12 +160,16 @@ pub(super) fn assert_texture_source_range(
         G_IM_SIZ_32B => last_index * 4 + 3,
         _ => unreachable!("RDP image size is a two-bit field"),
     };
-    assert!(
-        base.checked_add(last_byte)
-            .is_some_and(|end| end < rdram.len()),
-        "{command} source texel {last_index} exceeds RDRAM length {:#x}",
-        rdram.len()
-    );
+    if base
+        .checked_add(last_byte)
+        .is_none_or(|end| end >= rdram.len())
+    {
+        return Err(decode_error(format!(
+            "{command} source texel {last_index} exceeds RDRAM length {:#x}",
+            rdram.len()
+        )));
+    }
+    Ok(())
 }
 
 /// One raw 12-bit `G_LOADTILE` S/T field, in quarter texels (10.2).
@@ -280,12 +289,12 @@ fn load_mirrored_rows(
     first_texel: usize,
     extent: LoadTileExtent,
     command: &str,
-) {
+) -> Result<(), RenderError> {
     let stride = usize::from(tex.timg_width);
     let texels_per_word = texels_per_dma_word(G_IM_SIZ_32B);
     let words = extent.width.div_ceil(texels_per_word);
     let last = first_texel + (extent.rows - 1) * stride + words * texels_per_word - 1;
-    assert_texture_source_range(rdram, base, last, G_IM_SIZ_32B, command);
+    check_texture_source_range(rdram, base, last, G_IM_SIZ_32B, command)?;
     let tmem = std::rc::Rc::make_mut(&mut tex.tmem);
     for row in 0..extent.rows {
         let source = base + (first_texel + row * stride) * 4;
@@ -297,6 +306,26 @@ fn load_mirrored_rows(
             }
         }
     }
+    Ok(())
+}
+
+fn check_yuv_load(
+    tile: Tile,
+    origin: usize,
+    count: usize,
+    command: &str,
+) -> Result<(), RenderError> {
+    if (tile.fmt, tile.siz) != (G_IM_FMT_YUV, G_IM_SIZ_16B) {
+        return Err(decode_error(format!(
+            "YUV {command} requires a YUV16 load descriptor"
+        )));
+    }
+    if !origin.is_multiple_of(2) || !count.is_multiple_of(2) {
+        return Err(decode_error(format!(
+            "YUV {command} requires an even source origin and texel count"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn load_tile_into_tmem(
@@ -306,35 +335,28 @@ pub(super) fn load_tile_into_tmem(
     tile_index: usize,
     w0: u32,
     w1: u32,
-) {
+) -> Result<(), RenderError> {
     let low_s = QuarterTexel::from_field(w0, 12);
     let low_t = QuarterTexel::from_field(w0, 0);
     let high_s = QuarterTexel::from_field(w1, 12);
     let high_t = QuarterTexel::from_field(w1, 0);
     let Some(LoadTileExtent { width, rows }) = load_tile_extent(low_s, low_t, high_s, high_t)
     else {
-        return;
+        return Ok(());
     };
     let (source_x, source_y) = (low_s.texel().0, low_t.texel().0);
-    assert_ne!(
-        tex.timg_width, 0,
-        "G_LOADTILE decoded before G_SETTIMG latched a source width"
-    );
+    if tex.timg_width == 0 {
+        return Err(decode_error(
+            "G_LOADTILE decoded before G_SETTIMG latched a source width",
+        ));
+    }
     let base = resolve_addr(segments, tex.timg_addr);
     let tile = tex.tiles[tile_index];
     if tex.timg_fmt == G_IM_FMT_YUV {
         let last_index =
             ((source_y + rows - 1) * usize::from(tex.timg_width)) + source_x + width - 1;
-        assert_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE");
-        assert_eq!(
-            (tile.fmt, tile.siz),
-            (G_IM_FMT_YUV, G_IM_SIZ_16B),
-            "YUV G_LOADTILE requires a YUV16 load descriptor"
-        );
-        assert!(
-            source_x.is_multiple_of(2) && width.is_multiple_of(2),
-            "YUV G_LOADTILE requires an even S origin and width"
-        );
+        check_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE")?;
+        check_yuv_load(tile, source_x, width, "G_LOADTILE")?;
         for y in 0..rows {
             let source_row = source_y + y;
             for pair in 0..width / 2 {
@@ -351,7 +373,7 @@ pub(super) fn load_tile_into_tmem(
                         read_u8(rdram, offset + 2),
                         read_u8(rdram, offset + 3),
                     ],
-                );
+                )?;
             }
         }
     } else if uses_mirrored_words(tex.timg_siz, tile) {
@@ -363,13 +385,13 @@ pub(super) fn load_tile_into_tmem(
             source_y * usize::from(tex.timg_width) + source_x,
             LoadTileExtent { width, rows },
             "G_LOADTILE",
-        );
+        )?;
     } else {
         let transferred = width.next_multiple_of(texels_per_dma_word(tex.timg_siz));
         let last_index =
             ((source_y + rows - 1) * usize::from(tex.timg_width)) + source_x + transferred - 1;
-        assert_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE");
-        assert_split_bank_load_base(tile, tex.timg_siz);
+        check_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE")?;
+        check_split_bank_load_base(tile, tex.timg_siz)?;
         for y in 0..rows {
             let source_row = source_y + y;
             for x in 0..transferred {
@@ -395,20 +417,21 @@ pub(super) fn load_tile_into_tmem(
     tile.ult = low_t.0;
     tile.lrs = high_s.0;
     tile.lrt = high_t.0;
+    Ok(())
 }
 
 /// A split-bank 32-bit load requires its descriptor to start in low
 /// TMEM; rows past the half then wrap inside it (`Tmem::write_texel`), as
 /// `fn64-render-wgpu`'s `SplitBankSlot::project` wraps modulo its 512
 /// half-bank slots.
-fn assert_split_bank_load_base(tile: Tile, size: u8) {
-    if size == G_IM_SIZ_32B {
-        assert!(
-            usize::from(tile.tmem) * 8 < TMEM_HALF_BYTES,
+fn check_split_bank_load_base(tile: Tile, size: u8) -> Result<(), RenderError> {
+    if size == G_IM_SIZ_32B && usize::from(tile.tmem) * 8 >= TMEM_HALF_BYTES {
+        return Err(decode_error(format!(
             "32-bit texture load base word {} is outside low TMEM",
             tile.tmem
-        );
+        )));
     }
+    Ok(())
 }
 
 pub(super) fn load_block_into_tmem(
@@ -418,33 +441,26 @@ pub(super) fn load_block_into_tmem(
     tile_index: usize,
     w0: u32,
     w1: u32,
-) {
+) -> Result<(), RenderError> {
     let source_s = TexelIndex::from_block_field(w0, 12);
     let source_t = TexelIndex::from_block_field(w0, 0);
     let high_s = TexelIndex::from_block_field(w1, 12);
     let dxt = (w1 & 0x0fff) as usize;
     let Some(count) = load_block_texel_count(source_s, high_s) else {
-        return;
+        return Ok(());
     };
-    assert_ne!(
-        tex.timg_width, 0,
-        "G_LOADBLOCK decoded before G_SETTIMG latched a source width"
-    );
+    if tex.timg_width == 0 {
+        return Err(decode_error(
+            "G_LOADBLOCK decoded before G_SETTIMG latched a source width",
+        ));
+    }
 
     let start = source_t.0 * usize::from(tex.timg_width) + source_s.0;
     let base = resolve_addr(segments, tex.timg_addr);
     let tile = tex.tiles[tile_index];
     if tex.timg_fmt == G_IM_FMT_YUV {
-        assert_texture_source_range(rdram, base, start + count - 1, tex.timg_siz, "G_LOADBLOCK");
-        assert_eq!(
-            (tile.fmt, tile.siz),
-            (G_IM_FMT_YUV, G_IM_SIZ_16B),
-            "YUV G_LOADBLOCK requires a YUV16 load descriptor"
-        );
-        assert!(
-            start.is_multiple_of(2) && count.is_multiple_of(2),
-            "YUV G_LOADBLOCK requires an even source origin and texel count"
-        );
+        check_texture_source_range(rdram, base, start + count - 1, tex.timg_siz, "G_LOADBLOCK")?;
+        check_yuv_load(tile, start, count, "G_LOADBLOCK")?;
         for offset in (0..count).step_by(2) {
             let word = offset / 8;
             let t_advance = (word * dxt) >> 11;
@@ -467,7 +483,7 @@ pub(super) fn load_block_into_tmem(
                     read_u8(rdram, source_offset + 2),
                     read_u8(rdram, source_offset + 3),
                 ],
-            );
+            )?;
         }
     } else if uses_mirrored_words(tex.timg_siz, tile)
         && (count.div_ceil(texels_per_dma_word(tex.timg_siz)) - 1) * dxt < 0x800
@@ -483,21 +499,21 @@ pub(super) fn load_block_into_tmem(
             start,
             LoadTileExtent { width: count, rows: 1 },
             "G_LOADBLOCK",
-        );
+        )?;
     } else {
         // Table 8 defines DXT stepping per transferred 64-bit word, so the
         // number of command texels per word comes from the source image size,
         // not a deliberately mismatched load descriptor.
         let texels_per_word = texels_per_dma_word(tex.timg_siz);
         let transferred = count.next_multiple_of(texels_per_word);
-        assert_texture_source_range(
+        check_texture_source_range(
             rdram,
             base,
             start + transferred - 1,
             tex.timg_siz,
             "G_LOADBLOCK",
-        );
-        assert_split_bank_load_base(tile, tex.timg_siz);
+        )?;
+        check_split_bank_load_base(tile, tex.timg_siz)?;
         // A 32-bit word fills one slot per split-bank half, so its line
         // stride is two slots per TMEM word.
         let stride = usize::from(tile.line) * if tex.timg_siz == G_IM_SIZ_32B { 2 } else { 1 };
@@ -550,6 +566,7 @@ pub(super) fn load_block_into_tmem(
     tile.ult = source_t.0 as u16;
     tile.lrs = high_s.0 as u16;
     tile.lrt = (dxt as u16) & 0x0fff;
+    Ok(())
 }
 
 #[cfg(test)]

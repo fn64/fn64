@@ -122,10 +122,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         Ok(Some(res)) => res,
         // host-invariant: Segment::Atomic never suspends to PollingTask
         Ok(None) => panic!("atomic RSP dispatch cannot suspend"),
-        Err(report) => {
-            let _ = crate::guest_crash::park_or_return_fault(report.clone());
-            crate::guest_crash::panic_on_crash(Err(report))
-        }
+        Err(report) => crate::guest_crash::park_or_panic(report),
     }
 }
 
@@ -151,10 +148,7 @@ pub(crate) unsafe fn start_pollable_lle(
         )
     } {
         Ok(res) => res,
-        Err(report) => {
-            let _ = crate::guest_crash::park_or_return_fault(report.clone());
-            crate::guest_crash::panic_on_crash(Err(report))
-        }
+        Err(report) => crate::guest_crash::park_or_panic(report),
     }
 }
 
@@ -1386,7 +1380,7 @@ unsafe fn settle_rsp_dp_submissions(
                     &mut transaction,
                     ack,
                 )
-            };
+            }?;
             if let Some(started) = rdp_started {
                 *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
             }

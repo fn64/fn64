@@ -241,8 +241,17 @@ pub(super) fn execute_display_list_f3dex2_state_with_catalog_and_rdp(
     Ok(state)
 }
 
-/// Decode a bounded raw RDP stream. Unlike an RSP display list, opcodes
-/// 0x08..0x0f are variable-width edge/coefficient commands.
+#[cold]
+pub(super) fn decode_error(reason: impl Into<String>) -> RenderError {
+    RenderError::Backend {
+        backend: "reference",
+        reason: reason.into(),
+    }
+}
+
+/// Decode a sentinel-terminated raw RDP stream. All eight triangle layouts
+/// return a reference error on truncated coefficients or a required but
+/// unavailable texture, before publishing any operations.
 pub fn decode_raw_rdp_ops(rdram: &[u8], start: u32) -> Result<Vec<RenderOp>, RenderError> {
     let mut state = fresh_decode_state();
     let mut scratch = rdram.to_vec();
@@ -256,7 +265,7 @@ pub fn decode_raw_rdp_ops(rdram: &[u8], start: u32) -> Result<Vec<RenderOp>, Ren
         None,
         None,
         &mut family,
-    );
+    )?;
     Ok(state.ops)
 }
 
@@ -278,7 +287,16 @@ pub(crate) fn decode_raw_rdp_ops_with_state(
     // guest RDRAM on every task. Measured live with `sample` on WM2000
     // (100% raw-RDP/XBUS submission, ~18,838 tasks/route): this clone alone
     // was ~4.5% of a 10s in-process capture during heavy rasterization.
-    decode_stream_impl(rdram, start, &mut state, true, None, None, None, &mut family);
+    decode_stream_impl(
+        rdram,
+        start,
+        &mut state,
+        true,
+        None,
+        None,
+        None,
+        &mut family,
+    )?;
     rdp_state.commit_task(&state);
     Ok(state.ops)
 }
@@ -303,7 +321,7 @@ pub(crate) fn decode_raw_rdp_range_with_state(
         None,
         None,
         &mut family,
-    );
+    )?;
     rdp_state.commit_task(&state);
     Ok(state.ops)
 }
@@ -480,17 +498,13 @@ pub fn validate_raw_rdp_command_range(
     start: u32,
     end: u32,
 ) -> Result<(), RenderError> {
-    let reject = |reason: String| RenderError::Backend {
-        backend: "reference",
-        reason,
-    };
     if start >= end || !start.is_multiple_of(8) || !end.is_multiple_of(8) {
-        return Err(reject(format!(
+        return Err(decode_error(format!(
             "raw RDP range [{start:#010x}, {end:#010x}) must be nonempty and 8-byte aligned"
         )));
     }
     if end as usize > rdram.len() {
-        return Err(reject(format!(
+        return Err(decode_error(format!(
             "raw RDP range end {end:#010x} exceeds RDRAM length {:#x}",
             rdram.len()
         )));
@@ -549,12 +563,12 @@ pub fn validate_raw_rdp_command_range(
         }
         let width = raw_rdp_command_width(opcode).unwrap_or(8);
         pc = pc.checked_add(width).ok_or_else(|| {
-            reject(format!(
+            decode_error(format!(
                 "raw RDP command at {pc:#010x} overflows address space"
             ))
         })?;
         if pc > end {
-            return Err(reject(format!(
+            return Err(decode_error(format!(
                 "raw RDP {} at {:#010x} is truncated by range end {end:#010x}",
                 raw_rdp_opcode_name(opcode),
                 pc - width

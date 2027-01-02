@@ -6,9 +6,13 @@ use super::tmem::*;
 use super::types::*;
 use super::wire::*;
 use super::*;
-use fn64_render::{MicrocodeDataImageIdentity, TaskAdmissionGeneration, TaskAdmissionSource};
+use fn64_render::{
+    MicrocodeDataImageIdentity, RenderError, TaskAdmissionGeneration, TaskAdmissionSource,
+};
 use sha2::{Digest, Sha256};
 
+/// The geometry interpreter retains its malformed-display-list trap contract.
+/// Raw entries call `decode_stream_impl` directly and propagate the error.
 pub(super) fn decode_stream(
     rdram: &mut [u8],
     dl_addr: u32,
@@ -26,7 +30,8 @@ pub(super) fn decode_stream(
         rsp_memory,
         ucode_catalog,
         family,
-    );
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// Apply public F3DEX2 `gSPDmaRead`/`gSPDmaWrite` wire semantics. The header
@@ -240,42 +245,33 @@ pub(super) fn decode_stream_impl(
     mut rsp_memory: Option<&mut fn64_runtime::RspMemory>,
     ucode_catalog: Option<&F3dex2UcodeCatalog>,
     family: &mut GeometryWireFamily,
-) {
+) -> Result<(), RenderError> {
     assert_eq!(
         state.profile.wire_family(),
         *family,
         "active geometry profile and command wire family diverged"
     );
     let mut pc = resolve_addr(&state.segments, dl_addr);
+    // DPC_END bounds command fetches. Texture sources still see the full image.
+    let limit = raw_rdp_end.unwrap_or(rdram.len()).min(rdram.len());
 
     loop {
-        if let Some(end) = raw_rdp_end {
-            if pc >= end {
-                assert_eq!(
-                    pc, end,
-                    "raw RDP command stream overran end boundary {end:#010x} (landed at {pc:#010x})"
-                );
-                return;
-            }
+        if raw_rdp_end == Some(pc) {
+            break;
         }
-        let command_end = pc.checked_add(8).unwrap_or_else(|| {
-            panic!(
-                "{} display-list PC {pc:#010x} overflows the host address space",
-                family.name()
-            )
-        });
-        assert!(
-            command_end <= rdram.len(),
-            "{} display list is truncated at RDRAM {pc:#010x}: need 8 command bytes, rdram_bytes={}",
-            family.name(),
-            rdram.len()
-        );
+        if limit.saturating_sub(pc) < 8 {
+            return Err(decode_error(format!(
+                "{} display list is truncated at RDRAM {pc:#010x}: need 8 command bytes, rdram_bytes={limit}",
+                if raw_rdp { "raw RDP" } else { family.name() }
+            )));
+        }
         state.cmds_decoded += 1;
-        assert!(
-            state.cmds_decoded <= MAX_DL_COMMANDS,
-            "{} display list exceeded the {MAX_DL_COMMANDS}-command budget at RDRAM {pc:#010x}; cyclic or corrupt command graph",
-            family.name()
-        );
+        if state.cmds_decoded > MAX_DL_COMMANDS {
+            return Err(decode_error(format!(
+                "{} display list exceeded the {MAX_DL_COMMANDS}-command budget at RDRAM {pc:#010x}; cyclic or corrupt command graph",
+                if raw_rdp { "raw RDP" } else { family.name() }
+            )));
+        }
         // Recomp rdram is word-native (see read_u32): each command word is a
         // logical big-endian u32 stored host-native, NOT a flat big-endian
         // byte run.
@@ -361,43 +357,57 @@ pub(super) fn decode_stream_impl(
             // The raw-lane wire spelling was normalized above. The low three
             // bits select shade (4), texture (2), and Z (1).
             opcode @ 0x08..=0x0f if raw_rdp => {
-                let command_pc = pc - 8;
-                let coefficients = decode_rdp_edge_coefficients(rdram, command_pc)
-                    .expect("validated raw RDP edge triangle became truncated during decode");
-                let shade_coefficients = (opcode & 4 != 0).then(|| {
-                    decode_rdp_shade_coefficients(rdram, command_pc + 32)
-                        .expect("validated raw RDP shade triangle became truncated during decode")
+                let truncated = || {
+                    decode_error(format!(
+                        "raw RDP {} at {command_pc:#010x} is truncated",
+                        raw_rdp_opcode_name(opcode)
+                    ))
+                };
+                let stream = &rdram[..limit];
+                let coefficients =
+                    decode_rdp_edge_coefficients(stream, command_pc).ok_or_else(truncated)?;
+                pc = command_pc + 32;
+                let shade_coefficients = if opcode & 4 != 0 {
+                    let shade = decode_rdp_shade_coefficients(stream, pc).ok_or_else(truncated)?;
+                    pc += 64;
+                    Some(shade)
+                } else {
+                    None
+                };
+                let texture_coefficients = if opcode & 2 != 0 {
+                    let texture = decode_rdp_texture_coefficients(stream, pc).ok_or_else(truncated)?;
+                    pc += 64;
+                    Some(texture)
+                } else {
+                    None
+                };
+                let z_coefficients = if opcode & 1 != 0 {
+                    let z = decode_rdp_z_coefficients(stream, pc).ok_or_else(truncated)?;
+                    pc += 16;
+                    Some(z)
+                } else {
+                    None
+                };
+                let texture = texture_coefficients.as_ref().and_then(|_| {
+                    bind_texture_set(
+                        &state.tex,
+                        coefficients.tile,
+                        coefficients.level,
+                        state.other_mode.texture_lut(),
+                    )
                 });
-                let shade_bytes = if opcode & 4 != 0 { 64 } else { 0 };
-                let texture_coefficients = (opcode & 2 != 0).then(|| {
-                    decode_rdp_texture_coefficients(rdram, command_pc + 32 + shade_bytes)
-                        .expect("validated raw RDP texture triangle became truncated during decode")
-                });
-                let z_coefficients = (opcode & 1 != 0).then(|| {
-                    let texture_bytes = if opcode & 2 != 0 { 64 } else { 0 };
-                    decode_rdp_z_coefficients(rdram, command_pc + 32 + shade_bytes + texture_bytes)
-                        .expect("validated raw RDP Z triangle became truncated during decode")
-                });
-                let texture = (opcode & 2 != 0)
-                    .then(|| {
-                        bind_texture_set(
-                            &state.tex,
-                            coefficients.tile,
-                            coefficients.level,
-                            state.other_mode.texture_lut(),
-                        )
-                    })
-                    .flatten();
-                assert!(
-                    opcode & 2 == 0
-                        || texture.is_some()
-                        || !state
-                            .combiner
-                            .mode
-                            .uses_any_texel(state.other_mode.cycle_type()),
-                    "raw RDP textured triangle references tile {} without a decoded G_LOADBLOCK/G_LOADTILE image",
-                    coefficients.tile
-                );
+                // Temporary reference-lane gap. This sampler requires a decoded
+                // image for active texel inputs. The wgpu power-on TMEM model
+                // is documented in HARDWARE-AMBIGUITY.md §6.
+                if texture_coefficients.is_some()
+                    && texture.is_none()
+                    && state.combiner.mode.uses_any_texel(state.other_mode.cycle_type())
+                {
+                    return Err(decode_error(format!(
+                        "raw RDP textured triangle references tile {} without a decoded G_LOADBLOCK/G_LOADTILE image",
+                        coefficients.tile
+                    )));
+                }
                 state.ops.push(RenderOp::RawTriangle(RawRdpTriangle {
                     edge: coefficients,
                     shade: shade_coefficients,
@@ -409,7 +419,6 @@ pub(super) fn decode_stream_impl(
                     blender: active_blender(state),
                     scissor: state.scissor,
                 }));
-                pc += raw_rdp_command_width(opcode).expect("raw triangle width") as usize - 8;
             }
             G_RDPHALF_1 => {
                 // Public gbi.h composes BranchLessZ as G_RDPHALF_1(target)
@@ -1222,16 +1231,16 @@ pub(super) fn decode_stream_impl(
                 t.lrt = lrt;
             }
             G_LOADTLUT => {
-                let (first, count) = load_tlut_span(w0, w1, state.tex.timg_width);
+                let (first, count) = load_tlut_span(w0, w1, state.tex.timg_width)?;
                 let base = resolve_addr(&state.segments, state.tex.timg_addr) + 2 * first;
-                assert_texture_source_range(rdram, base, count - 1, G_IM_SIZ_16B, "G_LOADTLUT");
+                check_texture_source_range(rdram, base, count - 1, G_IM_SIZ_16B, "G_LOADTLUT")?;
                 let tile_index = ((w1 >> 24) & 0x07) as usize;
                 let tmem_base = state.tex.tiles[tile_index].tmem;
                 let mut tlut = Vec::with_capacity(count);
                 for i in 0..count {
                     let px = read_u16(rdram, base + i * 2);
                     tlut.push(rgba5551_to_rgba8888(px));
-                    std::rc::Rc::make_mut(&mut state.tex.tmem).write_tlut(tmem_base, i, px);
+                    std::rc::Rc::make_mut(&mut state.tex.tmem).write_tlut(tmem_base, i, px)?;
                 }
                 state.tex.tlut = tlut;
                 let tile = &mut state.tex.tiles[tile_index];
@@ -1248,9 +1257,9 @@ pub(super) fn decode_stream_impl(
                 // format, extent, or tile number.
                 let tile = ((w1 >> 24) & 0x07) as usize;
                 if opcode == G_LOADTILE {
-                    load_tile_into_tmem(rdram, &mut state.tex, &state.segments, tile, w0, w1);
+                    load_tile_into_tmem(rdram, &mut state.tex, &state.segments, tile, w0, w1)?;
                 } else {
-                    load_block_into_tmem(rdram, &mut state.tex, &state.segments, tile, w0, w1);
+                    load_block_into_tmem(rdram, &mut state.tex, &state.segments, tile, w0, w1)?;
                 }
             }
             G_MOVEMEM => {
@@ -1372,6 +1381,12 @@ pub(super) fn decode_stream_impl(
                 });
             }
             G_TEXRECT | G_TEXRECTFLIP => {
+                if raw_rdp && limit - pc < 8 {
+                    return Err(decode_error(format!(
+                        "raw RDP {} at {command_pc:#010x} is truncated",
+                        opcode_name(opcode)
+                    )));
+                }
                 let (coords, gradients, continuation_bytes) =
                     decode_texture_rectangle_continuation(rdram, pc, *family, raw_rdp, opcode);
                 // The dispatch-site dump sees only (w0, w1). This pair
@@ -1461,6 +1476,125 @@ pub(super) fn decode_stream_impl(
                     pc - 8
                 ),
             ),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod raw_stream_tests {
+    use super::*;
+
+    #[test]
+    fn unloaded_tile_rejects_each_textured_layout_without_committing_state() {
+        for (opcode, width) in [(0xcau32, 96), (0xcb, 112), (0xce, 160), (0xcf, 176)] {
+            let mut bytes = vec![0; 8 + width];
+            bytes[..4].copy_from_slice(&0xf700_0000u32.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&0x1234_5678u32.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&((opcode << 24) | (4u32 << 16)).to_ne_bytes());
+            let mut state = RdpDecodeState::default();
+            let end = bytes.len() as u32;
+            let error = decode_raw_rdp_range_with_state(&mut bytes, 0, end, &mut state)
+                .expect_err("the default combiner samples the missing tile");
+            assert!(
+                matches!(error, RenderError::Backend { backend: "reference", ref reason }
+                if reason.contains("tile 4 without a decoded G_LOADBLOCK/G_LOADTILE image")),
+                "{error}"
+            );
+            assert_eq!(state.fill_color, 0);
+        }
+    }
+
+    #[test]
+    fn truncated_commands_cannot_read_past_rdram_or_dpc_end() {
+        for opcode in (0x08u8..=0x0f).chain([G_TEXRECT, G_TEXRECTFLIP]) {
+            let width = raw_rdp_command_width(opcode).unwrap() as usize;
+            let mut bytes = vec![0; width];
+            bytes[..4].copy_from_slice(&(u32::from(opcode) << 24).to_ne_bytes());
+            for end in 1..width {
+                let error = decode_raw_rdp_ops(&bytes[..end], 0).unwrap_err();
+                assert!(
+                    matches!(error, RenderError::Backend { backend: "reference", ref reason }
+                    if reason.contains("truncated")),
+                    "{opcode:#x} at {end}: {error}"
+                );
+                let mut state = RdpDecodeState::default();
+                let bounded =
+                    decode_raw_rdp_range_with_state(&mut bytes, 0, end as u32, &mut state)
+                        .unwrap_err();
+                assert_eq!(bounded.to_string(), error.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_texture_loads_reject_source_and_destination_before_commit() {
+        // SetTextureImage, SetTile, then LoadTile or LoadBlock.
+        for (words, detail) in [
+            (
+                [0xfd10_0000, 32, 0xf510_0000, 0, 0xf400_0000, 0],
+                "exceeds RDRAM",
+            ),
+            (
+                [0xfd18_0000, 0, 0xf518_0100, 0, 0xf300_0000, 0],
+                "outside low TMEM",
+            ),
+            (
+                [0xfd30_0000, 0, 0xf510_0000, 0, 0xf400_0000, 0],
+                "YUV16 load descriptor",
+            ),
+            (
+                [0xfd30_0000, 0, 0xf530_0000, 0, 0xf300_0000, 0],
+                "even source origin",
+            ),
+            (
+                [0xfd30_0000, 0, 0xf530_0100, 0, 0xf400_0000, 4 << 12],
+                "outside low TMEM",
+            ),
+        ] {
+            let mut state = RdpDecodeState::default();
+            let mut bytes = words
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<_>>();
+            let error = decode_raw_rdp_range_with_state(&mut bytes, 0, 24, &mut state).unwrap_err();
+            assert!(error.to_string().contains(detail), "{error}");
+            assert_eq!(state.tmem_byte(0), None);
+        }
+    }
+
+    #[test]
+    fn unused_texture_coefficients_do_not_require_a_tile() {
+        let mut bytes = [0; 104];
+        bytes[..4].copy_from_slice(&0xfcff_ffffu32.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&0xfffd_f6fbu32.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&0xca04_0000u32.to_ne_bytes());
+        let mut state = RdpDecodeState::default();
+        let ops = decode_raw_rdp_range_with_state(&mut bytes, 0, 104, &mut state).unwrap();
+        let [RenderOp::RawTriangle(triangle)] = ops.as_slice() else {
+            panic!("expected one raw triangle");
+        };
+        assert!(triangle.texture_coefficients.is_some());
+        assert!(triangle.texture.is_none());
+    }
+
+    #[test]
+    fn raw_commands_with_uninitialized_state_return_without_panicking() {
+        for wire in 0..=u8::MAX {
+            let width = raw_rdp_command_width(wire).unwrap();
+            let mut bytes = vec![0; width as usize];
+            bytes[..4].copy_from_slice(&(u32::from(wire) << 24).to_ne_bytes());
+            let mut state = RdpDecodeState::default();
+            let result = decode_raw_rdp_range_with_state(&mut bytes, 0, width, &mut state);
+            match wire & 0x3f {
+                0x0a | 0x0b | 0x0e | 0x0f | 0x30 | 0x33 | 0x34 => {
+                    assert!(
+                        matches!(result, Err(RenderError::Backend { .. })),
+                        "{wire:#x}"
+                    );
+                }
+                _ => assert!(result.is_ok(), "{wire:#x}: {result:?}"),
+            }
         }
     }
 }

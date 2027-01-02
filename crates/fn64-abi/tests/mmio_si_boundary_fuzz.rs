@@ -5,13 +5,12 @@
 //! `guest_boundary` reports any panic inside `extern "C"` shims as a typed
 //! `GuestCrashReport` instead of aborting the process.
 //!
-//! Known-pending host panics on base commit `a323d7a2e` (tracked for HW-2b)
-//! are gated ONLY by exact message substring in `KNOWN_PENDING_ABI_*_PANICS`
-//! below; any new or unrecognized panic fails `proptest` immediately.
+//! A renderer refusal reaches the guest directly, without a panic. Traps
+//! caught by the shim still require an exact known-pending signature from
+//! `a323d7a2e` (HW-2b). A host unwind reaches proptest and fails the case.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[cfg(feature = "recomp-rs")]
 use fn64_abi::save_state;
@@ -20,7 +19,7 @@ use fn64_abi::{
     install_crash_panic_hook, insert_transfer_pak_cartridge, load_rom, set_cartridge_save,
     set_controller_pak_bank_count, set_controller_port_state, set_render_backend, sim_time,
     teardown_and_reset_session, try_advance_virtual_time, try_run_one_step, CartridgeSaveType,
-    RecompContext,
+    GuestCrashReport, RecompContext,
 };
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
@@ -87,22 +86,36 @@ const KNOWN_PENDING_ABI_JOYBUS_PANICS: &[&str] = &[
     "validated Controller Pak block address was rejected",
 ];
 
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "<non-string panic payload>".to_owned()
+fn check_mmio_error(report: &GuestCrashReport, context: &str) -> Result<(), TestCaseError> {
+    // Only a returned backend Err sets last_render_error. A decoder panic
+    // instead names the enclosing C shim and carries a panic-hook location.
+    if matches!(
+        report.export,
+        "dispatch_raw_rdp" | "dispatch_captured_raw_rdp"
+    ) && report.location.is_none()
+        && report.backtrace.is_none()
+        && report.guest_thread.is_some()
+    {
+        if let Some(reason) = fn64_abi::last_render_error() {
+            prop_assert_eq!(&report.message, &format!("{}: {reason}", report.export));
+            prop_assert_eq!(fn64_abi::session_crash(), Some(report.clone()));
+            prop_assert_eq!(fn64_abi::device_snapshot().pending_dpc, None);
+            return Ok(());
+        }
     }
+    check_allowed_error(report, KNOWN_PENDING_ABI_MMIO_PANICS, context)
 }
 
-fn check_allowed_error(err: &str, allowlist: &[&str], context: &str) -> Result<(), TestCaseError> {
-    if allowlist.iter().any(|needle| err.contains(needle)) {
+fn check_allowed_error(
+    err: &GuestCrashReport,
+    allowlist: &[&str],
+    context: &str,
+) -> Result<(), TestCaseError> {
+    if allowlist.iter().any(|needle| err.message.contains(needle)) {
         Ok(())
     } else {
         Err(TestCaseError::fail(format!(
-            "{context}: unexpected NEW host panic (not in known-pending list): {err}"
+            "{context}: unexpected guest fault or caught panic: {err}"
         )))
     }
 }
@@ -300,23 +313,14 @@ impl CoroutineAbiSession {
         Self { rdram, now: 0 }
     }
 
-    fn run_guest_action(&mut self, action: GuestAction) -> Result<(), String> {
+    fn run_guest_action(&mut self, action: GuestAction) -> Result<(), GuestCrashReport> {
         GUEST_QUEUE.with(|q| q.borrow_mut().push_back(action));
-        match catch_unwind(AssertUnwindSafe(try_run_one_step)) {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(report)) => Err(format!("{report}")),
-            Err(payload) => Err(panic_payload_message(payload)),
-        }
+        try_run_one_step().map(|_| ())
     }
 
-    fn advance(&mut self, delta: u64) -> Result<(), String> {
+    fn advance(&mut self, delta: u64) -> Result<(), GuestCrashReport> {
         self.now = sim_time().max(self.now).saturating_add(delta);
-        let target = self.now;
-        match catch_unwind(AssertUnwindSafe(move || try_advance_virtual_time(target))) {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(report)) => Err(format!("{report}")),
-            Err(payload) => Err(panic_payload_message(payload)),
-        }
+        try_advance_virtual_time(self.now).map(|_| ())
     }
 }
 
@@ -595,8 +599,7 @@ proptest! {
                 AbiMmioOp::Advance { delta } => session.advance(delta),
             };
             if let Err(err) = outcome {
-                check_allowed_error(&err, KNOWN_PENDING_ABI_MMIO_PANICS, "ABI MMIO")?;
-                // Session crashed on a known-pending HW-2b trap; stop this case cleanly.
+                check_mmio_error(&err, "ABI MMIO")?;
                 break;
             }
         }
@@ -1031,7 +1034,7 @@ proptest! {
                 _ => session.advance(u64::from(a)),
             };
             if let Err(err) = step {
-                check_allowed_error(&err, KNOWN_PENDING_ABI_MMIO_PANICS, "ABI stateful MMIO")?;
+                check_mmio_error(&err, "ABI stateful MMIO")?;
                 break;
             }
             #[cfg(feature = "recomp-rs")]
@@ -1045,6 +1048,78 @@ proptest! {
             #[cfg(not(feature = "recomp-rs"))]
             let _ = idx;
         }
+    }
+}
+
+/// SI copies the PIF word to RDRAM offset zero. DPC_END uses its low 24 bits.
+#[test]
+fn raw_dpc_triangle_without_color_target_regression() {
+    let mut session = CoroutineAbiSession::new(Some(CartridgeSaveType::Eeprom4k));
+    for (addr, value) in [
+        (0xBFC0_07C0, 0xC800_0000),
+        (0xA480_0004, 0),
+        (0xA404_0000, 0),
+    ] {
+        session
+            .run_guest_action(GuestAction::WriteW(addr, value))
+            .unwrap();
+    }
+    let report = session
+        .run_guest_action(GuestAction::WriteW(0xA410_0004, 0x1500_0020))
+        .expect_err("missing G_SETCIMG must stop the guest");
+    assert_eq!(report.export, "dispatch_raw_rdp");
+    assert_eq!(report.location, None);
+    assert!(report
+        .message
+        .contains("raw RDP triangle has no persistent G_SETCIMG"));
+    check_mmio_error(&report, "ABI MMIO").unwrap();
+    let mut caught = report.clone();
+    caught.location = Some("decoder.rs:1:1".into());
+    assert!(check_mmio_error(&caught, "ABI MMIO").is_err());
+    assert_eq!(try_run_one_step(), Err(report));
+    assert_eq!(fn64_abi::device_snapshot().pending_dpc, None);
+    assert!(fn64_abi::copy_rsp_rdp_observations().is_empty());
+}
+
+#[test]
+fn raw_dpc_unloaded_tile_rejects_dram_and_captured_xbus() {
+    for xbus in [false, true] {
+        let mut session = CoroutineAbiSession::new(Some(CartridgeSaveType::Eeprom4k));
+        // SetColorImage, then a 96-byte textured triangle naming tile 4.
+        session.rdram[..4].copy_from_slice(&0xff10_0007u32.to_ne_bytes());
+        session.rdram[4..8].copy_from_slice(&0x1000u32.to_ne_bytes());
+        session.rdram[8..12].copy_from_slice(&0xca04_0000u32.to_ne_bytes());
+        if xbus {
+            session
+                .run_guest_action(GuestAction::WriteW(0xA404_0008, 103))
+                .unwrap();
+            session
+                .run_guest_action(GuestAction::WriteW(0xA410_000C, 2))
+                .unwrap();
+        }
+        let before = fn64_abi::device_snapshot();
+        let report = session
+            .run_guest_action(GuestAction::WriteW(0xA410_0004, 104))
+            .expect_err("the reference combiner requires a decoded tile");
+        assert!(
+            report.message.contains("tile 4 without a decoded"),
+            "{report}"
+        );
+        assert_eq!(report.location, None);
+        assert_eq!(
+            report.export,
+            if xbus {
+                "dispatch_captured_raw_rdp"
+            } else {
+                "dispatch_raw_rdp"
+            },
+        );
+        check_mmio_error(&report, "ABI MMIO").unwrap();
+        let after = fn64_abi::device_snapshot();
+        assert_eq!(after.dpc_current, before.dpc_current);
+        assert_eq!(after.dpc_status, before.dpc_status);
+        assert_eq!(after.pending_dpc, None);
+        assert!(fn64_abi::copy_rsp_rdp_observations().is_empty());
     }
 }
 

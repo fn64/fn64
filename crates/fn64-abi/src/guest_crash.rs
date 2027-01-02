@@ -19,11 +19,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use fn64_runtime::{EmulatedInstant, ThreadId, Yield};
 
-/// Why a session stopped: the first panic that reached an exported entry
-/// point. Fields the crash site could not read safely are `None`.
+/// The first directly reported fault or caught panic that stopped the session.
+/// Fields the crash site could not read safely are `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestCrashReport {
-    /// The exported symbol whose body panicked.
+    /// The reporting operation or the export that caught a panic.
     pub export: &'static str,
     pub message: String,
     /// `file:line:column`, when the host installed [`install_crash_panic_hook`].
@@ -142,21 +142,24 @@ fn latch_report(report: GuestCrashReport) -> GuestCrashReport {
 /// extension event or a recoverable device/RDP error) into `SESSION_CRASH` so
 /// no subsequent step or virtual-time advance can resume the guest.
 pub(crate) fn record_session_fault(export: &'static str, message: String) {
-    let _ = record_host_fault(export, message);
+    let _ = record_fault(export, message);
 }
 
-/// Record a host-side recoverable guest fault, freeze the executor against
-/// further guest scheduling, log the report loudly to stderr, and return the
-/// latched [`GuestCrashReport`] for propagation to `try_*` callers.
+/// Latch the fault without parking. A guest caller must propagate it to
+/// [`park_or_return_fault`] after releasing resources, since force-resetting
+/// a parked stack skips destructors. Only the host can borrow the executor
+/// here. On a coroutine the executor stops at `Yield::GuestCrashed`.
 #[cold]
 #[inline(never)]
-pub(crate) fn record_host_fault(export: &'static str, message: String) -> GuestCrashReport {
+pub(crate) fn record_fault(export: &'static str, message: String) -> GuestCrashReport {
     let report = build_direct_report(export, message);
     let _ = writeln!(std::io::stderr().lock(), "[fn64-abi] {report}");
     let latched = latch_report(report);
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::clean_handoff::clear_all();
-    mark_executor_host_fault();
+    if !in_guest_coroutine() {
+        mark_executor_host_fault();
+    }
     latched
 }
 
@@ -182,30 +185,26 @@ pub(crate) fn in_guest_coroutine() -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn raise_guest_fault(export: &'static str, message: String) -> ! {
-    if in_guest_coroutine() {
-        {
-            let report = build_direct_report(export, message);
-            let _ = writeln!(std::io::stderr().lock(), "[fn64-abi] {report}");
-            let _ = latch_report(report);
-            #[cfg(feature = "recomp-rs")]
-            crate::recompiled::clean_handoff::clear_all();
-        }
-        park_crashed_coroutine()
-    }
-    let report = record_host_fault(export, message);
+    let report = raise_or_return_fault(export, message);
     panic!("{report}")
 }
 
 /// Park an active guest coroutine on an already-recorded fault, or return it
-/// as `Err(report)` when executing on the host thread (`try_*` callers).
+/// to the host thread for propagation by `try_*` callers.
 #[cold]
 #[inline(never)]
-pub(crate) fn park_or_return_fault(report: GuestCrashReport) -> Result<(), GuestCrashReport> {
+pub(crate) fn park_or_return_fault(report: GuestCrashReport) -> GuestCrashReport {
     if in_guest_coroutine() {
         drop(report);
         park_crashed_coroutine()
     }
-    Err(report)
+    report
+}
+
+/// Infallible ABI entry points have no error channel on the host thread.
+#[cold]
+pub(crate) fn park_or_panic(report: GuestCrashReport) -> ! {
+    panic_on_crash(Err(park_or_return_fault(report)))
 }
 
 /// Record a fault and either park the active guest coroutine cleanly (when on
@@ -213,10 +212,7 @@ pub(crate) fn park_or_return_fault(report: GuestCrashReport) -> Result<(), Guest
 #[cold]
 #[inline(never)]
 pub(crate) fn raise_or_return_fault(export: &'static str, message: String) -> GuestCrashReport {
-    if in_guest_coroutine() {
-        raise_guest_fault(export, message)
-    }
-    record_host_fault(export, message)
+    park_or_return_fault(record_fault(export, message))
 }
 
 /// Record panic locations and backtraces for [`GuestCrashReport`]. Opt-in:
