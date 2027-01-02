@@ -931,7 +931,7 @@ def describe_reverts(cwd, sha, found):
 FLAGSHIP_PREFIXES = tuple("crates/fn64-" + name + "/" for name in (
     "abi", "app", "audio", "boot-harness", "cpu-runtime", "cpu-runtime-codegen",
     "diag", "discover", "discover-core", "extension-host", "net", "recomp", "rom-intake",
-    "runtime", "session", "shell", "timing-trace", "title", "ui", "relay-local", "release-harness",
+    "runtime", "save-format", "session", "shell", "timing-trace", "title", "ui", "relay-local", "release-harness",
 )) + ("crates/fn64-render", "vendor/", ".cargo/", "tools/k10-probe/")
 
 
