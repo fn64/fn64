@@ -21,6 +21,7 @@ thiserror.workspace = true
 [dev-dependencies]
 fn64-abi = { path = "../fn64-abi", features = ["render-test-support"] }
 fn64-audio = { path = "../fn64-audio" }
+fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
 fn64-render = { path = "../fn64-render" }
 fn64-render-reference = { path = "../fn64-render-reference" }
 fn64-render-wgpu = { path = "../fn64-render-wgpu" }

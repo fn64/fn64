@@ -1279,6 +1279,7 @@ dependencies = [
  "corosensei",
  "fn64-abi",
  "fn64-audio",
+ "fn64-cpu-runtime",
  "fn64-render",
  "fn64-render-ir",
  "fn64-render-reference",

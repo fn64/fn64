@@ -1508,123 +1508,25 @@ pub mod rollback {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
+    #[cfg(feature = "render-test-support")]
+    #[doc(hidden)]
+    pub mod test_support {
         use super::*;
-        use crate::recompiled::*;
-        use fn64_cpu_runtime::{
-            BackedPrecompiledGenerationCatalogV1, BankId, BlockRun, BootCicIdentity, BootContext,
-            BootCop0Context, BootRegion, BootTvStandard, CatalogBlockProgramV1, CodeBank, CpuFault,
-            CpuFaultKind, GeneratedBankRunner, HostFunctionCatalogV1, InstructionBudget,
-            ProgramArtifactIdentity, Rdram, Sha256Digest, BOOT_CONTEXT_SCHEMA_V1,
-        };
+        use crate::recompiled::read_guest_physical;
 
-        const THREAD: u32 = 0xb007;
-        const BANK: BankId = BankId::new(0xb007);
-        const ENTRY: u32 = 0x8000_2000;
-        const FLAG: u32 = 0x3000;
-        // Spin until FLAG is set, then jump into an MMIO page.
-        const GUEST: [u32; 8] = [
-            0x3c08_8000, // lui t0,0x8000
-            0x8d09_3000, // lw t1,FLAG(t0)
-            0x1120_fffe, // beqz t1,-2
-            0,
-            0x3c1a_a460, // lui k0,0xa460
-            0x0340_0008, // jr k0
-            0,
-            0,
-        ];
-
-        fn withheld(
-            at: ExecutionKey,
-            _: InstructionBudget,
-            _: &mut RecompContext,
-            _: &mut Rdram<'_>,
-        ) -> BlockRun {
-            let kind = CpuFaultKind::MissingAotEntry;
-            BlockRun::new(BlockExit::Fault(CpuFault { at, kind }), 0)
+        pub fn installed_rom_digest() -> [u8; 32] {
+            with_host(|host| host.installed_rom.unwrap().sha256)
         }
 
-        fn boot_context() -> BootContext {
-            let rom = with_host(|host| host.installed_rom.unwrap().sha256);
-            BootContext {
-                schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
-                producer: "fn64-abi rollback restore test".to_string(),
-                normalized_rom_sha256: Sha256Digest::from_bytes(rom),
-                cic: BootCicIdentity {
-                    ipl3_sha256: Sha256Digest::from_bytes([0; 32]),
-                },
-                region: BootRegion {
-                    destination_code: b'E',
-                    tv_standard: BootTvStandard::Ntsc,
-                },
-                entry_pc: ENTRY,
-                gprs: [0; 32],
-                hi: 0,
-                lo: 0,
-                cp0: BootCop0Context { registers: [0; 32] },
-            }
-        }
-
-        fn boot() {
-            let code: Vec<u8> = GUEST.iter().flat_map(|word| word.to_be_bytes()).collect();
-            let mut rom = vec![0; 0x1000];
-            rom[0x100..0x100 + code.len()].copy_from_slice(&code);
-            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
-            crate::load_rom(rom.clone());
+        pub fn reset_guest_executor() {
             with_executor(|exec| {
                 *exec = Executor::new_with_kernel_authority(
                     fn64_runtime::KernelAuthority::guest_kernel(),
                 );
             });
-            let entry = ExecutionKey::new(BANK, GuestPc::new(ENTRY));
-            let mut program = fn64_cpu_runtime::BlockProgram::new();
-            program
-                .register(
-                    CodeBank::new(BANK, entry.pc, vec![GUEST[0]]).unwrap(),
-                    GeneratedBankRunner::new_with_artifact_identity(
-                        BANK,
-                        withheld,
-                        ProgramArtifactIdentity::new([1; 32]),
-                    ),
-                )
-                .unwrap();
-            let program =
-                CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(64).unwrap())
-                    .unwrap();
-            let resolver = CatalogResolverInstallV1::new(
-                program,
-                HostFunctionCatalogV1::new(Vec::new()).unwrap(),
-                ProgramArtifactIdentity::new([2; 32]),
-            );
-            let generations = BackedPrecompiledGenerationCatalogV1::new(
-                fn64_cpu_runtime::PrecompiledGenerationCatalog::new(),
-                Vec::new(),
-            )
-            .unwrap();
-            let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
-            let mut import = install
-                .begin_bootstrap_import_v1(&rom, DEFAULT_RDRAM_SIZE, fn64_runtime::TvType::Ntsc)
-                .unwrap();
-            import
-                .publish_resident_rom_image(0x100, ENTRY, code.len() as u32)
-                .unwrap();
-            let validated = import.commit().unwrap();
-            boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
-                validated,
-                install,
-                entry,
-                boot_context(),
-                THREAD,
-                fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
-            )
-            .unwrap();
-            let (backend, dpc) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
-            crate::set_render_backend(Box::new(backend), DEFAULT_RDRAM_SIZE);
-            crate::set_raw_dpc_session(dpc);
         }
 
-        fn everything() -> impl PartialEq + std::fmt::Debug {
+        pub fn crashed_state() -> impl PartialEq + std::fmt::Debug {
             use sha2::{Digest, Sha256};
             let rdram = read_guest_physical(0, DEFAULT_RDRAM_SIZE as u32).unwrap();
             (
@@ -1644,92 +1546,68 @@ pub mod rollback {
             )
         }
 
-        #[test]
-        fn a_refused_checkpoint_leaves_the_crashed_session_alone() {
-            boot();
-            let first = ControllerPollOrdinal::new(3);
-            let mut machine = Machine::install(
-                Readback::MaterializeHostDigest,
-                NetplaySessionId::from_bytes([7; 16]),
-                ControllerPortSet::from_ports([fn64_runtime::ControllerPort::PORT_1]),
-                first,
-                1 << 20,
-            )
-            .unwrap();
-            for _ in 0..4 {
-                assert!(crate::run_one_step());
-            }
-            let mut slot = Checkpoint::new(1 << 20);
-            machine.capture(&mut slot).unwrap();
-            let saved_time = crate::sim_time();
+        pub enum Damage {
+            Truncated,
+            OtherPolicy,
+            MissingCacheTags,
+            RendererPrefix(usize),
+        }
 
-            assert!(write_guest_physical(FLAG, &[0, 0, 0, 1]));
-            for _ in 0..64 {
-                if crate::session_crash().is_some() {
-                    break;
+        // Keep the real checkpoint's feed, poll, CPU and RDRAM intact. Each
+        // refusal starts from the same bytes and changes only one owner.
+        pub struct Owners {
+            bytes: Box<[u8]>,
+            len: usize,
+        }
+
+        impl Owners {
+            pub fn capture(slot: &Checkpoint) -> Self {
+                Self {
+                    bytes: slot.owners.clone(),
+                    len: slot.saved.as_ref().unwrap().len,
                 }
-                let _ = crate::try_run_one_step();
             }
-            let crashed = everything();
 
-            // A cut-off payload, then whole ones another session made.
-            let good = slot.owners.clone();
-            let len = slot.saved.as_ref().unwrap().len;
-            slot.saved.as_mut().unwrap().len = len - 1;
-            assert!(matches!(
-                machine.restore(&slot),
-                Err(SaveStateError::Malformed(_))
-            ));
-            assert_eq!(everything(), crashed);
-
-            let mismatches: [fn(&mut SessionState); 2] = [
-                |state| state.rdp_work.policy = "another policy".into(),
-                |state| state.runner.icache_tags.clear(),
-            ];
-            for mismatch in mismatches {
-                let mut state: SessionState = decode_state(&good[..len]).unwrap();
-                mismatch(&mut state);
+            pub fn damage(&self, slot: &mut Checkpoint, damage: Damage) {
+                let mut state: SessionState = decode_state(&self.bytes[..self.len]).unwrap();
+                match damage {
+                    Damage::Truncated => {
+                        slot.saved.as_mut().unwrap().len = self.len - 1;
+                        return;
+                    }
+                    Damage::OtherPolicy => state.rdp_work.policy = "another policy".into(),
+                    Damage::MissingCacheTags => state.runner.icache_tags.clear(),
+                    Damage::RendererPrefix(len) => {
+                        let gpu = &mut state.renderer.as_mut().unwrap().0;
+                        assert!(gpu.len() > len);
+                        gpu.truncate(len);
+                    }
+                }
                 let mut bytes = Vec::new();
                 state.encode(&mut bytes);
                 slot.owners[..bytes.len()].copy_from_slice(&bytes);
                 slot.saved.as_mut().unwrap().len = bytes.len();
-                assert!(matches!(
-                    machine.restore(&slot),
-                    Err(SaveStateError::Incompatible(_))
-                ));
-                assert_eq!(everything(), crashed);
             }
 
-            // Well-formed owners around a renderer part cut after its format.
-            let mut state: SessionState = decode_state(&good[..len]).unwrap();
-            let gpu = &mut state.renderer.as_mut().unwrap().0;
-            assert!(gpu.len() > 4);
-            gpu.truncate(4);
-            let mut bytes = Vec::new();
-            state.encode(&mut bytes);
-            slot.owners[..bytes.len()].copy_from_slice(&bytes);
-            slot.saved.as_mut().unwrap().len = bytes.len();
-            let scratch = DEFAULT_RDRAM_SIZE as u32 - 0x1000;
-            let idle_loop = read_guest_physical(scratch, 8).unwrap();
-            let refused = machine.restore(&slot);
-            assert!(matches!(refused, Err(SaveStateError::Renderer(_))), "{refused:?}");
-            assert_eq!(read_guest_physical(scratch, 8).unwrap(), idle_loop);
-            assert_eq!(everything(), crashed);
-
-            // The refusals cost nothing: the intact checkpoint still rewinds.
-            slot.owners = good;
-            slot.saved.as_mut().unwrap().len = len;
-            assert_eq!(machine.restore(&slot).unwrap(), first);
-            assert!(crate::session_crash().is_none());
-            assert_eq!(crate::sim_time(), saved_time);
-            for _ in 0..4 {
-                assert!(crate::run_one_step());
+            pub fn restore(self, slot: &mut Checkpoint) {
+                slot.owners = self.bytes;
+                slot.saved.as_mut().unwrap().len = self.len;
             }
-            crate::teardown_and_reset_session();
-            assert!(matches!(
-                machine.restore(&slot),
-                Err(SaveStateError::Incompatible("the rollback session ended"))
-            ));
         }
     }
+}
+
+// Another workspace member can enable the ABI's dynamic runtime.
+#[cfg(all(feature = "render-test-support", feature = "dynamic-mapped-runtime"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_dynamic_runtime {
+    ($($case:item)*) => { $($case)* };
+}
+
+#[cfg(all(feature = "render-test-support", not(feature = "dynamic-mapped-runtime")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_abi_dynamic_runtime {
+    ($($case:item)*) => {};
 }
