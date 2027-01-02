@@ -122,6 +122,11 @@ the runtime and discovery answer the same PIF frames. This requires the base
 Full details: [`docs/design/runtime-presentation.md`](design/runtime-presentation.md)
 and [`docs/design/render-integration.md`](design/render-integration.md).
 
+### Timing and performance closure evidence
+
+Live FullSync, direct-PIF, and timing closure measurements live in the
+[timing and performance closure plan](plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md).
+
 ### 1.0 The outer boundary: fn64 owns its toolchain
 
 fn64 owns its entire build, discovery, recompilation, and execution toolchain

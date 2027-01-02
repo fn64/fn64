@@ -1282,6 +1282,54 @@ class Nightly20CardTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     N20.load_baseline(bp)
 
+        # R3-B2: Stricter per-scene thresholds in manifest MUST be enforced by nightly-20-card.py
+        # (including blocking --write-baseline when 59.8 fps / 5.5 ms fails 59.9 fps / 5.0 ms).
+        strict_entries = [dict(e) for e in self.scene_entries[:2]]
+        strict_entries[0]["thresholds"] = {"min_worst_second_fps": 59.9, "max_emulation_p95_ms": 5.0}
+        strict_manifest = self.root / "panel-strict-scene.json"
+        strict_manifest.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": strict_entries}),
+            encoding="utf-8",
+        )
+        strict_scenes = CAP.load_scenes(strict_manifest)
+        strict_state = self.root / "strict-scene-state"
+        strict_sum = self.write_summary(omit={e["id"] for e in self.scene_entries[2:]})
+        rc_strict, res_strict = N20.evaluate_panel(
+            scenes=strict_scenes,
+            state_dir=strict_state,
+            baseline_path=strict_state / "baseline.json",
+            thresholds=self.thresholds,
+            summary_path=strict_sum,
+            expected_count=2,
+            expected_engine_sha=self.engine_sha,
+            write_baseline_mode=True,
+            run_id="strict-scene-overrides",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_strict, 1)
+        self.assertFalse((strict_state / "baseline.json").exists())
+        strict_kinds = {a["kind"] for a in res_strict["alerts"] if a["scene_id"] == "panel_game_01"}
+        self.assertIn("worst_second_fps_below_target", strict_kinds)
+        self.assertIn("emulation_budget_exceeded", strict_kinds)
+
+        # R3-New: Saved report carrying incompatible metrics_version=99 MUST record corrupt_report
+        # alert + history entry cleanly (never abort with an uncaught ValueError).
+        bad_ver_state = self.root / "bad-metrics-ver-state"
+        rc_bv, res_bv = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=bad_ver_state,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(overrides_by_scene={"panel_game_01": {"metrics_version": 99}}),
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="saved-bad-metrics-version",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_bv, 1)
+        self.assertIn("corrupt_report", {a["kind"] for a in res_bv["alerts"] if a["scene_id"] == "panel_game_01"})
+        self.assertTrue((bad_ver_state / "history.jsonl").is_file())
+
     def test_no_private_literals(self):
         forbidden = re.compile(
             "/" + "Users/" + "|" + "C:\\\\" + "Users\\\\" + r"|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b"

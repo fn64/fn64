@@ -353,28 +353,43 @@ def _extract_attr_paths(attr_tokens: list[tuple[str, str]], src_rel: str) -> lis
     return found
 
 
+def _crate_build_rs_emits_env(owner_dir: str, var_name: str, root: Path) -> bool:
+    """True only when `<owner_dir>/build.rs` explicitly emits `cargo:rustc-env=<var_name>=`."""
+    if not owner_dir or not var_name:
+        return False
+    build_rs = root / owner_dir / "build.rs"
+    if not build_rs.is_file():
+        return False
+    text = build_rs.read_text(encoding="utf-8", errors="replace")
+    return f"rustc-env={var_name}=" in text
+
+
 def _resolve_include_macro_args(
     args: list[tuple[str, str]],
     src_rel: str,
     file_dir: str,
     owner_dir: str,
+    root: Path = ROOT,
 ) -> list[str]:
     """Resolve `include!`/`include_str!`/`include_bytes!` arguments; fail closed on unknown cross-crate exprs."""
     # Trim trailing comma if any
     trimmed = args[:-1] if args and args[-1] == ("PUNCT", ",") else args
     if len(trimmed) == 1 and trimmed[0][0] == "STR":
         return [posixpath.normpath(posixpath.join(file_dir, trimmed[0][1]))]
-    # `env!("...")` — build-script / cargo env var (same-crate artifact)
+    # `env!("...")` — allowed ONLY if `OUT_DIR` or explicitly emitted by the owning crate's `build.rs`;
+    # arbitrary external env vars (e.g. `env!("SHARED_INPUT")`) fail closed to `full` mode.
     if (
-        len(trimmed) >= 4
+        len(trimmed) == 5
         and trimmed[0] == ("IDENT", "env")
         and trimmed[1] == ("PUNCT", "!")
         and trimmed[2] == ("PUNCT", "(")
-        and trimmed[-1] == ("PUNCT", ")")
-        and len(trimmed) == 5
         and trimmed[3][0] == "STR"
+        and trimmed[4] == ("PUNCT", ")")
     ):
-        return []
+        var_name = trimmed[3][1]
+        if var_name == "OUT_DIR" or _crate_build_rs_emits_env(owner_dir, var_name, root):
+            return []
+        raise RuntimeError(f"{src_rel}: unresolved external env!({var_name!r}) include")
     # `concat!(...)`
     if (
         len(trimmed) >= 4
@@ -441,10 +456,19 @@ def _resolve_include_macro_args(
     raise RuntimeError(f"{src_rel}: unresolved dynamic include*! macro expression")
 
 
-def _scan_rust_includes(src_text: str, src_rel: str, crate_dirs: dict[str, str]) -> set[str]:
+def _scan_rust_includes(
+    src_text: str,
+    src_rel: str,
+    crate_dirs: dict[str, str],
+    root: Path = ROOT,
+) -> set[str]:
     """Syntax-aware scanner for `#[path = ...]`, `#[cfg_attr(..., path = ...)]`,
     `include!`, `include_str!`, and `include_bytes!` including raw strings, block
     comments, and inline `mod name { ... }` directory scoping."""
+    has_include_candidate = "include" in src_text and "!" in src_text
+    has_path_candidate = "path" in src_text and "=" in src_text and "#" in src_text and "[" in src_text
+    if not has_include_candidate and not has_path_candidate:
+        return set()
     owner_dir = next((d for d in crate_dirs if src_rel.startswith(d + "/")), "")
     file_dir = posixpath.dirname(src_rel)
     stem = Path(src_rel).stem
@@ -530,7 +554,7 @@ def _scan_rust_includes(src_text: str, src_rel: str, crate_dirs: dict[str, str])
             close_ch = {"(": ")", "[": "]", "{": "}"}[open_ch]
             end = _find_matching(tokens, i + 2, open_ch, close_ch)
             for resolved in _resolve_include_macro_args(
-                tokens[i + 3 : end], src_rel, file_dir, owner_dir
+                tokens[i + 3 : end], src_rel, file_dir, owner_dir, root=root
             ):
                 targets.add(resolved)
             i = end + 1
@@ -569,8 +593,9 @@ def cross_package_source_consumers(
             "git",
             "grep",
             "-l",
+            "-w",
             "-E",
-            r"path[[:space:]]*=|include(_str|_bytes)?![[:space:]]*[\(\[\{]",
+            "path|include|include_str|include_bytes",
             "--",
             *existing_dirs,
         ],
@@ -599,7 +624,7 @@ def cross_package_source_consumers(
         if not src_path.is_file():
             continue
         src_text = src_path.read_text(encoding="utf-8", errors="replace")
-        for target_rel in _scan_rust_includes(src_text, src_rel, crate_dirs):
+        for target_rel in _scan_rust_includes(src_text, src_rel, crate_dirs, root=root):
             if _owner_crate(target_rel, crate_dirs) is None:
                 continue
             included_by.setdefault(target_rel, set()).add(src_rel)

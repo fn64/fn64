@@ -213,6 +213,45 @@ class AlertThresholds:
             max_audio_active_underrun_delta=0,
         )
 
+    def with_scene_overrides(self, scene_overrides: Mapping[str, Any] | None) -> "AlertThresholds":
+        """Apply per-scene manifest threshold overrides (always keeping stricter product limits)."""
+        if not scene_overrides:
+            return self
+        # Validate override keys against CAP.Thresholds first.
+        CAP.Thresholds().with_overrides(scene_overrides)
+        data = dataclasses.asdict(self)
+        if "min_worst_second_fps" in scene_overrides and scene_overrides["min_worst_second_fps"] is not None:
+            v = float(scene_overrides["min_worst_second_fps"])
+            data["min_worst_second_fps"] = v if data["min_worst_second_fps"] is None else max(float(data["min_worst_second_fps"]), v)
+        if "max_emulation_p95_ms" in scene_overrides and scene_overrides["max_emulation_p95_ms"] is not None:
+            v = float(scene_overrides["max_emulation_p95_ms"])
+            data["max_emulation_p95_ms"] = v if data["max_emulation_p95_ms"] is None else min(float(data["max_emulation_p95_ms"]), v)
+        if "min_submission_coverage" in scene_overrides:
+            data["min_submission_coverage"] = max(float(data["min_submission_coverage"]), float(scene_overrides["min_submission_coverage"]))
+        if "max_submission_coverage_drop" in scene_overrides:
+            data["max_submission_coverage_drop"] = min(float(data["max_submission_coverage_drop"]), float(scene_overrides["max_submission_coverage_drop"]))
+        if "max_worst_fps_drop" in scene_overrides:
+            data["max_worst_fps_drop"] = min(float(data["max_worst_fps_drop"]), float(scene_overrides["max_worst_fps_drop"]))
+        if "max_hd_share_drop" in scene_overrides:
+            data["max_hd_pct_drop"] = min(float(data["max_hd_pct_drop"]), float(scene_overrides["max_hd_share_drop"]) * 100.0)
+        if "max_ws_share_drop" in scene_overrides:
+            data["max_ws_pct_drop"] = min(float(data["max_ws_pct_drop"]), float(scene_overrides["max_ws_share_drop"]) * 100.0)
+        if "max_hd_sd_switch_increase" in scene_overrides:
+            data["max_hd_sd_switch_increase"] = min(int(data["max_hd_sd_switch_increase"]), int(scene_overrides["max_hd_sd_switch_increase"]))
+        if "max_native_share_drop" in scene_overrides:
+            data["max_native_share_drop"] = min(float(data["max_native_share_drop"]), float(scene_overrides["max_native_share_drop"]))
+        if "max_non_idle_native_share_drop" in scene_overrides:
+            data["max_native_share_drop"] = min(float(data["max_native_share_drop"]), float(scene_overrides["max_non_idle_native_share_drop"]))
+        if "max_audio_active_underrun_abs" in scene_overrides:
+            data["max_active_audio_underruns"] = min(int(data["max_active_audio_underruns"]), int(scene_overrides["max_audio_active_underrun_abs"]))
+        if "max_emulation_slowdown_pct" in scene_overrides:
+            data["max_emulation_regression_pct"] = min(float(data["max_emulation_regression_pct"]), float(scene_overrides["max_emulation_slowdown_pct"]))
+        if "max_emulation_cpu_slowdown_pct" in scene_overrides:
+            data["max_emulation_regression_pct"] = min(float(data["max_emulation_regression_pct"]), float(scene_overrides["max_emulation_cpu_slowdown_pct"]))
+        if "emulation_abs_floor_ms" in scene_overrides:
+            data["emulation_abs_floor_ms"] = min(float(data["emulation_abs_floor_ms"]), float(scene_overrides["emulation_abs_floor_ms"]))
+        return AlertThresholds(**data)
+
 
 def _alert_key(run_id: str, engine_sha: str | None, scene_id: str, kind: str) -> str:
     body = json.dumps([run_id, engine_sha or "", scene_id, kind], separators=(",", ":"))
@@ -693,6 +732,7 @@ def _classify_failure_kind(msg: str) -> str:
         "missing required keys" in low
         or "malformed" in low
         or "unexpected report schema" in low
+        or "incompatible metrics_" in low
         or "mismatch" in low
         or "non-integer" in low
         or "out of range" in low
@@ -1036,7 +1076,20 @@ def evaluate_panel(
                 push_alert(sid, _classify_failure_kind(msg), "critical", f"{sid}: {msg}")
             continue
 
-        metrics = extract_game_metrics(rep, target_hz=scene.target_hz, thresholds=thresholds)
+        scene_alert_thresholds = thresholds.with_scene_overrides(scene.thresholds)
+        try:
+            metrics = extract_game_metrics(
+                rep, target_hz=scene.target_hz, thresholds=scene_alert_thresholds
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            msg = f"malformed report metrics: {exc}"
+            games_record[sid] = {
+                "play_ok": False,
+                "outcome": "corrupt",
+                "validation_errors": scene_load_errors + [msg],
+            }
+            push_alert(sid, "corrupt_report", "critical", f"{sid}: {msg}")
+            continue
         counted_valid = not scene_load_errors
         if scene_load_errors:
             metrics["play_ok"] = False
@@ -1047,7 +1100,9 @@ def evaluate_panel(
         # Unconditional absolute product gates (even without baseline):
         # submission coverage, regional worst-second cadence, <= 16.67ms/20ms budget,
         # effective CPU lane consistency, and active audio underrun ceiling.
-        abs_findings = APM.evaluate_absolute_gates(metrics, thresholds.to_metric_thresholds())
+        abs_findings = APM.evaluate_absolute_gates(
+            metrics, scene_alert_thresholds.to_metric_thresholds()
+        )
         if abs_findings:
             if counted_valid:
                 present_valid -= 1
@@ -1137,7 +1192,7 @@ def evaluate_panel(
                 scene_id=sid,
                 actual=actual,
                 base=base_entry,
-                thresholds=thresholds,
+                thresholds=thresholds.with_scene_overrides(scene.thresholds),
             )
             # Deduplicate active_audio_underrun already emitted unconditionally above.
             existing_keys = {a["alert_key"] for a in alerts}

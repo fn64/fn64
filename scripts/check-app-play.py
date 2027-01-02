@@ -735,6 +735,16 @@ def validate_report(
         failures.append(
             f"unexpected report schema {report['schema']!r} (expected {REPORT_SCHEMA_V1!r})"
         )
+    if "metrics_schema" in report and report["metrics_schema"] != APM.METRICS_SCHEMA:
+        failures.append(
+            f"incompatible metrics_schema {report['metrics_schema']!r} (expected {APM.METRICS_SCHEMA!r})"
+        )
+    if "metrics_version" in report and (
+        type(report["metrics_version"]) is not int or report["metrics_version"] != APM.METRICS_VERSION
+    ):
+        failures.append(
+            f"incompatible metrics_version {report['metrics_version']!r} (expected {APM.METRICS_VERSION})"
+        )
     if report["outcome"] != "completed":
         failures.append(f"run did not complete cleanly: outcome={report['outcome']!r}")
 
@@ -2950,7 +2960,33 @@ def run_self_test() -> int:
         audio_errs = compare_against_baseline(audio_act, audio_base, thresholds)
         assert any("exceeded absolute ceiling" in e for e in audio_errs), audio_errs
 
-        print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity + R2-B1..B5)")
+        # R3-New: CLI main() printing a rejected report with native_instructions=False MUST NOT
+        # raise ValueError; it must exit 1 and print the validation failure cleanly.
+        bad_cli_bin = root / "mock_bad_cli.py"
+        bad_cli_rep = make_report(native_instructions=False)
+        bad_cli_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "rep = Path(args[args.index('--play-report') + 1])\n"
+            "rep.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"rep.write_text({json.dumps(json.dumps(bad_cli_rep))}, encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        bad_cli_bin.chmod(0o700)
+        with contextlib.redirect_stdout(io.StringIO()) as cli_out, contextlib.redirect_stderr(io.StringIO()) as cli_err:
+            cli_rc = main([
+                "--bin", str(bad_cli_bin),
+                "--scenes", str(scenes_path),
+                "--expected-engine-sha", expected_sha,
+                "--allow-busy-host",
+            ])
+        assert cli_rc == 1, f"expected rc=1 on rejected bool native_instructions report, got {cli_rc}"
+        assert "non-integer or negative counter" in cli_err.getvalue(), cli_err.getvalue()
+        assert "invalid report metrics" in cli_out.getvalue(), cli_out.getvalue()
+
+        print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity + R2-B1..B5 + R3)")
 
     print(
         f"[check-app-play] self-test passed (clean + idle-silence + flagship-panel + "
@@ -3181,26 +3217,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             scene = scenes_by_id.get(entry["id"])
             scene_hz = scene.target_hz if scene is not None else None
             scene_thr = thresholds.with_overrides(scene.thresholds) if scene is not None else thresholds
-            metrics = entry.get("metrics") or APM.compute_metrics(
-                rep, target_hz=scene_hz, thresholds=scene_thr.to_metric_thresholds()
-            )
-            emu = rep["emulation_ms"]
-            cpu = rep.get("emulation_cpu_ms") or {}
-            wall = rep["wall_ms"]
-            print(
-                f"[{entry['status'].upper()}] {entry['id']}: "
-                f"lane={metrics['effective_cpu_lane']} ({rep['execution_lane']}) "
-                f"backend={rep['gpu_backend']} "
-                f"emu_p50={emu['p50']:.2f}ms cpu_p50={cpu.get('p50', 0.0):.2f}ms "
-                f"emu_p95={emu['p95']:.2f}ms (<= {metrics['field_budget_ms']:.2f}ms: {metrics['product_verdict']}) "
-                f"worst_fps={wall['worst_second_fps']:.2f}/{metrics['target_hz']}Hz "
-                f"submits={rep['submitted_presents']}/{rep['fields_run']} ({metrics['submission_coverage_pct']:.1f}%) "
-                f"native={rep['play_native_share']:.3f}/{rep['non_idle_native_share']:.3f} "
-                f"hd={metrics['hd_per_field_pct']:.1f}%/field ({metrics['hd_per_submission_pct']:.1f}%/sub) "
-                f"ws={metrics['ws_per_field_pct']:.1f}%/field ({metrics['ws_per_submission_pct']:.1f}%/sub) "
-                f"audio_active_underrun={rep['audio_active_underrun_slots']} "
-                f"visible={rep['window_visible_all_seconds']}"
-            )
+            metrics = entry.get("metrics")
+            if metrics is None:
+                try:
+                    metrics = APM.compute_metrics(
+                        rep, target_hz=scene_hz, thresholds=scene_thr.to_metric_thresholds()
+                    )
+                except (ValueError, KeyError, TypeError):
+                    metrics = None
+            if metrics is not None:
+                emu = rep["emulation_ms"]
+                cpu = rep.get("emulation_cpu_ms") or {}
+                wall = rep["wall_ms"]
+                print(
+                    f"[{entry['status'].upper()}] {entry['id']}: "
+                    f"lane={metrics['effective_cpu_lane']} ({rep['execution_lane']}) "
+                    f"backend={rep['gpu_backend']} "
+                    f"emu_p50={emu['p50']:.2f}ms cpu_p50={cpu.get('p50', 0.0):.2f}ms "
+                    f"emu_p95={emu['p95']:.2f}ms (<= {metrics['field_budget_ms']:.2f}ms: {metrics['product_verdict']}) "
+                    f"worst_fps={wall['worst_second_fps']:.2f}/{metrics['target_hz']}Hz "
+                    f"submits={rep['submitted_presents']}/{rep['fields_run']} ({metrics['submission_coverage_pct']:.1f}%) "
+                    f"native={rep['play_native_share']:.3f}/{rep['non_idle_native_share']:.3f} "
+                    f"hd={metrics['hd_per_field_pct']:.1f}%/field ({metrics['hd_per_submission_pct']:.1f}%/sub) "
+                    f"ws={metrics['ws_per_field_pct']:.1f}%/field ({metrics['ws_per_submission_pct']:.1f}%/sub) "
+                    f"audio_active_underrun={rep['audio_active_underrun_slots']} "
+                    f"visible={rep['window_visible_all_seconds']}"
+                )
+            else:
+                print(f"[{entry['status'].upper()}] {entry['id']}: invalid report metrics")
         else:
             print(f"[{entry['status'].upper()}] {entry['id']}: no valid report")
         for msg in entry.get("failures", []):

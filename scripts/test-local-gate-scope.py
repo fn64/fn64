@@ -259,6 +259,8 @@ class ShellCoverageTests(unittest.TestCase):
         fixture_cases = (
             ("raw_include_bytes", 'const B: &[u8] = include_bytes!(r"../../b/src/x.rs");\n'),
             ("comment_include_str", 'const S: &str = include_str!(/* comment */ "../../b/src/x.rs");\n'),
+            ("comment_and_newline_before_paren", 'const S: &str = include_str! /* comment */\n("../../b/src/x.rs");\n'),
+            ("newline_in_path_attr", '#[path /* comment */\n= "../../b/src/x.rs"]\nmod x;\n'),
             ("raw_path_attr", '#[path = r#"../../b/src/x.rs"#]\nmod x;\n'),
             ("inline_mod_path", 'mod sub {\n    #[path = "../../../b/src/x.rs"]\n    mod x;\n}\n'),
         )
@@ -276,16 +278,20 @@ class ShellCoverageTests(unittest.TestCase):
                 found = pa_mod.cross_package_source_consumers(fdirs, root=repo)
                 self.assertEqual(found.get("crates/b/src/x.rs"), {"a"}, (label, found))
 
-        # Unresolved dynamic include MUST fail closed (raise RuntimeError -> full mode).
-        with tempfile.TemporaryDirectory(prefix="fn64-inc-dyn-") as td:
-            repo = Path(td)
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
-            (repo / "crates" / "a" / "src").mkdir(parents=True)
-            (repo / "crates" / "a" / "src" / "lib.rs").write_text("include!(some_macro!());\n", encoding="utf-8")
-            subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
-            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
-            with self.assertRaises(RuntimeError):
-                pa_mod.cross_package_source_consumers({"crates/a": "a"}, root=repo)
+        # Unresolved dynamic includes (arbitrary macro OR external env! var) MUST fail closed.
+        for dyn_label, dyn_body in (
+            ("macro_expr", "include!(some_macro!());\n"),
+            ("external_env_var", 'const S: &str = include_str!(env!("SHARED_INPUT"));\n'),
+        ):
+            with self.subTest(unresolved=dyn_label), tempfile.TemporaryDirectory(prefix=f"fn64-inc-{dyn_label}-") as td:
+                repo = Path(td)
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
+                (repo / "crates" / "a" / "src").mkdir(parents=True)
+                (repo / "crates" / "a" / "src" / "lib.rs").write_text(dyn_body, encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+                with self.assertRaises(RuntimeError):
+                    pa_mod.cross_package_source_consumers({"crates/a": "a"}, root=repo)
 
     def test_workspace_filter_requires_active_unfiltered_linux_lane(self):
         command = {"args": ["nextest", "run", "-p", "fn64-shell"]}

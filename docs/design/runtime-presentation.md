@@ -74,7 +74,7 @@ The runtime admits one runnable guest thread at a time. The windowed host
 runs emulation and RDP execution on dedicated threads and presents on the
 main thread.
 Measurements live in the
-[timing and performance closure plan](../plans/NEXT.md).
+[timing and performance closure plan](../DESIGN.md#timing-and-performance-closure-evidence).
 
 - **Emulation thread.** The shell runs guest boot, the VI-deadline pump,
   and ABI teardown on `fn64-emu`, which owns the thread-local ABI state
