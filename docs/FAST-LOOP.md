@@ -1921,49 +1921,20 @@ which commit caused a crash. Budget for every phase even after an early
 loss. The foreground lock covers this command
 only. Coordinate the window with other replay owners before running.
 
-## Diff-aware `--full` local gate
+## Local gate scope
 
-`scripts/local-gate.sh --full` keeps every workspace-wide safety invariant on
-every landing while skipping strictly redundant or untouched heavy suites:
+By default, `scripts/local-gate.sh` uses
+[`pipeline-affected.py`'s selection rules](PIPELINE.md#affected-crates-scope)
+to choose checks from the diff. An affected Rust gate expands to the full
+workspace when main-watch is unavailable.
 
-- **Always runs on every `--full` pass:** `git diff --check`,
-  `git diff --cached --check`, all fast hygiene/policy lints
-  (`scripts/lint-docs.py`, `scripts/lint-per-rom.py`,
-  `scripts/lint-clean-room-names.py`, `scripts/knob-registry.py`,
-  `cargo deny check`, and the light policy checks),
-  `cargo clippy --workspace --all-targets -- -D warnings -A clippy::all`,
-  `cargo nextest run --workspace`, the no-op rebuild check,
-  `cargo build --workspace --all-targets`, and the Windows MSVC cross-check.
-- **Sound deduplication:** untouched package-specific default-feature
-  `nextest` / `build` passes (outside `affected_nb | affected_dev` for tests
-  or `affected_nb` for production builds) and exact duplicate standalone passes
-  of the same root set in the same gate are skipped; affected packages always
-  keep their standalone pass so `--workspace` feature unification (including
-  transitive external dependencies) never masks a non-unified break.
-- **Conservatively path- and dependency-gated (`scripts/gate-light.py`):**
-  optional feature suites (`motion-qualification`, `wasm-extensions`,
-  `field-costs`/`play-recording`, `tools/stage-d`, `scripts/hardware-suite.py`,
-  per-crate optional feature matrices, standalone tool workspaces parsed via
-  `tomllib`, `cargo hack --each-feature`, and heavy Python script self-tests)
-  run whenever any selected package is in `affected_nb | affected_dev` (with
-  `affected_nb` reserved strictly for `--lib`-only checks) plus additive path
-  triggers.
-- **Fail-closed to exhaustive:** any workspace-wide trigger (`Cargo.toml`,
-  `Cargo.lock`, `rust-toolchain.toml`, `.github/workflows/**`, gate/landing
-  scripts, `vendor/**`, or any unclassified path), a missing `origin/main`, a
-  git/cargo/`git grep` error, an empty diff, `main-watch` (`FN64_MAIN_WATCH=1`,
-  `FN64_GATE_CLASS=watch`, or `--holder main-watch`), `--exhaustive`, or
-  `FN64_GATE_EXHAUSTIVE=1` forces every step unconditionally and rejects
-  `--fast` or `FN64_GATE_PLAN`.
-- **Light stream concurrency:** `scripts/local-gate.sh` runs independent
-  `# local-gate: light` checks in `scripts/gate-light.py` with bounded
-  parallelism (`FN64_GATE_LIGHT_JOBS`, default `3`, while `gate-light.py stream`
-  defaults to `1` when invoked directly). Any worker exception fails closed and
-  never emits a passing verdict.
-- **Receipts:** diff-scoped `--full` runs record an HMAC-signed
-  `fn64.gate-receipt.v3` receipt with `exhaustive: false` (`--scoped`), which
-  `scripts/land.sh` and `scripts/land-train.py` accept for landings while
-  `scripts/main-watch.py` (`has-receipt --full --exhaustive`) requires an
-  explicit HMAC-signed `exhaustive: true` receipt so scoped or legacy receipts
-  never suppress the post-land exhaustive gate. Verify the scoping and receipt
-  rules with `python3 scripts/test-local-gate-scope.py`.
+Use `scripts/local-gate.sh --full` (or `--exhaustive`) to run every check,
+including all tool workspaces, Python suites and feature lanes. Main-watch
+uses this mode on each new head unless its tree already has a valid
+exhaustive receipt. The older `gate-light.py plan-full` comparison does
+not issue receipts.
+
+Independent Python checks run alongside Cargo via `scripts/gate-light.py`.
+Set `FN64_GATE_LIGHT_JOBS` to bound parallelism or `FN64_GATE_LIGHT=off`
+to run them inline. Verify scope and receipt handling with
+`python3 scripts/test-local-gate-scope.py`.

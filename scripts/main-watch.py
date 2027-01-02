@@ -242,6 +242,8 @@ class Watch:
         except (OSError, ValueError, KeyError, TypeError):
             return False
         st = self.state()
+        if now >= st.get("waiver_expiry", float("inf")):
+            return False
         last, green = st.get("last_pass_at") or 0, st.get("last_green_at") or 0
         return pid_alive(pid) and proc_start(pid) == started and now - at < ALIVE_S and now - last < PASS_MAX_S and now - green < PASS_MAX_S
 
@@ -525,7 +527,8 @@ class Watch:
         st = self.state()
         if head == st["last_checked"] and time.time() < st.get("waiver_expiry", float("inf")):
             return self.passed(st, "unchanged")
-        st.pop("waiver_expiry", None)
+        # record_failures saves before diagnosis. Keep the deadline until a verdict
+        # so an interrupted re-check of last_checked stays due on the next pass.
         if self.has_receipt(head):
             ok, failed, out = True, [], "full-gate receipt"
         else:
@@ -559,6 +562,7 @@ class Watch:
         failed_names = [str(f.get("step") or "gate-infra") for f in failed]
         self.record_failures(st, head, [] if ok else failed_names or ["gate-infra"])
         if ok:
+            st.pop("waiver_expiry", None)
             if self.red.exists():
                 self.red.unlink()
                 self.notify("green", f"main is green again at {head[:12]}", head=head)
@@ -578,10 +582,11 @@ class Watch:
         write_json(self.red, {"head": head, "last_green": st["last_green"], "failed": [f.get("step") for f in failed],
                               "log": out, "since": time.time()})
         outcome = self.diagnose(head, st["last_green"], failed, out)
-        # Only now: an exception above leaves last_checked behind, so the next pass gates
-        # this head again instead of dropping its diagnosis.
         st = self.state()
         st.pop("waiver_expiry", None)
+        if st["last_green"] == head:
+            st["last_green"] = None
+            st.pop("last_green_at", None)
         st["last_checked"] = head
         return self.passed(st, outcome)
 
@@ -873,10 +878,53 @@ def self_test():
             w.beat()
             assert not w.alive(), "alive before any pass"
             assert w.once() == "green" and w.alive()
-            # Remove the physical build folder before a pass, then during a gate.
             target = w.wt / "target"
             assert target.is_symlink()
             owned = target.resolve()
+
+            # An expired waiver keeps this same head due until a verdict survives on disk.
+            def expire_waiver():
+                st = w.state()
+                assert st["last_checked"] == st["last_green"]
+                st["waiver_expiry"] = int(time.time()) - 1
+                w.save(st)
+                return st
+
+            def check_retry(before):
+                after = w.state()
+                assert not w.alive()
+                for key in ("last_checked", "last_pass_at", "last_green_at", "waiver_expiry"):
+                    assert after.get(key) == before[key], key
+
+            before = expire_waiver()
+            (tmp / "builds").rename(tmp / "offline")
+            for _ in range(3):
+                assert w.once() == "preflight"
+                check_retry(before)
+            (tmp / "offline").rename(tmp / "builds")
+            assert w.once() == "green" and "waiver_expiry" not in w.state()
+
+            before = expire_waiver()
+            w.step_runner = lambda a: (_ for _ in ()).throw(RuntimeError("diagnosis failed"))
+            for _ in range(3):
+                once_flag.write_text("step137")
+                try:
+                    w.once()
+                    raise AssertionError("expected diagnosis to raise")
+                except RuntimeError as err:
+                    assert str(err) == "diagnosis failed"
+                check_retry(before)
+            w.step_runner = runner
+            once_flag.write_text("step137")
+            script[:] = [False]
+            assert w.once() == "red" and not w.alive()
+            st = w.state()
+            assert "waiver_expiry" not in st and st["last_green"] is None and not st.get("last_green_at")
+            assert w.once() == "unchanged" and not w.alive()
+            commit("waiver-recovered")
+            assert w.once() == "green" and w.alive()
+
+            # Remove the physical build folder before a pass, then during a gate.
             owned.rmdir()
             head = commit("repair")
             assert w.once() == "green" and target.is_dir()
