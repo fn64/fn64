@@ -175,9 +175,16 @@ pub struct CouchUi {
     /// arriving in the same frame batch are queued in `deferred_nav_events` so
     /// a follow-up directional step can never retarget an earlier confirmation.
     pending_activation: bool,
-    /// Navigation events received after an activation was already queued in the
-    /// current input batch, drained in order right after the activation renders.
-    deferred_nav_events: VecDeque<(GamepadNavEvent, bool)>,
+    /// True once a pointer-to-gamepad hover handoff has queued deferred focus
+    /// on a control whose `FocusControlKind` has not yet been reported via
+    /// `OutputEvent::FocusGained` (for example a `SelectableLabel` in release
+    /// builds). Any follow-up nav event in the same batch is deferred until the
+    /// handoff frame renders so choice/slider routing sees the real widget kind.
+    pending_focus_handoff: bool,
+    /// Navigation events received after an activation or pointer handoff was
+    /// already queued in the current input batch, tagged with the active input
+    /// layer at receipt time so stale events are dropped if the layer changes.
+    deferred_nav_events: VecDeque<(ActiveInputLayer, GamepadNavEvent, bool)>,
     /// Focus target that opened the active `egui::Popup` menu/dropdown so
     /// dismissing or choosing an item restores focus to the opener cleanly.
     popup_opener: Option<(FocusZoneId, egui::Id)>,
@@ -258,6 +265,7 @@ impl CouchUi {
             focused_widget_kind: None,
             pending_egui_focus: None,
             pending_activation: false,
+            pending_focus_handoff: false,
             deferred_nav_events: VecDeque::new(),
             popup_opener: None,
             ptt_held: false,
@@ -854,6 +862,7 @@ impl CouchUi {
         self.focus_nav_sync_pending = false;
         self.pending_egui_focus = None;
         self.pending_activation = false;
+        self.pending_focus_handoff = false;
         self.focused_widget_kind = None;
         self.focus.clear_active();
         self.context().memory_mut(|memory| {
@@ -1411,15 +1420,40 @@ impl CouchUi {
         }
     }
 
+    fn capture_popup_opener(&mut self) {
+        if self.popup_opener.is_some() {
+            return;
+        }
+        let active = self.focus.active_zone().zip(self.focus.active_control());
+        let hovered = self.focus.hovered_target();
+        let candidate = if self.focus.input_mode() == FocusInputMode::Pointer {
+            hovered.or(active)
+        } else {
+            active.or(hovered)
+        };
+        self.popup_opener = candidate.filter(|&(z, _)| z != FocusZoneId::POPUP_MENU);
+    }
+
     fn drain_deferred_nav_events(&mut self) -> bool {
-        if self.deferred_nav_events.is_empty() || self.pending_activation {
+        if self.deferred_nav_events.is_empty()
+            || self.pending_activation
+            || self.pending_focus_handoff
+        {
             return false;
         }
         let mut drained_any = false;
-        while !self.pending_activation {
-            let Some((event, from_gamepad)) = self.deferred_nav_events.pop_front() else {
+        while !self.pending_activation && !self.pending_focus_handoff {
+            let Some((origin_layer, event, from_gamepad)) = self.deferred_nav_events.pop_front()
+            else {
                 break;
             };
+            // Drop stale deferred events if the prior activation changed the
+            // active input layer (for example closing Leave Room confirm or
+            // dismissing a popup), so an event meant for the closed layer can
+            // never leak into the newly revealed layer underneath.
+            if self.active_input_layer() != origin_layer {
+                continue;
+            }
             let _ = self.handle_nav_internal(event, from_gamepad);
             drained_any = true;
         }
@@ -1438,7 +1472,19 @@ impl CouchUi {
         //    `OutputEvent::FocusGained` in both debug and release builds.
         if let Some((hz, hc)) = hovered_before {
             if self.focus.set_active(hz, hc) {
+                let kind_unknown = self
+                    .focus
+                    .active_control_info()
+                    .is_some_and(|(_, c, _)| {
+                        !c.is_text_edit && !c.is_slider() && !c.is_choice()
+                    })
+                    && self
+                        .focused_widget_kind
+                        .is_none_or(|(fid, _)| fid != hc);
                 self.sync_graph_focus_to_egui();
+                if kind_unknown {
+                    self.pending_focus_handoff = true;
+                }
                 return true;
             }
         }
@@ -1474,9 +1520,10 @@ impl CouchUi {
         }
 
         // Never let a batched follow-up event overwrite `pending_egui_focus` or
-        // mutate focus before a queued `Key::Space` activation has rendered.
-        if self.pending_activation {
-            self.deferred_nav_events.push_back((event, from_gamepad));
+        // bypass deferred widget-kind discovery before the queued frame renders.
+        if self.pending_activation || self.pending_focus_handoff {
+            self.deferred_nav_events
+                .push_back((layer, event, from_gamepad));
             return true;
         }
 
@@ -2981,6 +3028,7 @@ impl CouchUi {
         let room_leave_confirm_open = &mut self.room_leave_confirm_open;
         let pending_egui_focus = self.pending_egui_focus.take();
         self.pending_activation = false;
+        self.pending_focus_handoff = false;
         let full_output = ctx.run_ui(raw, |ui| {
             if let Some(req) = pending_egui_focus {
                 apply_pending_egui_focus(ui.ctx(), req);
@@ -3168,13 +3216,8 @@ impl CouchUi {
 
         let mut extra_repaint = false;
         let popup_open = egui::Popup::is_any_open(&ctx);
-        if popup_open && self.popup_opener.is_none() {
-            self.popup_opener = self
-                .focus
-                .active_zone()
-                .zip(self.focus.active_control())
-                .or_else(|| self.focus.hovered_target())
-                .filter(|&(z, _)| z != FocusZoneId::POPUP_MENU);
+        if popup_open {
+            self.capture_popup_opener();
         }
         if !build_queue_just_opened && !controls_just_opened {
             let compact = screen_rect.width() < HOME_COMPACT_WIDTH_PT;
@@ -3575,6 +3618,7 @@ impl CouchUi {
         let mut quick_chat_rect: Option<Rect> = None;
         let pending_egui_focus = self.pending_egui_focus.take();
         self.pending_activation = false;
+        self.pending_focus_handoff = false;
         let full_output = ctx.run_ui(raw, |ui| {
             if let Some(req) = pending_egui_focus {
                 apply_pending_egui_focus(ui.ctx(), req);
@@ -3656,13 +3700,8 @@ impl CouchUi {
         let mut extra_repaint = false;
         if quick_open {
             let popup_open = egui::Popup::is_any_open(&ctx);
-            if popup_open && self.popup_opener.is_none() {
-                self.popup_opener = self
-                    .focus
-                    .active_zone()
-                    .zip(self.focus.active_control())
-                    .or_else(|| self.focus.hovered_target())
-                    .filter(|&(z, _)| z != FocusZoneId::POPUP_MENU);
+            if popup_open {
+                self.capture_popup_opener();
             }
             if popup_open {
                 self.sync_live_focus_graph_zones(
@@ -4100,9 +4139,12 @@ fn paint_highlighted_text_edit_ring(
         return;
     }
     if home_focus.is_some_and(|hf| {
-        hf.zones()
-            .iter()
-            .any(|z| z.controls().iter().any(|c| c.id == ctrl.id))
+        hf.zones().iter().any(|z| {
+            // Library Top Bar search registers a raw `egui::TextEdit` without a
+            // `form_text_input` focus ring, so never exclude `HOME_TOP_BAR`.
+            z.id() != FocusZoneId::HOME_TOP_BAR
+                && z.controls().iter().any(|c| c.id == ctrl.id)
+        })
     }) {
         return;
     }
@@ -6143,6 +6185,22 @@ mod dual_input_nav_tests {
             f1.commands,
             f2.commands
         );
+
+        // Also verify batched Activate ("Stay in Room") + Back in the same frame:
+        // closing the modal changes the active input layer, so the deferred Back
+        // must be dropped and must NEVER replay against the lobby to reopen it!
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let _ = step_home(&mut ui, &room_snap);
+        assert!(ui.room_leave_confirm_open());
+
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let _ = step_home(&mut ui, &room_snap);
+        let _ = step_home(&mut ui, &room_snap);
+        assert!(
+            !ui.room_leave_confirm_open(),
+            "batched Stay + Back must close Leave Room confirm without replaying Back onto the lobby"
+        );
     }
 
     #[test]
@@ -6254,6 +6312,38 @@ mod dual_input_nav_tests {
             "dismissing Add ROM popup must restore focus to the Add ROM opener"
         );
 
+        // Pointer-open after focusing a DIFFERENT top-bar control with the gamepad:
+        // hovering & clicking Add ROM must record Add ROM (not the prior pad focus) as opener!
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Left));
+        let _ = step_home(&mut ui, &hb_snap);
+        let other_pad_control = ui.focus_graph().active_control();
+        assert_ne!(other_pad_control, Some(add_rom_opener));
+        ui.push_event(egui::Event::PointerMoved(add_rom_pos));
+        let _ = step_home(&mut ui, &hb_snap);
+        ui.push_event(egui::Event::PointerButton {
+            pos: add_rom_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ui.push_event(egui::Event::PointerButton {
+            pos: add_rom_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = step_home(&mut ui, &hb_snap);
+        let _ = step_home(&mut ui, &hb_snap);
+        assert!(egui::Popup::is_any_open(ui.context()));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let _ = step_home(&mut ui, &hb_snap);
+        assert!(!egui::Popup::is_any_open(ui.context()));
+        assert_eq!(
+            ui.focus_graph().active_control(),
+            Some(add_rom_opener),
+            "pointer-opened Add ROM popup must restore focus to Add ROM, not stale pad control"
+        );
+
         // Part B: Quick Drawer Saves subview + Save Chip dropdown popup.
         let mut game_ui = CouchUi::new();
         let mut game_snap = sample_game(InputGlyphSet::StandardAbxy);
@@ -6327,6 +6417,28 @@ mod dual_input_nav_tests {
             game_ui.focus_graph().active_control(),
             Some(chip_opener),
             "dismissing Save Chip dropdown must restore focus to the Save Chip opener"
+        );
+
+        // Reopen Save Chip dropdown, then send Activate + Back in a single batch:
+        // Activate selects an option and closes the popup, so the deferred Back
+        // (scoped to PopupMenu) must be dropped and NEVER unwind SaveStates to Root!
+        assert!(game_ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+        let _ = step_game(&mut game_ui, &game_snap);
+        let _ = step_game(&mut game_ui, &game_snap);
+        assert!(egui::Popup::is_any_open(game_ui.context()));
+        assert!(game_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        let _ = step_game(&mut game_ui, &game_snap);
+
+        assert!(game_ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+        assert!(game_ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let _ = step_game(&mut game_ui, &game_snap);
+        let _ = step_game(&mut game_ui, &game_snap);
+        assert!(!egui::Popup::is_any_open(game_ui.context()));
+        assert!(game_ui.quick_drawer_open());
+        assert_eq!(
+            game_ui.drawer.quick_subview,
+            QuickSubview::SaveStates,
+            "batched Activate + Back on Save Chip dropdown must NOT unwind SaveStates to Root"
         );
     }
 
@@ -6498,6 +6610,33 @@ mod dual_input_nav_tests {
             "Right after pointer handoff onto 4:3 pill must emit SetAspect(Wide16x9), got {:?}",
             aspect_frame.commands
         );
+
+        // Same-batch handoff test: hover unfocused 4:3 pill, then deliver BOTH
+        // Down + Right before any intervening run_home frame (release-mode test!).
+        let mut batch_ui = CouchUi::new();
+        batch_ui.select_home_tab(HomeTab::Settings);
+        let batch_frame = step_home(&mut batch_ui, &settings_snap);
+        let batch_four_three =
+            find_text(&batch_frame, "4:3").expect("4:3 pill visible in batch test");
+        batch_ui.push_event(egui::Event::PointerMoved(batch_four_three));
+        let _ = step_home(&mut batch_ui, &settings_snap);
+        assert_eq!(batch_ui.focus_input_mode(), FocusInputMode::Pointer);
+        assert_eq!(batch_ui.context().memory(|m| m.focused()), None);
+
+        assert!(batch_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        assert!(batch_ui.handle_gamepad_nav(GamepadNavEvent::Right));
+        let bf1 = step_home(&mut batch_ui, &settings_snap);
+        let bf2 = step_home(&mut batch_ui, &settings_snap);
+        assert!(
+            bf1.commands
+                .contains(&CouchCommand::SetAspect(GameAspect::Wide16x9))
+                || bf2
+                    .commands
+                    .contains(&CouchCommand::SetAspect(GameAspect::Wide16x9)),
+            "same-batch Down + Right pointer handoff onto 4:3 pill must emit SetAspect(Wide16x9) even in release; bf1={:?}, bf2={:?}",
+            bf1.commands,
+            bf2.commands
+        );
     }
 
     #[test]
@@ -6578,6 +6717,46 @@ mod dual_input_nav_tests {
             ui.focus_graph().active_control(),
             title_id,
             "Down must leave highlighted Title TextEdit cleanly"
+        );
+
+        // Also verify raw Library Top Bar search TextEdit paints a visible
+        // FOCUS_RING stroke when highlighted (after exiting text editing while
+        // the search query is non-empty).
+        let mut search_ui = CouchUi::new();
+        let lib_snap = sample_home(InputGlyphSet::StandardAbxy);
+        search_ui.home.search_open = true;
+        search_ui.set_search_query("Alpen");
+        let _ = step_home(&mut search_ui, &lib_snap);
+
+        // Navigate Shelf -> Filter Row -> Top Bar, then step Right onto Search field.
+        assert!(search_ui.handle_gamepad_nav(GamepadNavEvent::Up));
+        let _ = step_home(&mut search_ui, &lib_snap);
+        assert!(search_ui.handle_gamepad_nav(GamepadNavEvent::Up));
+        let _ = step_home(&mut search_ui, &lib_snap);
+
+        let mut search_hit = None;
+        for _ in 0..14 {
+            if let Some((z, ctrl, Some(rect))) = search_ui.focus_graph().active_control_info() {
+                if z == FocusZoneId::HOME_TOP_BAR && ctrl.is_text_edit {
+                    let sframe = step_home(&mut search_ui, &lib_snap);
+                    search_hit = Some((rect, sframe));
+                    break;
+                }
+            }
+            assert!(search_ui.handle_gamepad_nav(GamepadNavEvent::Right));
+            let _ = step_home(&mut search_ui, &lib_snap);
+        }
+        let (search_rect, sframe) =
+            search_hit.expect("Right in Top Bar must highlight the raw Library search TextEdit");
+        assert!(!search_ui.wants_keyboard_input());
+        assert!(
+            sframe
+                .full_output
+                .shapes
+                .iter()
+                .any(|cs| shape_has_focus_ring(&cs.shape, search_rect)),
+            "highlighted raw Library search TextEdit at {:?} must paint a visible FOCUS_RING stroke",
+            search_rect
         );
     }
 }
