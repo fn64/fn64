@@ -146,11 +146,22 @@ class RomKey(unittest.TestCase):
         self.link(self.root / "latest", filed)
         self.assertEqual(checker.rom_id(self.root / "runs" / b / "driven"), b)
         self.assertEqual(checker.rom_id(self.root / "latest"), a)
-        # A file system that ignores case takes this for the same directory.
-        self.assertEqual(checker.rom_id(self.root / "RUNS" / b.upper() / "driven"), b)
+        shouted = self.root / "RUNS" / b.upper() / "driven"
+        if shouted.exists():
+            self.assertEqual(checker.rom_id(shouted), b)
         (archive / "run.json").write_text(json.dumps({"timing_stamp": {"raw_file_key": a}}))
         with self.assertRaisesRegex(ValueError, "one run names several ROMs"):
             checker.rom_id(self.root / "runs" / b / "driven")
+
+    def test_another_case_of_the_layout_counts_only_as_the_same_directory(self):
+        a, b = "a" * 12, "b" * 12
+        self.run_dir(f"runs/{b}/driven", rom_sha256=self.normalized)
+        other = self.root / "RUNS" / b.upper() / "driven"
+        if other.exists():
+            self.assertEqual(checker.rom_id(other), b)
+        else:
+            self.run_dir(f"RUNS/{b.upper()}/driven", timing_stamp={"raw_file_key": a})
+            self.assertEqual(checker.rom_id(other), a)
 
     def link(self, at, to):
         if os.name == "nt":

@@ -315,21 +315,31 @@ def _round(v: float) -> float | str:
 _ROM_KEY = re.compile(r"[0-9a-f]{12}")
 
 
+def _layout_key(at: Path) -> str | None:
+    """The corpus key of runs/<corpus key>/<role>, where stage_d.py files a run.
+    Another case of that path counts only where it is the same directory."""
+    key = at.parent.name.lower()
+    if at.parent.parent.name.lower() != "runs" or not _ROM_KEY.fullmatch(key):
+        return None
+    filed = at.parent.parent.with_name("runs") / key / at.name
+    same = str(at) == str(filed) or (at.exists() and filed.exists() and at.samefile(filed))
+    return key if same else None
+
+
 def rom_id(run_dir: Path) -> str:
     """The corpus key of the run's ROM: the start of its file's SHA-256. In
     run.json that is the stamp's `raw_file_key`. `rom_sha256` there is of the
     big-endian image, so for a .n64 or .v64 file it names no corpus entry."""
     run = run_dir / "run.json"
     doc = json.loads(run.read_text(encoding="utf-8")) if run.exists() else {}
-    keys = {(doc.get("timing_stamp") or {}).get("raw_file_key")} - {None}
-    # stage_d.py files each run under runs/<corpus key>/<role>. Either end of a
-    # link may be that place, so the path counts as given and as resolved. The
-    # file system may ignore case; corpus keys are always lowercase.
     resolved = run_dir.resolve()
-    for at in (Path(os.path.abspath(run_dir)), resolved):
-        key = at.parent.name.lower()
-        if at.parent.parent.name.lower() == "runs" and _ROM_KEY.fullmatch(key):
-            keys.add(key)
+    # Either end of a link may be the corpus layout, so the path counts as given
+    # and as resolved.
+    keys = {
+        (doc.get("timing_stamp") or {}).get("raw_file_key"),
+        _layout_key(Path(os.path.abspath(run_dir))),
+        _layout_key(resolved),
+    } - {None}
     if len(keys) > 1:
         raise ValueError(f"{run_dir}: one run names several ROMs: {', '.join(sorted(keys))}")
     return keys.pop() if keys else (doc.get("rom_sha256") or resolved.name)[:12]
