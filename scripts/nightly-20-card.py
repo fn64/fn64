@@ -716,6 +716,7 @@ def _classify_failure_kind(msg: str) -> str:
         or "inconsistent execution_lane" in low
         or "engine_mode mismatch" in low
         or "dynamic mode reported non-zero native instructions" in low
+        or "native_by_origin conservation mismatch" in low
     ):
         return "cpu_lane_mismatch"
     if "audio_active_underrun" in low:
@@ -1253,12 +1254,17 @@ def check_freshness(
     baseline_path: Path | None = None,
     max_age_hours: float = 36.0,
     expected_count: int | None = None,
+    expected_engine_mode: str | None = None,
     now_dt: datetime | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Verify the latest history entry is present, fresh, complete against baseline, and passing."""
+    """Verify the latest history entry is present, fresh, complete against baseline, lane-consistent, and passing."""
     _validate_positive_finite("max_age_hours", max_age_hours)
     if expected_count is not None and (type(expected_count) is not int or expected_count <= 0):
         raise ValueError(f"expected_count must be a positive int, got {expected_count!r}")
+    if expected_engine_mode is not None and expected_engine_mode not in CAP.VALID_ENGINE_MODES:
+        raise ValueError(
+            f"expected_engine_mode must be 'dynamic' or 'native', got {expected_engine_mode!r}"
+        )
     now = now_dt or utc_now()
     recorded_at = format_utc(now)
     state_dir = _private_dir(state_dir)
@@ -1382,6 +1388,7 @@ def check_freshness(
             )
             latest_games = {}
 
+        base_data: dict[str, Any] | None = None
         base_game_ids: set[str] | None = None
         try:
             base_data = load_baseline(resolved_baseline)
@@ -1411,7 +1418,30 @@ def check_freshness(
                 )
             )
 
-        if base_game_ids is not None:
+        if base_data is not None and base_game_ids is not None:
+            base_games = base_data["games"]
+            if expected_engine_mode is not None:
+                for sid in sorted(base_game_ids):
+                    base_entry = base_games[sid]
+                    base_lane, _ = APM.resolve_effective_cpu_lane(base_entry)
+                    if base_entry.get("engine_mode") != expected_engine_mode or base_lane != expected_engine_mode:
+                        alerts.append(
+                            make_alert(
+                                run_id=rid,
+                                recorded_at=recorded_at,
+                                engine_sha=sha,
+                                scene_id=sid,
+                                kind="baseline_mismatch",
+                                severity="critical",
+                                summary=(
+                                    f"{sid}: baseline lane/mode ({base_lane}/{base_entry.get('engine_mode')!r}) "
+                                    f"!= expected {expected_engine_mode!r}"
+                                ),
+                                measured=base_lane,
+                                baseline=expected_engine_mode,
+                                limit=expected_engine_mode,
+                            )
+                        )
             for missing_sid in sorted(base_game_ids - set(latest_games)):
                 alerts.append(
                     make_alert(
@@ -1454,6 +1484,91 @@ def check_freshness(
                             kind="play_failure",
                             severity="critical",
                             summary=f"{sid}: latest nightly-20 history entry did not pass play_ok",
+                        )
+                    )
+                    continue
+                entry_lane, lane_errs = APM.resolve_effective_cpu_lane(entry)
+                base_entry = base_games[sid]
+                base_lane, _ = APM.resolve_effective_cpu_lane(base_entry)
+                if (
+                    lane_errs
+                    or entry.get("cpu_lane_consistent") is False
+                    or ("effective_cpu_lane" in entry and entry["effective_cpu_lane"] != entry_lane)
+                ):
+                    detail = "; ".join(lane_errs) if lane_errs else f"effective_cpu_lane={entry.get('effective_cpu_lane')!r} != {entry_lane!r}"
+                    alerts.append(
+                        make_alert(
+                            run_id=rid,
+                            recorded_at=recorded_at,
+                            engine_sha=sha,
+                            scene_id=sid,
+                            kind="cpu_lane_mismatch",
+                            severity="critical",
+                            summary=f"{sid}: latest nightly-20 history entry has inconsistent CPU lane ({detail})",
+                            measured=entry_lane,
+                            baseline=base_lane,
+                            limit="consistent engine_mode/execution_lane/instructions",
+                        )
+                    )
+                elif entry.get("engine_mode") != base_entry.get("engine_mode") or entry_lane != base_lane:
+                    alerts.append(
+                        make_alert(
+                            run_id=rid,
+                            recorded_at=recorded_at,
+                            engine_sha=sha,
+                            scene_id=sid,
+                            kind="cpu_lane_mismatch",
+                            severity="critical",
+                            summary=(
+                                f"{sid}: latest nightly-20 history lane/mode ({entry_lane}/{entry.get('engine_mode')!r}) "
+                                f"mismatches baseline ({base_lane}/{base_entry.get('engine_mode')!r})"
+                            ),
+                            measured=entry_lane,
+                            baseline=base_lane,
+                            limit=base_lane,
+                        )
+                    )
+                elif expected_engine_mode is not None and (
+                    entry.get("engine_mode") != expected_engine_mode or entry_lane != expected_engine_mode
+                ):
+                    alerts.append(
+                        make_alert(
+                            run_id=rid,
+                            recorded_at=recorded_at,
+                            engine_sha=sha,
+                            scene_id=sid,
+                            kind="cpu_lane_mismatch",
+                            severity="critical",
+                            summary=(
+                                f"{sid}: latest nightly-20 history lane/mode ({entry_lane}/{entry.get('engine_mode')!r}) "
+                                f"!= expected {expected_engine_mode!r}"
+                            ),
+                            measured=entry_lane,
+                            baseline=expected_engine_mode,
+                            limit=expected_engine_mode,
+                        )
+                    )
+        elif expected_engine_mode is not None:
+            for sid, entry in sorted(latest_games.items()):
+                if not isinstance(entry, dict):
+                    continue
+                entry_lane, lane_errs = APM.resolve_effective_cpu_lane(entry)
+                if lane_errs or entry.get("engine_mode") != expected_engine_mode or entry_lane != expected_engine_mode:
+                    alerts.append(
+                        make_alert(
+                            run_id=rid,
+                            recorded_at=recorded_at,
+                            engine_sha=sha,
+                            scene_id=sid,
+                            kind="cpu_lane_mismatch",
+                            severity="critical",
+                            summary=(
+                                f"{sid}: latest nightly-20 history lane/mode ({entry_lane}/{entry.get('engine_mode')!r}) "
+                                f"!= expected {expected_engine_mode!r}"
+                            ),
+                            measured=entry_lane,
+                            baseline=expected_engine_mode,
+                            limit=expected_engine_mode,
                         )
                     )
 
@@ -1652,6 +1767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             baseline_path=baseline_path,
             max_age_hours=args.max_age_hours,
             expected_count=args.expected_count,
+            expected_engine_mode=args.expected_engine_mode,
             now_dt=now_dt,
         )
     else:

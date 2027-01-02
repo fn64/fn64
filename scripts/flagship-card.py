@@ -21,6 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "pm/fn64-corpus-audit/flagship"
 CANONICAL = Path.home() / ".local/state/pm/fn64-corpus-audit/flagship/panel.json"
 VALID_ENGINE_MODES = ("native", "dynamic")
+NATIVE_EXECUTION_LANES = ("native-resident", "native-overlays", "linked-rs", "linked-c")
+# Standalone `fn64-k10-probe` does not dispatch `--flagship` yet (tools/k10-probe/src/lib.rs:365
+# and tools/k10-probe/src/flagship.rs:62). Fail fast before building until that Rust seam lands.
+DYNAMIC_PROBE_FLAGSHIP_SUPPORTED = False
 
 
 class Invalid(Exception):
@@ -86,8 +90,16 @@ def validate(r, head, sha, scene, packed, engine_mode="native"):
             or r.get("dirty") != "false" or r.get("rom_sha256") != sha
             or r.get("pins") != scene["pins"] or r.get("script_sha256") != scene["script_sha256"]):
         raise Invalid("missing or mismatched engine, input or window stamp")
-    if "engine_mode" in r and r["engine_mode"] != engine_mode:
-        raise Invalid("mismatched engine_mode")
+    if engine_mode == "dynamic":
+        if r.get("engine_mode") != "dynamic":
+            raise Invalid("missing or mismatched engine_mode for dynamic report")
+        if r.get("execution_lane") != "dynamic":
+            raise Invalid("missing or mismatched execution_lane for dynamic report")
+    else:
+        if "engine_mode" in r and r["engine_mode"] != "native":
+            raise Invalid("mismatched engine_mode")
+        if "execution_lane" in r and r["execution_lane"] not in NATIVE_EXECUTION_LANES:
+            raise Invalid("mismatched execution_lane")
     for k in ("hd_fields", "ws_fields", "hd_sd_switches", "native_instructions", "play_native_instructions", "pack_overrides"):
         if type(r.get(k)) is not int or r[k] < 0:
             raise Invalid(k)
@@ -384,6 +396,12 @@ def run(args):
     engine_mode = getattr(args, "engine_mode", "native")
     if engine_mode not in VALID_ENGINE_MODES:
         raise ValueError(f"unsupported engine_mode: {engine_mode!r}")
+    if engine_mode == "dynamic" and not DYNAMIC_PROBE_FLAGSHIP_SUPPORTED:
+        raise ValueError(
+            "dynamic flagship mode is not yet wired in tools/k10-probe "
+            "(requires --flagship dispatch in tools/k10-probe/src/lib.rs::run and Option<GeneratedProbe> "
+            "support in tools/k10-probe/src/flagship.rs::run)"
+        )
     root = args.panel.resolve().parent
     scenes, stamp = read_panel(args.panel)
     canonical = args.panel.resolve() == CANONICAL.resolve()

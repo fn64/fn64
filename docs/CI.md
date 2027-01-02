@@ -895,10 +895,13 @@ Open issues are the `cross-platform` label: `scripts/ci-main-status.sh --issues`
 
 Generated K10 drivers accept `--flagship ROM SCRIPT PINS REPORT [PACK]` on macOS.
 Use the release artifacts from `scripts/build-aot-gate.sh` and its `--k10` mode
-with native overlays (`--engine-mode native`, currently the default until
-`tools/k10-probe/src/lib.rs` wires `--flagship` onto standalone `fn64-k10-probe`
-and the canonical baseline advances). `scripts/flagship-card.py` also supports
-`--engine-mode dynamic`, which builds only `fn64-k10-probe` (`build-aot-gate.sh --k10`)
+with native overlays (`--engine-mode native`, the current operational mode).
+`scripts/flagship-card.py` also prepares the `--engine-mode dynamic` runner and
+strict validator contract, but explicitly fails fast (exit 2, before building)
+until `tools/k10-probe/src/lib.rs` (`run()`) and `tools/k10-probe/src/flagship.rs`
+(`run(Option<GeneratedProbe>)`) add standalone dynamic `--flagship` support (with
+explicit `engine_mode` and `execution_lane` stamps) and the canonical baseline
+advances. Once enabled, `dynamic` builds only `fn64-k10-probe` (`build-aot-gate.sh --k10`)
 and invokes it directly with `--flagship` across all scenes without per-ROM C builds
 or driver caches, stamping `engine_mode` on the card, baseline, audit log, and
 signed receipt while keeping all 1×/4× picture pins, pack effect checks, HD/wide/refusal
@@ -1062,8 +1065,9 @@ git under `--state-dir` (or `FN64_NIGHTLY_20_STATE_DIR`, defaulting under
   `alerts.jsonl`. `tools/corpus-ledger/nightly.py` applies the same idempotent
   alerting when storing runs that log regressions (never inside `report` reruns).
 * **Freshness check & tests:** run
-  `python3 scripts/nightly-20-card.py --check-freshness --state-dir <DIR>` to
-  verify the latest nightly run is recent, complete, and green, and
+  `python3 scripts/nightly-20-card.py --check-freshness --state-dir <DIR> [--expected-engine-mode dynamic|native]`
+  to verify the latest nightly run is recent, complete, lane-consistent with its
+  baseline (and requested mode when given), and green, and
   `python3 scripts/test-nightly-20-card.py` (or `python3 scripts/nightly-20-card.py --self-test`)
   to run the planted-regression test suite across every metric and failure mode.
 

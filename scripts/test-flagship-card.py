@@ -1239,10 +1239,24 @@ class Gate(unittest.TestCase):
         self.assertIn("--k10", seen_cmds[0])
         self.assertFalse((scratch / "discover.jsonl").exists())
 
+    def test_dynamic_mode_fails_fast_until_k10_probe_seam_lands(self):
+        self.assertFalse(gate.DYNAMIC_PROBE_FLAGSHIP_SUPPORTED)
+        with (patch.object(gate, "build", side_effect=AssertionError("must fail before building")),
+              patch.object(subprocess, "run", side_effect=AssertionError("must fail before running")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            rc = gate.main(["--panel", str(self.panel), "--engine-mode", "dynamic"])
+        self.assertEqual(rc, 2)
+
     def test_dynamic_mode_runs_single_probe_without_aot_build_and_enforces_pins_and_receipts(self):
-        # Cross-mode check first: running --engine-mode dynamic against the existing native baseline
-        # MUST fail with exit 3 (Invalid).
-        self.assertEqual(self.invoke("--engine-mode", "dynamic"), 3)
+        # Cross-mode check first (with dynamic readiness enabled): running --engine-mode dynamic
+        # against the existing native baseline MUST fail with exit 3 (Invalid).
+        with patch.object(gate, "DYNAMIC_PROBE_FLAGSHIP_SUPPORTED", True):
+            self.assertEqual(self.invoke("--engine-mode", "dynamic"), 3)
+
+        # Native mode preserves legacy unstamped reports while rejecting contradictory lane stamps.
+        for bad_native in (dict(engine_mode="dynamic"), dict(execution_lane="dynamic"), dict(execution_lane=None)):
+            with self.subTest(bad_native=bad_native), patch.dict(self.record, bad_native):
+                self.assertEqual(self.invoke(), 3)
 
         # Fresh dynamic-mode panel + policy + dynamic baseline bootstrap.
         dyn_dir = self.root / "dyn-panel"
@@ -1264,6 +1278,7 @@ class Gate(unittest.TestCase):
         dyn_record = dict(
             self.record,
             engine_mode="dynamic",
+            execution_lane="dynamic",
             native_instructions=0,
             non_idle_native_share=0.0,
             play_native_instructions=0,
@@ -1286,7 +1301,8 @@ class Gate(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, self.status)
 
         def invoke_dyn(*args):
-            with (patch.object(gate, "policy_for_checkout", side_effect=lambda: dyn_policy),
+            with (patch.object(gate, "DYNAMIC_PROBE_FLAGSHIP_SUPPORTED", True),
+                  patch.object(gate, "policy_for_checkout", side_effect=lambda: dyn_policy),
                   patch.object(gate, "CANONICAL", dyn_panel),
                   patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID="run", FN64_FLAGSHIP_PANEL=""),
                   patch.object(sys, "platform", "darwin"),
@@ -1336,16 +1352,27 @@ class Gate(unittest.TestCase):
                 rc_reg, _ = invoke_dyn("--engine-mode", "dynamic")
                 self.assertEqual(rc_reg, 1)
 
-        # Non-zero native execution or wrong engine_mode in dynamic mode fails as Invalid (exit 3, unwaivable).
+        # Non-zero native execution, missing dynamic producer stamps, or contradictory lane stamps
+        # MUST fail as Invalid (exit 3, unwaivable).
         for bad in (
             dict(native_instructions=10),
             dict(play_native_instructions=5),
             dict(play_native_share=0.1),
             dict(engine_mode="native"),
+            dict(execution_lane="native-overlays"),
+            dict(execution_lane=None),
         ):
             with self.subTest(dyn_invalid=bad), patch.dict(dyn_record, bad):
                 rc_inv, _ = invoke_dyn("--engine-mode", "dynamic", "--receipt", str(dyn_receipt), "--allow-regression", "999", "no")
                 self.assertEqual(rc_inv, 3)
+        for missing_key in ("engine_mode", "execution_lane"):
+            with self.subTest(dyn_missing=missing_key):
+                saved = dyn_record.pop(missing_key)
+                try:
+                    rc_miss, _ = invoke_dyn("--engine-mode", "dynamic")
+                    self.assertEqual(rc_miss, 3)
+                finally:
+                    dyn_record[missing_key] = saved
 
         # Signed --allow-simulation-picture-change works cleanly in dynamic mode too.
         with patch.dict(dyn_record, pictures=["c" * 64] * 5, hd_picture_hashes=["d" * 64] * 5):

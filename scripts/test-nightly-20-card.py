@@ -225,6 +225,12 @@ class Nightly20CardTests(unittest.TestCase):
                 "dynamic_instructions": 949_000,
                 "play_native_share": round(500 / 790_000, 6),
                 "non_idle_native_share": round(1_000 / 950_000, 6),
+                "native_by_origin": {"proven_resident": 1_000},
+            }, "cpu_lane_mismatch"),
+            ("dynamic_contradictory_native_by_origin", {
+                "native_instructions": 0,
+                "play_native_instructions": 0,
+                "native_by_origin": {"proven_resident": 1_000},
             }, "cpu_lane_mismatch"),
             ("hd_pct_drop", {"hd_fields": 280}, "hd_pct_drop"),
             ("hd_sd_switches_increase", {"hd_sd_switches": 3}, "hd_sd_switches_increase"),
@@ -1413,6 +1419,7 @@ class Nightly20CardTests(unittest.TestCase):
                     "dynamic_instructions": 950_000,
                     "play_native_share": 0.0,
                     "non_idle_native_share": 0.0,
+                    "native_by_origin": {},
                 },
                 "native_share_drop",
             ),
@@ -1424,6 +1431,7 @@ class Nightly20CardTests(unittest.TestCase):
                     "play_native_instructions": 700_000,
                     "play_native_share": round(700_000 / 790_000, 6),
                     "non_idle_native_share": round(852_000 / 950_000, 6),
+                    "native_by_origin": {"proven_resident": 640_000, "proven_overlay": 212_000},
                 },
                 "native_share_drop",
             ),
@@ -1504,6 +1512,59 @@ class Nightly20CardTests(unittest.TestCase):
                 "--now-utc", N20.format_utc(self.now),
             ])
         self.assertEqual(rc_cli_dyn_override, 0)
+
+        # 4. --check-freshness MUST enforce --expected-engine-mode and baseline-vs-history lane parity!
+        fresh_now = self.now + timedelta(hours=1)
+        # Dynamic history + dynamic baseline passes for omitted and --expected-engine-mode dynamic,
+        # and FAILS for --expected-engine-mode native.
+        rc_fd_ok, _ = N20.check_freshness(
+            state_dir=self.state_dir, expected_engine_mode="dynamic", now_dt=fresh_now
+        )
+        self.assertEqual(rc_fd_ok, 0)
+        rc_fd_nat, res_fd_nat = N20.check_freshness(
+            state_dir=self.state_dir, expected_engine_mode="native", now_dt=fresh_now
+        )
+        self.assertEqual(rc_fd_nat, 1)
+        self.assertIn("baseline_mismatch", {a["kind"] for a in res_fd_nat["alerts"]})
+
+        # Native history + native baseline passes with --expected-engine-mode native,
+        # and FAILS CLI `--check-freshness --expected-engine-mode dynamic`!
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_cli_fn_ok = N20.main([
+                "--check-freshness",
+                "--state-dir", str(cli_state),
+                "--expected-engine-mode", "native",
+                "--now-utc", N20.format_utc(fresh_now),
+            ])
+            rc_cli_fn_bad = N20.main([
+                "--check-freshness",
+                "--state-dir", str(cli_state),
+                "--expected-engine-mode", "dynamic",
+                "--now-utc", N20.format_utc(fresh_now),
+            ])
+        self.assertEqual(rc_cli_fn_ok, 0)
+        self.assertEqual(rc_cli_fn_bad, 1)
+
+        # Native history entry paired with a DYNAMIC baseline MUST fail check_freshness even WITHOUT
+        # passing --expected-engine-mode!
+        mixed_state = self.root / "mixed-freshness-state"
+        mixed_state.mkdir()
+        (mixed_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
+        (mixed_state / "history.jsonl").write_bytes((cli_state / "history.jsonl").read_bytes())
+        rc_mix, res_mix = N20.check_freshness(state_dir=mixed_state, now_dt=fresh_now)
+        self.assertEqual(rc_mix, 1)
+        self.assertIn("cpu_lane_mismatch", {a["kind"] for a in res_mix["alerts"]})
+
+        # Tampered history entry (play_ok=True, engine_mode=dynamic, execution_lane=native-overlays) MUST fail!
+        tamper_state = self.root / "tamper-freshness-state"
+        tamper_state.mkdir()
+        (tamper_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
+        latest_line = json.loads((self.state_dir / "history.jsonl").read_text().splitlines()[-1])
+        latest_line["games"]["panel_game_01"]["execution_lane"] = "native-overlays"
+        (tamper_state / "history.jsonl").write_text(json.dumps(latest_line) + "\n", encoding="utf-8")
+        rc_tmp, res_tmp = N20.check_freshness(state_dir=tamper_state, now_dt=fresh_now)
+        self.assertEqual(rc_tmp, 1)
+        self.assertIn("cpu_lane_mismatch", {a["kind"] for a in res_tmp["alerts"]})
 
     def test_no_private_literals(self):
         forbidden = re.compile(

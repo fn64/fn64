@@ -153,6 +153,27 @@ def resolve_effective_cpu_lane(report: Mapping[str, Any]) -> tuple[str, list[str
     play_native = int(play_native_raw) if is_strict_nonneg_int(play_native_raw) else None
     dynamic_ins = int(dynamic_raw) if is_strict_nonneg_int(dynamic_raw) else None
 
+    if "native_by_origin" in report:
+        by_origin = report.get("native_by_origin")
+        if not isinstance(by_origin, Mapping):
+            errors.append("cpu lane mismatch: malformed native_by_origin map")
+        else:
+            origin_ok = True
+            origin_total = 0
+            for origin_k, origin_v in by_origin.items():
+                if not isinstance(origin_k, str) or not is_strict_nonneg_int(origin_v):
+                    errors.append(
+                        f"cpu lane mismatch: malformed native_by_origin[{origin_k!r}]={origin_v!r}"
+                    )
+                    origin_ok = False
+                else:
+                    origin_total += origin_v
+            if origin_ok and native_ins is not None and origin_total != native_ins:
+                errors.append(
+                    f"cpu lane mismatch: sum(native_by_origin)={origin_total} "
+                    f"!= native_instructions={native_ins}"
+                )
+
     if engine_mode == "native":
         if execution_lane not in NATIVE_EXECUTION_LANES:
             errors.append(
