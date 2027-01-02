@@ -75,6 +75,7 @@ class PackageDesktopAppTests(unittest.TestCase):
 
     def test_info_plist_matches_spec(self) -> None:
         plist = MOD.build_info_plist(short_version="0.1.0", bundle_version="0.1.0")
+        self.assertEqual(MOD.PUBLISHER_NAME, "Magic Factory, LLC")
         self.assertEqual(plist["CFBundleIdentifier"], "app.fn64.desktop")
         self.assertEqual(plist["CFBundleExecutable"], "fn64")
         self.assertEqual(plist["CFBundleName"], "fn64")
@@ -82,6 +83,12 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertEqual(plist["CFBundleVersion"], "0.1.0")
         self.assertEqual(plist["LSMinimumSystemVersion"], MOD.DEFAULT_MIN_MACOS)
         self.assertEqual(plist["LSApplicationCategoryType"], "public.app-category.games")
+        self.assertEqual(plist["NSHumanReadableCopyright"], MOD.HUMAN_READABLE_COPYRIGHT)
+        self.assertIn("Magic Factory, LLC", plist["NSHumanReadableCopyright"])
+        self.assertEqual(
+            plist["CFBundleGetInfoString"],
+            f"fn64 0.1.0, {MOD.HUMAN_READABLE_COPYRIGHT}",
+        )
         self.assertEqual(
             plist["NSMicrophoneUsageDescription"],
             MOD.MICROPHONE_USAGE_DESCRIPTION,
@@ -94,11 +101,174 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertEqual(url_types[0]["CFBundleURLName"], "app.fn64.desktop.url")
         self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
+    def test_info_plist_rejects_empty_publisher_or_copyright(self) -> None:
+        with self.assertRaisesRegex(ValueError, "publisher"):
+            MOD.build_info_plist(short_version="0.1.0", bundle_version="0.1.0", publisher="   ")
+        with self.assertRaisesRegex(ValueError, "NSHumanReadableCopyright"):
+            MOD.build_info_plist(
+                short_version="0.1.0",
+                bundle_version="0.1.0",
+                copyright_notice="  ",
+            )
+
     def test_entitlements_include_audio_input_and_no_jit(self) -> None:
         ent = MOD.build_entitlements()
         self.assertEqual(ent, {"com.apple.security.device.audio-input": True})
         self.assertIs(ent["com.apple.security.device.audio-input"], True)
         self.assertNotIn("com.apple.security.cs.allow-jit", ent)
+
+    def test_zero_jit_dependency_firewall_live_cargo_tree_passes(self) -> None:
+        crates = MOD.verify_zero_jit_dependencies()
+        self.assertIn("fn64-shell", crates)
+        self.assertGreater(len(crates), 10)
+
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--check-zero-jit"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["package"], "fn64-shell")
+        self.assertEqual(payload["target"], MOD.DEFAULT_MACOS_TARGET)
+        self.assertEqual(payload["crate_count"], len(crates))
+        self.assertEqual(payload["jit_violations"], [])
+
+    def test_zero_jit_firewall_matcher_clean_boundary_and_injected_failures(self) -> None:
+        clean_crates = [
+            "fn64-shell",
+            "fn64-cpu-runtime",
+            "fn64-cpu-runtime-codegen",
+            "wgpu",
+            "winit",
+            "iced",
+            "iced-core",
+            "jitter",
+            "jitterentropy",
+            "dejitter",
+            "windows_x86_64_gnullvm",
+            "windows-aarch64-gnullvm",
+            "wasm-bindgen",
+            "wasmi",
+            "keystones",
+            "cranelifted",
+        ]
+        self.assertEqual(MOD.find_forbidden_jit_crates(clean_crates), [])
+
+        injected_cases = [
+            ("cranelift", "cranelift"),
+            ("cranelift-codegen", "cranelift"),
+            ("cranelift_jit", "cranelift"),
+            ("dynasm", "dynasm"),
+            ("dynasmrt", "dynasm"),
+            ("dynasm-rs", "dynasm"),
+            ("wasmtime", "wasmtime"),
+            ("wasmtime-jit", "wasmtime"),
+            ("wasmer", "wasmer"),
+            ("wasmer-compiler-cranelift", "wasmer"),
+            ("inkwell", "inkwell"),
+            ("llvm-sys", "llvm"),
+            ("llvm_sys", "llvm"),
+            ("iced-x86", "iced-x86"),
+            ("iced_x86", "iced-x86"),
+            ("keystone", "keystone"),
+            ("keystone-engine", "keystone"),
+            ("asmjit", "asmjit"),
+            ("asmjit-sys", "asmjit"),
+            ("sljit", "sljit"),
+            ("libgccjit", "libgccjit"),
+            ("xbyak", "xbyak"),
+            ("fn64-jit", "jit-crate"),
+            ("jit", "jit-crate"),
+        ]
+        for crate_name, expected_rule in injected_cases:
+            with self.subTest(crate=crate_name):
+                hits = MOD.find_forbidden_jit_crates(["fn64-shell", crate_name])
+                self.assertEqual(hits, [(crate_name, expected_rule)])
+
+    def test_zero_jit_firewall_rejects_injected_crate_and_malformed_tree_output(self) -> None:
+        clean_tree = (
+            "fn64-shell v0.1.0 (/src/crates/fn64-shell)\n"
+            "clap v4.6.6\n"
+            "windows_x86_64_gnullvm v0.53.0\n"
+            "[build-dependencies]\n"
+            "cc v1.2.67 (*)\n"
+        )
+        fake_clean = subprocess.CompletedProcess(["cargo"], 0, stdout=clean_tree, stderr="")
+        with patch.object(MOD.subprocess, "run", return_value=fake_clean):
+            crates = MOD.verify_zero_jit_dependencies()
+        self.assertEqual(
+            crates,
+            ["cc", "clap", "fn64-shell", "windows_x86_64_gnullvm"],
+        )
+
+        injected_tree = clean_tree + "cranelift-codegen v0.118.0\n"
+        fake_dirty = subprocess.CompletedProcess(["cargo"], 0, stdout=injected_tree, stderr="")
+        with patch.object(MOD.subprocess, "run", return_value=fake_dirty):
+            with self.assertRaisesRegex(ValueError, r"cranelift-codegen \[cranelift\]"):
+                MOD.verify_zero_jit_dependencies()
+
+        missing_root = subprocess.CompletedProcess(["cargo"], 0, stdout="clap v4.6.6\n", stderr="")
+        with patch.object(MOD.subprocess, "run", return_value=missing_root):
+            with self.assertRaisesRegex(ValueError, "expected root package 'fn64-shell'"):
+                MOD.verify_zero_jit_dependencies()
+
+        malformed = subprocess.CompletedProcess(["cargo"], 0, stdout="not a crate line\n", stderr="")
+        with patch.object(MOD.subprocess, "run", return_value=malformed):
+            with self.assertRaisesRegex(ValueError, "unexpected cargo tree output line"):
+                MOD.verify_zero_jit_dependencies()
+
+        cargo_failed = subprocess.CompletedProcess(["cargo"], 101, stdout="", stderr="lockfile stale")
+        with patch.object(MOD.subprocess, "run", return_value=cargo_failed):
+            with self.assertRaisesRegex(RuntimeError, "cargo tree --locked failed.*lockfile stale"):
+                MOD.verify_zero_jit_dependencies()
+
+    def test_zero_jit_firewall_blocks_packaging_and_validates_cli_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "fn64"
+            binary.write_bytes(b"synthetic")
+            out_dir = root / "out"
+            args = MOD.parse_args(["--binary", str(binary), "--output-dir", str(out_dir)])
+            with patch.object(
+                MOD,
+                "verify_zero_jit_dependencies",
+                side_effect=ValueError("v1 zero-JIT dependency firewall failed: cranelift-jit [cranelift]"),
+            ):
+                with self.assertRaisesRegex(ValueError, "cranelift-jit"):
+                    MOD.package_desktop_app(args)
+            self.assertFalse(out_dir.exists())
+
+            conflict = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--check-zero-jit",
+                    "--binary",
+                    str(binary),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("cannot be combined", conflict.stderr)
+
+            target_without_check = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--binary",
+                    str(binary),
+                    "--output-dir",
+                    str(out_dir),
+                    "--target",
+                    MOD.DEFAULT_MACOS_TARGET,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(target_without_check.returncode, 2)
+            self.assertIn("--target requires --check-zero-jit", target_without_check.stderr)
 
     def test_host_path_scanner_catches_planted_paths_without_echoing_username(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -219,6 +389,12 @@ class PackageDesktopAppTests(unittest.TestCase):
     def test_developer_id_accepts_valid_company_arguments(self) -> None:
         MOD.validate_signing_args(
             "developer-id",
+            "Developer ID Application: Magic Factory, LLC (ABCDE12345)",
+            "ABCDE12345",
+            "fn64-notary",
+        )
+        MOD.validate_signing_args(
+            "developer-id",
             "Developer ID Application: Example Co (ABCDE12345)",
             "ABCDE12345",
             "fn64-notary",
@@ -295,6 +471,12 @@ class PackageDesktopAppTests(unittest.TestCase):
                 self.assertIn("SIL OPEN FONT LICENSE Version 1.1", ofl_text)
             bundled_plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             self.assertEqual(
+                bundled_plist["NSHumanReadableCopyright"],
+                MOD.HUMAN_READABLE_COPYRIGHT,
+            )
+            self.assertIn("Magic Factory, LLC", bundled_plist["NSHumanReadableCopyright"])
+            self.assertIn("Magic Factory, LLC", bundled_plist["CFBundleGetInfoString"])
+            self.assertEqual(
                 bundled_plist["NSMicrophoneUsageDescription"],
                 MOD.MICROPHONE_USAGE_DESCRIPTION,
             )
@@ -347,7 +529,7 @@ class PackageDesktopAppTests(unittest.TestCase):
             with patch.object(MOD.subprocess, "run", side_effect=fake_run):
                 MOD.sign_and_notarize_bundle(
                     bundle,
-                    sign_identity="Developer ID Application: Example Co (ABCDE12345)",
+                    sign_identity="Developer ID Application: Magic Factory, LLC (ABCDE12345)",
                     notary_profile="fn64-notary",
                     work=work,
                 )

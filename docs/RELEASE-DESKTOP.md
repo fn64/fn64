@@ -197,9 +197,10 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 
 ## Bundle Metadata Notes
 
+- **Publisher & copyright metadata (`Magic Factory, LLC`)**: `Info.plist` sets `NSHumanReadableCopyright` to `Copyright © 2026-2027 Magic Factory, LLC` and `CFBundleGetInfoString` to `fn64 <version>, Copyright © 2026-2027 Magic Factory, LLC`.
 - **Minimum OS (`LSMinimumSystemVersion`: `13.0`)**: macOS 13 Ventura is the Apple silicon baseline for the current `wgpu` 30 (Metal 3), `winit` 0.30, and `objc2` stack without maintaining legacy macOS 11/12 fallbacks.
 - **Room invites** — `CFBundleURLTypes` registers the `fn64` scheme for macOS URL events. The shell also accepts `fn64://join/...`, legacy `fn64://room/...`, and `https://fn64.app/join/...` as bare launch arguments or with `--room-invite`. All open Invite Preflight. Modern links carry secrets in the fragment, and a custom relay requires explicit confirmation before joining.
-- **Microphone / voice chat** — `Info.plist` declares `NSMicrophoneUsageDescription`. Both ad-hoc and Developer ID signatures request only `com.apple.security.device.audio-input` for optional online room voice chat. Capture defaults to muted until the user unmutes or holds Push-to-Talk.
+- **Microphone / voice chat & zero-JIT posture** — `Info.plist` declares `NSMicrophoneUsageDescription`. Both ad-hoc and Developer ID signatures request only `com.apple.security.device.audio-input` for optional online room voice chat and explicitly omit `com.apple.security.cs.allow-jit`. Capture defaults to muted until the user unmutes or holds Push-to-Talk. Before assembling a bundle, [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) also enforces the v1 zero-JIT dependency firewall via `cargo tree --locked -p fn64-shell --target aarch64-apple-darwin --edges no-dev` (also runnable standalone with `python3 scripts/package-desktop-app.py --check-zero-jit` and verified in [`scripts/test-package-desktop-app.py`](../scripts/test-package-desktop-app.py)) to reject any JIT compiler/emitter crates (`cranelift*`, `dynasm*`, `wasmtime*`, `wasmer*`, `inkwell*`, `llvm-*`, `iced-x86`, `keystone*`, `asmjit*`, `sljit*`, `libgccjit*`, `xbyak*`, `*-jit`).
 
 ## How to Build
 
@@ -216,7 +217,7 @@ What this does:
 1. Verifies the git working tree is clean and the output directory is safe.
 2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with linked-game and native-CPU environment variables stripped, `FN64_BUILD_SHA` and `FN64_AOT_CACHE_REVISION` stamped to git HEAD, and `CARGO_ENCODED_RUSTFLAGS` (`--remap-path-prefix`) and `CFLAGS`/`CXXFLAGS` (`-ffile-prefix-map`) remapping Cargo home, rustup home, repo root, target dir, and builder home paths.
 3. Asserts from `build.log` that the exact `--crate-name fn64` binary was compiled with zero `-Ctarget-cpu=native` flags.
-4. Stages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign - --entitlements entitlements.plist` so Apple silicon can execute it locally.
+4. Runs the v1 zero-JIT `cargo tree --locked` dependency firewall and stages `fn64.app` (with `Magic Factory, LLC` publisher/copyright metadata in `Info.plist`) and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign - --entitlements entitlements.plist` so Apple silicon can execute it locally.
 5. Verifies `fn64.app/Contents/MacOS/fn64 --print-build-info` reports `linked_title: null`, `engine_revision` matching git HEAD, and `"runtime-rom"` in `features`.
 6. Scans every file in `fn64.app` and fails if any builder home directory, username-in-path, or repo root path leaked into the bundle.
 7. Runs [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py) (`--content-free`, enforcing an exact allowlist of bundle files plus `Contents/MacOS/fn64`, and optionally `--rom <PATH>` if `--audit-rom <PATH>` is passed) and requires exit code 0.
@@ -242,11 +243,11 @@ locked font from the local Cargo registry.
 
 ### Signed and Notarized Release Build (Deferred Until Company Developer ID Is Active)
 
-Once the company Apple Developer ID Application certificate and `notarytool` keychain profile are configured on the release machine:
+Once the `Magic Factory, LLC` Apple Developer ID Application certificate (`Developer ID Application: Magic Factory, LLC (<TEAMID>)`) is installed in the release machine's keychain and a `notarytool` keychain profile is stored via `xcrun notarytool store-credentials`:
 
 ```bash
 scripts/release-desktop.sh --version 0.1.0 \
-  --sign-identity "Developer ID Application: <Company Name> (<TEAMID>)" \
+  --sign-identity "Developer ID Application: Magic Factory, LLC (<TEAMID>)" \
   --team-id "<TEAMID>" \
   --notary-profile "<notarytool-keychain-profile>"
 ```

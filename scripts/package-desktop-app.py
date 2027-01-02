@@ -11,7 +11,7 @@ Signing modes:
                           any keychain identity.
   --signing developer-id  Hardened-runtime Developer ID sign, notarize, and
                           staple both fn64.app and the .dmg. Requires
-                          --sign-identity ("Developer ID Application: ..."),
+                          --sign-identity ("Developer ID Application: Magic Factory, LLC (<TEAMID>)"),
                           --team-id, and --notary-profile; refuses loudly if
                           any are missing or if a personal Apple Development
                           identity is supplied.
@@ -20,6 +20,7 @@ Signing modes:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import hashlib
 import importlib.util
 import json
@@ -48,10 +49,34 @@ MICROPHONE_USAGE_DESCRIPTION = (
     "Your mic is muted by default until you unmute or hold Push-to-Talk."
 )
 BUNDLE_ID = "app.fn64.desktop"
+PUBLISHER_NAME = "Magic Factory, LLC"
+COPYRIGHT_YEARS = "2026-2027"
+HUMAN_READABLE_COPYRIGHT = f"Copyright © {COPYRIGHT_YEARS} {PUBLISHER_NAME}"
+DEFAULT_MACOS_TARGET = "aarch64-apple-darwin"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
 REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{4,}")
+CARGO_TREE_PACKAGE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s+v[0-9][^\s]*(?:\s+.*)?$")
+CARGO_TREE_SECTION_RE = re.compile(r"^\[[a-z-]+dependencies\]$")
+# Crate-name boundary rules (evaluated against lowercased, `_`-to-`-` normalized names)
+# so JIT compiler/emitter crates are rejected without false positives on unrelated crates
+# such as `windows_x86_64_gnullvm`, `iced`, `jitter`, or `fn64-cpu-runtime-codegen`.
+FORBIDDEN_JIT_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cranelift", re.compile(r"^cranelift(?:$|-.+)")),
+    ("dynasm", re.compile(r"^dynasm(?:rt)?(?:$|-.+)")),
+    ("wasmtime", re.compile(r"^wasmtime(?:$|-.+)")),
+    ("wasmer", re.compile(r"^wasmer(?:$|-.+)")),
+    ("inkwell", re.compile(r"^inkwell(?:$|-.+)")),
+    ("llvm", re.compile(r"^llvm(?:$|-.+)")),
+    ("iced-x86", re.compile(r"^iced-x86(?:$|-.+)")),
+    ("keystone", re.compile(r"^keystone(?:$|-.+)")),
+    ("asmjit", re.compile(r"^asmjit(?:$|-.+)")),
+    ("sljit", re.compile(r"^sljit(?:$|-.+)")),
+    ("libgccjit", re.compile(r"^libgccjit(?:$|-.+)")),
+    ("xbyak", re.compile(r"^xbyak(?:$|-.+)")),
+    ("jit-crate", re.compile(r"(?:^|-)jit(?:$|-)")),
+)
 # epaint_default_fonts 0.36.1, Hack-Regular.ttf, glyf table.
 HACK_FONT_SIZE = 309_408
 HACK_FONT_SHA256 = "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125"
@@ -92,18 +117,34 @@ def build_info_plist(
     short_version: str,
     bundle_version: str,
     min_macos_version: str = DEFAULT_MIN_MACOS,
+    publisher: str = PUBLISHER_NAME,
+    copyright_notice: str | None = None,
 ) -> dict[str, object]:
     """Return the Info.plist dictionary for the content-free fn64.app bundle."""
-    if not short_version.strip():
+    short_version = short_version.strip()
+    bundle_version = bundle_version.strip()
+    min_macos_version = min_macos_version.strip()
+    publisher = publisher.strip()
+    if not short_version:
         raise ValueError("CFBundleShortVersionString must not be empty")
-    if not bundle_version.strip():
+    if not bundle_version:
         raise ValueError("CFBundleVersion must not be empty")
-    if not min_macos_version.strip():
+    if not min_macos_version:
         raise ValueError("LSMinimumSystemVersion must not be empty")
+    if not publisher:
+        raise ValueError("publisher must not be empty")
+    resolved_copyright = (
+        f"Copyright © {COPYRIGHT_YEARS} {publisher}"
+        if copyright_notice is None
+        else copyright_notice.strip()
+    )
+    if not resolved_copyright:
+        raise ValueError("NSHumanReadableCopyright must not be empty")
     return {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": "fn64",
         "CFBundleExecutable": "fn64",
+        "CFBundleGetInfoString": f"fn64 {short_version}, {resolved_copyright}",
         "CFBundleIconFile": "fn64.icns",
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleInfoDictionaryVersion": "6.0",
@@ -121,6 +162,7 @@ def build_info_plist(
         "LSApplicationCategoryType": "public.app-category.games",
         "LSMinimumSystemVersion": min_macos_version,
         "NSHighResolutionCapable": True,
+        "NSHumanReadableCopyright": resolved_copyright,
         "NSMicrophoneUsageDescription": MICROPHONE_USAGE_DESCRIPTION,
     }
 
@@ -130,6 +172,83 @@ def build_entitlements() -> dict[str, object]:
     return {
         "com.apple.security.device.audio-input": True,
     }
+
+
+def parse_cargo_tree_crates(
+    raw_output: str,
+    *,
+    expected_root: str = "fn64-shell",
+) -> list[str]:
+    """Parse unique crate names from `cargo tree --prefix none --format "{p}"` output."""
+    crates: set[str] = set()
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line or CARGO_TREE_SECTION_RE.fullmatch(line):
+            continue
+        match = CARGO_TREE_PACKAGE_RE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"unexpected cargo tree output line: {line!r}")
+        crates.add(match.group(1))
+    if expected_root not in crates:
+        raise ValueError(
+            f"cargo tree output did not include expected root package {expected_root!r}"
+        )
+    return sorted(crates)
+
+
+def find_forbidden_jit_crates(crates: Iterable[str]) -> list[tuple[str, str]]:
+    """Return sorted (crate_name, rule_label) hits for forbidden v1 JIT crates."""
+    hits: list[tuple[str, str]] = []
+    for crate in sorted(set(crates)):
+        normalized = crate.lower().replace("_", "-")
+        for label, pattern in FORBIDDEN_JIT_CRATE_PATTERNS:
+            if pattern.search(normalized):
+                hits.append((crate, label))
+                break
+    return hits
+
+
+def verify_zero_jit_dependencies(
+    *,
+    repo_root: Path = REPO_ROOT,
+    package: str = "fn64-shell",
+    target: str = DEFAULT_MACOS_TARGET,
+) -> list[str]:
+    """Assert `cargo tree --locked` for `package` contains zero JIT crates."""
+    manifest_path = repo_root / "Cargo.toml"
+    cmd = [
+        "cargo",
+        "tree",
+        "--locked",
+        "--manifest-path",
+        str(manifest_path),
+        "-p",
+        package,
+        "--target",
+        target,
+        "--edges",
+        "no-dev",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+        "--color",
+        "never",
+    ]
+    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(
+            f"cargo tree --locked failed (exit {proc.returncode}) for {package} ({target}): {detail}"
+        )
+    crates = parse_cargo_tree_crates(proc.stdout, expected_root=package)
+    violations = find_forbidden_jit_crates(crates)
+    if violations:
+        formatted = ", ".join(f"{name} [{rule}]" for name, rule in violations)
+        raise ValueError(
+            f"v1 zero-JIT dependency firewall failed for {package} ({target}): {formatted}"
+        )
+    return crates
 
 
 def host_path_patterns(
@@ -561,6 +680,8 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
     if not args.binary.is_file():
         raise FileNotFoundError(f"fn64 binary not found: {args.binary}")
 
+    verify_zero_jit_dependencies()
+
     short_version = args.version or read_workspace_version()
     bundle_version = args.build_version or short_version
     output_dir = args.output_dir.resolve()
@@ -656,15 +777,25 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--check-zero-jit",
+        action="store_true",
+        help="run the v1 zero-JIT cargo tree --locked firewall for fn64-shell and exit",
+    )
+    parser.add_argument(
+        "--target",
+        default=None,
+        help=f"target triple for --check-zero-jit (default: {DEFAULT_MACOS_TARGET})",
+    )
+    parser.add_argument(
         "--binary",
         type=Path,
-        required=True,
+        default=None,
         help="portable arm64 fn64 executable to package",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        required=True,
+        default=None,
         help="directory for fn64.app and the .dmg (must not contain per-game bundles)",
     )
     parser.add_argument(
@@ -691,7 +822,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--sign-identity",
         default=None,
-        help="Developer ID Application signing identity (required with --signing developer-id)",
+        help=(
+            f"Developer ID Application signing identity, e.g. "
+            f"'Developer ID Application: {PUBLISHER_NAME} (<TEAMID>)' "
+            "(required with --signing developer-id)"
+        ),
     )
     parser.add_argument(
         "--team-id",
@@ -725,11 +860,57 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="replace existing fn64.app and .dmg in --output-dir",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.check_zero_jit:
+        conflicting = (
+            args.binary is not None
+            or args.output_dir is not None
+            or args.version is not None
+            or args.build_version is not None
+            or args.signing != "adhoc"
+            or args.sign_identity is not None
+            or args.team_id is not None
+            or args.notary_profile is not None
+            or args.expected_revision is not None
+            or args.force
+        )
+        if conflicting:
+            parser.error("--check-zero-jit cannot be combined with bundle packaging flags")
+        if args.target is None:
+            args.target = DEFAULT_MACOS_TARGET
+        elif not args.target.strip():
+            parser.error("--target must not be empty")
+    else:
+        if args.target is not None:
+            parser.error("--target requires --check-zero-jit")
+        if args.binary is None or args.output_dir is None:
+            parser.error("--binary and --output-dir are required unless --check-zero-jit is passed")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.check_zero_jit:
+        try:
+            crates = verify_zero_jit_dependencies(target=args.target.strip())
+        except ValueError as err:
+            print(f"package-desktop-app: {err}", file=sys.stderr)
+            return 2
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as err:
+            print(f"package-desktop-app: {err}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(
+                {
+                    "package": "fn64-shell",
+                    "target": args.target.strip(),
+                    "crate_count": len(crates),
+                    "jit_violations": [],
+                }
+            )
+        )
+        return 0
+
     if sys.platform != "darwin":
         print("package-desktop-app: macOS is required to build fn64.app and .dmg", file=sys.stderr)
         return 1
@@ -738,11 +919,20 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as err:
         print(f"package-desktop-app: {err}", file=sys.stderr)
         return 2
-    except (OSError, subprocess.CalledProcessError) as err:
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as err:
         print(f"package-desktop-app: {err}", file=sys.stderr)
         return 1
 
-    print(json.dumps({"app": str(app_path), "dmg": str(dmg_path)}))
+    print(
+        json.dumps(
+            {
+                "app": str(app_path),
+                "dmg": str(dmg_path),
+                "publisher": PUBLISHER_NAME,
+                "copyright": HUMAN_READABLE_COPYRIGHT,
+            }
+        )
+    )
     return 0
 
 
