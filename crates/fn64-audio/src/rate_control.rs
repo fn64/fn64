@@ -12,6 +12,15 @@
 //! mismatch inside its range. A mismatch outside it, such as a game that misses
 //! its frame rate, moves the ring to a threshold where [`splice_for`] asks for
 //! pitch-preserving stretch instead.
+//!
+//! Under `Safe`, a long DMA can hide a stall from the post-push thresholds. Count
+//! the frames consumed since the last push, including any prior splice.
+//! Require a late arrival corroborated by excess drain, a previously
+//! steady cadence or a delay of more than a third of a DMA.
+//! On a warning, repeat up to twelve best-matching periods without a quality
+//! floor until reaching target plus 4/3 of a DMA or the squeeze threshold.
+//! Retire the extra periods on catch-up with good matches only. Idle silence,
+//! startup and preset changes break the cadence history.
 
 use crate::time_splice::{MatchPolicy, TimeSplicer};
 use crate::{ChannelCount, HostSampleRateHz};
@@ -166,6 +175,35 @@ impl Default for RateCorrection {
     }
 }
 
+#[derive(Debug, Default)]
+struct DmaCadence {
+    previous: Option<(std::time::Instant, usize, usize)>,
+    on_time: u8,
+}
+
+impl DmaCadence {
+    fn late(&mut self, now: std::time::Instant, depth: usize, rate: HostSampleRateHz) -> bool {
+        let Some((last, queued, frames)) = self.previous.take() else {
+            self.on_time = 0;
+            return false;
+        };
+        let consumed = queued.saturating_sub(depth);
+        let elapsed = now.saturating_duration_since(last).as_secs_f64() * f64::from(rate.get());
+        let tolerance = frames as f64 / 16.0;
+        let deviation = elapsed - frames as f64;
+        let steady = self.on_time >= 3;
+        self.on_time = if deviation.abs() <= tolerance {
+            self.on_time.saturating_add(1)
+        } else {
+            0
+        };
+        // A punctual DMA can straddle two device pulls. The apparent
+        // drain alone cannot distinguish that from a delayed producer.
+        let long_gap = frames + frames / 3;
+        deviation > tolerance && (consumed > long_gap || elapsed > long_gap as f64 || steady)
+    }
+}
+
 /// Producer-side owner of everything that keeps one host ring from running
 /// empty or full.
 #[derive(Debug, Default)]
@@ -174,6 +212,8 @@ pub(crate) struct RingDepthControl {
     rate: RateController,
     correction: RateCorrection,
     splicer: Option<TimeSplicer>,
+    cadence: DmaCadence,
+    recovery_frames: usize,
     pub(crate) last_correction_ppm: Option<u32>,
     pub(crate) inserted_ns: u64,
     pub(crate) removed_ns: u64,
@@ -186,6 +226,8 @@ impl RingDepthControl {
         if self.preset != preset {
             self.preset = preset;
             self.rate.smoothed_error = None;
+            self.cadence = DmaCadence::default();
+            self.recovery_frames = 0;
         }
     }
 
@@ -204,9 +246,11 @@ impl RingDepthControl {
         depth: Option<usize>,
         channels: ChannelCount,
         host_rate: HostSampleRateHz,
+        arrival: Option<std::time::Instant>,
     ) -> isize {
         const MAX_NORMAL_SPLICES: usize = 3;
         const MAX_URGENT_SPLICES: usize = 5;
+        const MAX_BURST_SPLICES: usize = 12;
         let params = self.preset.params();
         let slots = channels.as_usize();
         let splicer = self
@@ -215,12 +259,41 @@ impl RingDepthControl {
         self.last_correction_ppm = Some(self.correction.parts());
         let mut added = 0;
         let mut removed = 0;
+        // On Low, normal scheduling jitter can cross the cadence tolerance
+        // and a burst would defeat the preset's short queue.
+        let arrival = arrival.filter(|_| self.preset == AudioLatencyPreset::Safe);
+        if arrival.is_none() || depth.is_none() {
+            self.cadence = DmaCadence::default();
+            self.recovery_frames = 0;
+        }
         if let Some(depth) = depth {
             self.correction = self
                 .rate
                 .observe(depth, dma.len() / slots, host_rate, params.target_depth_secs);
-            for step in 0..MAX_URGENT_SPLICES {
-                match splice_for(depth + dma.len() / slots, host_rate, params) {
+            let rate = f64::from(host_rate.get());
+            let target = (params.target_depth_secs * rate) as usize;
+            let frames = dma.len() / slots;
+            let late = arrival.is_some_and(|now| self.cadence.late(now, depth, host_rate));
+            // The next pull may be imminent even when measured drain was
+            // small. Allow the same third-DMA margin for pull alignment.
+            let recovery = (target + frames + frames / 3)
+                .min((params.squeeze_above_secs * rate) as usize);
+            let burst = late && frames >= target / 3 && depth > 0 && depth + frames < recovery;
+            let caught_up = self.recovery_frames > 0 && depth > target;
+            let limit = if burst { MAX_BURST_SPLICES } else { MAX_URGENT_SPLICES };
+            for step in 0..limit {
+                let queued = depth + dma.len() / slots;
+                let action = if burst {
+                    if queued >= recovery {
+                        break;
+                    }
+                    Splice::Stretch(MatchPolicy::Any)
+                } else if caught_up {
+                    Splice::Squeeze(MatchPolicy::GoodOnly)
+                } else {
+                    splice_for(queued, host_rate, params)
+                };
+                match action {
                     Splice::Keep => break,
                     Splice::Stretch(policy) => {
                         if policy == MatchPolicy::GoodOnly && step >= MAX_NORMAL_SPLICES {
@@ -236,6 +309,12 @@ impl RingDepthControl {
                         break;
                     }
                 }
+            }
+            if burst {
+                self.recovery_frames = added / slots;
+            } else if let Some(now) = arrival {
+                self.cadence.previous = Some((now, depth + dma.len() / slots, frames));
+                self.recovery_frames = self.recovery_frames.saturating_sub(removed / slots);
             }
         }
         // `stretch` already recorded the periods it put ahead of the DMA.
@@ -322,6 +401,7 @@ mod tests {
             corrections: Vec::new(),
         };
         let mut guest_frame = 0usize;
+        let epoch = std::time::Instant::now();
         for index in 0.. {
             let push_at: f64 = next_push + if index % 2 == 1 { jitter } else { 0.0 };
             if push_at >= seconds {
@@ -355,7 +435,13 @@ mod tests {
                 &mut output,
             );
             let depth = (next_pull > 0.086).then(|| ring.len() / 2);
-            control.steer(&mut output, depth, stereo, host_rate);
+            control.steer(
+                &mut output,
+                depth,
+                stereo,
+                host_rate,
+                Some(epoch + std::time::Duration::from_secs_f64(push_at)),
+            );
             run.corrections.push(control.correction());
             let dropped = ring.push_dma(
                 &output,
@@ -392,7 +478,7 @@ mod tests {
             let (added, removed) = (control.inserted_ns, control.removed_ns);
             let before = dma.len();
             let correction = control.correction().parts();
-            control.steer(&mut dma, depth, ChannelCount::STEREO, rate);
+            control.steer(&mut dma, depth, ChannelCount::STEREO, rate, None);
             assert_eq!(control.last_correction_ppm, Some(correction));
             let expected = |n: usize| (n / 2) as u64 * 1_000_000_000 / 48_000;
             assert_eq!(
@@ -472,6 +558,7 @@ mod tests {
             depth_samples_ms: Vec::new(),
         };
         let mut guest_frame = 0usize;
+        let epoch = std::time::Instant::now();
         for index in 0.. {
             let push_at = next_push + jitter_at(index, next_push);
             if push_at >= seconds {
@@ -515,7 +602,13 @@ mod tests {
                 &mut output,
             );
             let depth = (next_pull > start_drain).then(|| ring.len() / 2);
-            control.steer(&mut output, depth, stereo, host_rate);
+            control.steer(
+                &mut output,
+                depth,
+                stereo,
+                host_rate,
+                Some(epoch + std::time::Duration::from_secs_f64(push_at)),
+            );
             let dropped = ring.push_dma(
                 &output,
                 crate::GuestDmaByteCount::new(guest_frames_per_dma as u32 * 4),
@@ -530,6 +623,159 @@ mod tests {
     fn mean_tail(samples: &[f64]) -> f64 {
         let tail = &samples[samples.len() / 2..];
         tail.iter().sum::<f64>() / tail.len().max(1) as f64
+    }
+
+    #[test]
+    fn on_time_dmas_straddling_two_device_pulls_do_not_stretch() {
+        for (preset, scale) in [(AudioLatencyPreset::Low, 1), (AudioLatencyPreset::Safe, 2)] {
+            let mut control = RingDepthControl::default();
+            control.set_preset(preset);
+            let start = std::time::Instant::now();
+            let rate = HostSampleRateHz::new(44_100);
+            let mut depth = 1600 * scale;
+            for i in 0..120 {
+                let mut dma = vec![1200; 735 * scale * 2];
+                let arrival = start + std::time::Duration::from_secs_f64((i * scale) as f64 / 60.0);
+                let shift = control.steer(
+                    &mut dma,
+                    Some(depth),
+                    ChannelCount::STEREO,
+                    rate,
+                    Some(arrival),
+                );
+                assert_eq!(shift, 0, "unexpected splice at DMA {i} under {preset:?}");
+                let pulls = (i + 1) * 735 / 512 - i * 735 / 512;
+                depth = depth + 735 * scale - pulls * 512 * scale;
+            }
+        }
+    }
+
+    #[test]
+    fn low_latency_does_not_repeat_periods_for_small_arrival_jitter() {
+        let mut control = RingDepthControl::default();
+        control.set_preset(AudioLatencyPreset::Low);
+        let start = std::time::Instant::now();
+        let rate = HostSampleRateHz::new(44_100);
+        let mut queued = 1600;
+        let mut pulls = 0;
+        for i in 0..120 {
+            let delay_us = [0, 0, 0, 0, 1500, 0, 4000, 0][i % 8];
+            let elapsed = std::time::Duration::from_secs_f64(i as f64 / 60.0)
+                + std::time::Duration::from_micros(delay_us);
+            let due = (elapsed.as_secs_f64() * 44_100.0) as usize / 512;
+            queued -= (due - pulls) * 512;
+            pulls = due;
+            let mut dma = vec![1200; 735 * 2];
+            let shift = control.steer(
+                &mut dma,
+                Some(queued),
+                ChannelCount::STEREO,
+                rate,
+                Some(start + elapsed),
+            );
+            assert_eq!(shift, 0, "unexpected splice at DMA {i}");
+            queued += 735;
+        }
+    }
+
+    #[test]
+    fn late_push_between_pulls_requires_a_steady_cadence() {
+        let start = std::time::Instant::now();
+        let rate = HostSampleRateHz::new(48_000);
+        let mut control = RingDepthControl::default();
+        let mut push = |ms, depth| {
+            let mut dma = vec![1200; 1536 * 2];
+            control.steer(
+                &mut dma,
+                Some(depth),
+                ChannelCount::STEREO,
+                rate,
+                Some(start + std::time::Duration::from_millis(ms)),
+            )
+        };
+        for ms in [0, 36, 68, 100, 132] {
+            assert_eq!(push(ms, 3000), 0);
+        }
+        assert!(push(168, 3000) > 0);
+        assert!(push(192, 4400) < 0);
+    }
+
+    #[test]
+    fn a_long_gap_can_end_just_before_the_next_pull() {
+        let rate = HostSampleRateHz::new(48_000);
+        let mut control = RingDepthControl::default();
+        let start = std::time::Instant::now();
+        let mut push = |before: usize, ms| {
+            let mut dma = vec![1200; 1600 * 2];
+            control.steer(
+                &mut dma,
+                Some(before),
+                ChannelCount::STEREO,
+                rate,
+                Some(start + std::time::Duration::from_millis(ms)),
+            );
+            before + dma.len() / 2
+        };
+        // Only four pulls fit before the late arrival. The next pull is
+        // imminent and an additional 109 ms gap can span eleven pulls.
+        let first = push(2770, 0);
+        let next = push(first - 4 * 512, 52);
+        assert!(next >= 11 * 512, "only {next} frames before the next gap");
+    }
+
+    #[test]
+    fn a_stretched_dma_does_not_mask_a_second_late_push() {
+        let rate = HostSampleRateHz::new(48_000);
+        let mut control = RingDepthControl::default();
+        let start = std::time::Instant::now();
+        let mut push = |before: usize, ms| {
+            let mut dma = vec![1200; 1600 * 2];
+            control.steer(
+                &mut dma,
+                Some(before),
+                ChannelCount::STEREO,
+                rate,
+                Some(start + std::time::Duration::from_millis(ms)),
+            );
+            before + dma.len() / 2
+        };
+        push(1650, 0);
+        let first = push(1180, 33);
+        assert!(first > 1180 + 1600);
+        // Five 512-frame pulls consumed the previous DMA and its splice.
+        // Pre-push depths alone understate the speed of this drain.
+        let next = push(first - 5 * 512, 86);
+        assert!(next >= 10 * 512, "only {next} frames before the next gap");
+    }
+
+    #[test]
+    fn consecutive_late_dmas_recover_before_the_second_gap() {
+        // A 33 ms DMA arrives 28 ms late. The next one takes another 104 ms,
+        // then the producer catches up with the device clock.
+        let run = simulate_with_config(
+            60.0,
+            crate::AiSamplePeriod::new(48_681_812, 1690),
+            960,
+            |_| AudioLatencyPreset::Safe,
+            |i, _| match i {
+                240 => 0.028,
+                241 => 0.099,
+                242 => 0.068,
+                243 => 0.037,
+                244 => 0.006,
+                _ => 0.0,
+            },
+        );
+        assert_eq!(run.dropouts, 0);
+        let steady = simulate_with_config(
+            60.0,
+            crate::AiSamplePeriod::new(48_681_812, 1690),
+            960,
+            |_| AudioLatencyPreset::Safe,
+            |_, _| 0.0,
+        );
+        let drift = mean_tail(&run.depth_samples_ms) - mean_tail(&steady.depth_samples_ms);
+        assert!(drift.abs() < 2.0, "settled depth drifted by {drift} ms");
     }
 
     #[test]

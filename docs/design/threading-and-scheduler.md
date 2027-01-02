@@ -247,13 +247,34 @@ Ring depth control (`fn64_audio::rate_control`) runs on the producer once per
 AI DMA and aims for 80 ms under the `Safe` latency preset (verbatim baseline)
 or 40 ms under the `Low` latency preset. It bends the resampling ratio by at
 most 1%, enough for clock drift. The resampler keeps its phase and filter
-history through every ratio change, including `osAiSetFrequency`. A game that
-misses its frame rate needs more: under `Safe`, a DMA that would leave less
-than 65 ms queued is preceded by a repeat of up to three signal periods (45 ms
-urgent threshold), and one that would leave more than 130 ms skips a period
-(`fn64_audio::time_splice`); `Low` scales those thresholds proportionally
-(32 ms stretch, 22 ms urgent, 75 ms squeeze). Splices keep pitch and are chosen
-where the waveform matches itself. None of this changes guest time or `AI_LEN`.
+history through every ratio change, including `osAiSetFrequency`.
+
+For larger timing errors, `fn64_audio::time_splice` repeats or skips whole
+signal periods to preserve pitch. Normally, if a DMA would leave less than
+65 ms queued under `Safe` or 32 ms under `Low`, the controller repeats up to
+three well-matched periods. Below 45 ms or 22 ms respectively, it accepts the
+best available match and can repeat up to five periods. Above 130 ms or 75 ms
+respectively, it can skip one well-matched period.
+
+A long DMA can hide a producer stall from the post-push depth check. Only
+`Safe` uses arrival timing for additional recovery. `Low` keeps the depth
+thresholds above because even ordinary jitter on short DMAs could otherwise
+extend its queue. Under `Safe`, the host arrival interval must exceed the
+previous DMA's unspliced duration by more than 1/16. In addition, either
+elapsed time or audio consumed since the last push must exceed 4/3 of that
+duration, or the preceding three intervals must each have been within 1/16
+of their expected duration. Device pulls alone cannot trigger recovery
+because a punctual DMA can straddle two pulls.
+
+For a nonempty, draining ring and a new DMA spanning at least a third of
+the target depth, recovery can repeat up to twelve periods using the best
+available match. It stops once the projected depth reaches the lower of the
+skip threshold and the target plus 4/3 of the new DMA's duration. Recovery
+cannot trigger on consecutive pushes. As the producer catches up, the
+controller can skip one well-matched period per push above target to repay
+the extension. Startup, idle silence and preset changes reset this history.
+Guest time and `AI_LEN` remain unchanged.
+
 When the ring still runs short, the callback takes whole frames only, fades each
 channel from its last sample to silence over 5 ms, waits until the preset
 reprime runway (50 ms for `Safe`, 25 ms for `Low`) is queued again, and fades

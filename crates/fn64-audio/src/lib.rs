@@ -3829,6 +3829,7 @@ impl CpalBackend {
             depth,
             self.channels,
             stream_rate_hz,
+            Some(std::time::Instant::now()),
         ));
         if !self.output_dump_checked
             && (!output_stream_dump_arm_on_nonzero()
@@ -3999,6 +4000,7 @@ impl AudioBackend for CpalBackend {
                 depth,
                 channels,
                 stream_rate_hz,
+                None,
             ));
             // Idle silence must never evict buffered real audio or silently
             // drop A/V presentation/sync landmarks (for example during unpaced
