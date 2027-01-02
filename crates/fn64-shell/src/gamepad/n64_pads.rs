@@ -828,6 +828,128 @@ mod tests {
     }
 
     #[test]
+    fn swaps_match_the_drawing_from_every_preset() {
+        let hosts: Vec<Button> = CONTROLS
+            .into_iter()
+            .filter_map(gilrs_button_from_physical)
+            .collect();
+        let owner = |map: &BTreeMap<N64Button, Button>, host| {
+            map.iter().find_map(|(&n64, &h)| (h == host).then_some(n64))
+        };
+        for preset in [None].into_iter().chain(BuiltInPreset::ALL.map(Some)) {
+            for per_game in [false, true] {
+                let mut start = InputConfig {
+                    persist: false,
+                    ..InputConfig::default()
+                };
+                if let Some(preset) = preset {
+                    apply_builtin_preset_for_port(&mut start, 0, preset);
+                }
+                if per_game {
+                    start.set_active_game(Some("a".repeat(64)));
+                    start.enable_active_game_profile();
+                }
+                for port in 0..2 {
+                    let before = start.effective_n64_pad_map_for_port(port);
+                    for &host in &hosts {
+                        for target in N64Button::ALL {
+                            let mut config = start.clone();
+                            config.swap_pad_button_for_port(port, true, host, Some(target));
+                            let after = config.effective_n64_pad_map_for_port(port);
+                            let case = format!("{preset:?} {per_game} P{port} {host:?} {target:?}");
+                            assert_eq!(after.get(&target), Some(&host), "{case}");
+                            let (previous, displaced) =
+                                (owner(&before, host), before.get(&target).copied());
+                            for n64 in N64Button::ALL {
+                                if n64 == target {
+                                    continue;
+                                }
+                                let expected = if previous == Some(n64) {
+                                    displaced
+                                } else {
+                                    before.get(&n64).copied()
+                                };
+                                let refilled = expected.is_none() && native_c(n64) == displaced;
+                                if !refilled {
+                                    assert_eq!(
+                                        after.get(&n64).copied(),
+                                        expected,
+                                        "{case} {n64:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn native_c(n64: N64Button) -> Option<Button> {
+        matches!(
+            n64,
+            N64Button::CUp | N64Button::CDown | N64Button::CLeft | N64Button::CRight
+        )
+        .then(|| gamepad_map_for_builtin(BuiltInPreset::NsoN64)[&n64])
+    }
+
+    #[test]
+    fn a_swap_leaves_modern_pads_on_the_same_map_alone() {
+        let mut config = InputConfig {
+            persist: false,
+            ..InputConfig::default()
+        };
+        apply_builtin_preset_for_port(&mut config, 0, BuiltInPreset::Modern);
+        config.swap_pad_button_for_port(0, true, Button::LeftTrigger2, Some(N64Button::L));
+        let mut modern = gamepad_map_for_builtin(BuiltInPreset::Modern);
+        modern.insert(N64Button::L, Button::LeftTrigger2);
+        modern.insert(N64Button::Z, Button::LeftTrigger);
+        assert_eq!(config.gamepad, modern);
+
+        // Clearing C-Up cannot silence the hardware button behind it.
+        config.restore_defaults();
+        config.swap_pad_button_for_port(0, true, Button::North, None);
+        assert_eq!(config.gamepad, InputConfig::default().gamepad);
+        config.swap_pad_button_for_port(0, true, Button::LeftTrigger, None);
+        assert!(!config.gamepad.contains_key(&N64Button::L));
+    }
+
+    #[test]
+    fn a_digital_sdl_override_gets_the_n64_layout_too() {
+        let digital = PadKind::Named {
+            layout: super::super::Layout::DigitalC,
+            n64: true,
+        };
+        let pad = |button| {
+            let raw = RawSnapshot {
+                named: super::super::named_buttons(|b| b == button),
+                ..RawSnapshot::default()
+            };
+            PadSample::new(digital, raw, (0.0, 0.0))
+        };
+        let mut config = InputConfig::default();
+        apply_builtin_preset_for_port(&mut config, 0, BuiltInPreset::Modern);
+        for (button, n64) in [
+            (Button::West, N64Button::B),
+            (Button::North, N64Button::CUp),
+            (Button::East, N64Button::CDown),
+            (Button::LeftThumb, N64Button::CLeft),
+            (Button::RightThumb, N64Button::CRight),
+        ] {
+            assert_eq!(resolve(pad(button), 0, &config).0, n64.bit(), "{button:?}");
+        }
+        assert_eq!(digital.ui_nav(Button::West), Some(GamepadNavEvent::Back));
+        assert_eq!(digital.ui_nav(Button::East), None);
+        assert!(pad(Button::West).menu_button_held());
+        // Without a West button, East is the B that gilrs names.
+        let two_face = PadKind::Named {
+            layout: super::super::Layout::N64,
+            n64: true,
+        };
+        assert_eq!(two_face.ui_nav(Button::East), Some(GamepadNavEvent::Back));
+    }
+
+    #[test]
     fn a_real_octagonal_gate_is_not_projected_again() {
         let mut config = InputConfig::default();
         let pad = |x, y| n64(N64PadModel::SwitchOnline, RawSnapshot::default(), (x, y));

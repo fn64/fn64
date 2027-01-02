@@ -1128,6 +1128,25 @@ impl Default for InputConfig {
     }
 }
 
+const N64_C_BUTTONS: [N64Button; 4] = [
+    N64Button::CUp,
+    N64Button::CDown,
+    N64Button::CLeft,
+    N64Button::CRight,
+];
+
+/// Give each unbound C direction its hardware C-button, unless that button
+/// already does something else.
+fn fill_native_c_buttons(map: &mut BTreeMap<N64Button, gilrs::Button>) {
+    let native = crate::input_presets::nso_n64_gamepad_map();
+    for c in N64_C_BUTTONS {
+        let host = native[&c];
+        if !map.contains_key(&c) && !map.values().any(|&bound| bound == host) {
+            map.insert(c, host);
+        }
+    }
+}
+
 impl InputConfig {
     /// Return the gamepad button map for 0-based N64 port `port in 0..4`,
     /// falling back to the primary [`Self::gamepad`] map when no per-port
@@ -1295,18 +1314,83 @@ impl InputConfig {
             map.remove(&N64Button::CDown);
             map.remove(&N64Button::CLeft);
         }
-        for c in [
-            N64Button::CUp,
-            N64Button::CDown,
-            N64Button::CLeft,
-            N64Button::CRight,
-        ] {
-            let host = native[&c];
-            if !map.contains_key(&c) && !map.values().any(|&bound| bound == host) {
-                map.insert(c, host);
+        fill_native_c_buttons(&mut map);
+        map
+    }
+
+    /// The map 0-based `port` plays with. `n64_pad` says whether the pad there
+    /// has the N64's own button layout.
+    pub fn pad_map_for_port(
+        &self,
+        port: usize,
+        n64_pad: bool,
+    ) -> Cow<'_, BTreeMap<N64Button, gilrs::Button>> {
+        if n64_pad {
+            Cow::Owned(self.effective_n64_pad_map_for_port(port))
+        } else {
+            self.effective_gamepad_map_for_port(port)
+        }
+    }
+
+    /// [`Self::swap_physical_pad_button_for_port`] for the map the pad on
+    /// `port` plays with, so the swap matches what the controls drawing shows.
+    /// Moving a button off a C direction of an N64 pad hands that direction to
+    /// the displaced button; clearing one returns it to its hardware C-button.
+    pub fn swap_pad_button_for_port(
+        &mut self,
+        port: usize,
+        n64_pad: bool,
+        physical: gilrs::Button,
+        target: Option<N64Button>,
+    ) {
+        if !n64_pad {
+            self.swap_physical_pad_button_for_port(port, physical, target);
+            return;
+        }
+        let mut wanted = self.effective_n64_pad_map_for_port(port);
+        let previous = wanted
+            .iter()
+            .find_map(|(&n64, &host)| (host == physical).then_some(n64));
+        if previous == target {
+            return;
+        }
+        let displaced = target.and_then(|n64| wanted.get(&n64).copied());
+        wanted.retain(|_, host| *host != physical && Some(*host) != displaced);
+        if let Some(n64) = target {
+            wanted.insert(n64, physical);
+            if let (Some(previous), Some(host)) = (previous, displaced) {
+                wanted.insert(previous, host);
             }
         }
-        map
+        fill_native_c_buttons(&mut wanted);
+        self.store_n64_pad_map(port, &wanted);
+    }
+
+    /// Edit the stored bindings until an N64 pad on `port` plays with `wanted`.
+    /// Hardware C-buttons stay unstored, so modern pads that share the map do
+    /// not gain them. One edit can expose another binding that `wanted` lacks,
+    /// hence the repeated passes.
+    fn store_n64_pad_map(&mut self, port: usize, wanted: &BTreeMap<N64Button, gilrs::Button>) {
+        let native = crate::input_presets::nso_n64_gamepad_map();
+        for _ in N64Button::ALL {
+            let mut settled = true;
+            for n64 in N64Button::ALL {
+                let want = wanted.get(&n64);
+                if self.effective_n64_pad_map_for_port(port).get(&n64) == want {
+                    continue;
+                }
+                settled = false;
+                match want {
+                    Some(&host) if !(N64_C_BUTTONS.contains(&n64) && native[&n64] == host) => {
+                        self.bind_pad_for_port(port, n64, host);
+                    }
+                    _ => self.unbind_pad_for_port(port, n64),
+                }
+            }
+            if settled {
+                return;
+            }
+        }
     }
 
     pub fn effective_deadzone(&self) -> f32 {

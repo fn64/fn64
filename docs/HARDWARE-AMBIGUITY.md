@@ -2791,3 +2791,23 @@ that path.
   anomalous-divisor checks in `nemu64-test` `c7fcb553`.
 - **Affected ROMs.** None known in retail; exercised by `nemu64-test` `c7fcb553`.
 - **Capture.** Run `DIVVR4300R22Quirk` on VR4300 r2.2 silicon.
+
+## 73. C-Up and C-Down on the Switch Online N64 pad
+
+- **Decision** (`N64PadModel::layout` in
+  `crates/fn64-shell/src/gamepad/n64_pads.rs`). On `057e:2019`, zero-based
+  HID button 2 is C-Up and button 7 is C-Down on both Windows and macOS. This
+  is host controller input, not N64 hardware behavior.
+- **Sources.** The SDL_GameControllerDB rows shipped with gilrs 0.11.2
+  disagree. SDL's `+righty` points down. The macOS row
+  (`+righty:b7,-righty:b2`) and the Linux Bluetooth row with the same
+  numbering (`050000007e0500001920000001000000`) make button 2 C-Up. The
+  Windows row (`+righty:b2,-righty:b7`) makes it C-Down. Both systems number
+  the buttons of the same HID report, so one order should hold on both.
+- **Alternative.** Follow each system's own row, which swaps the two buttons
+  on Windows.
+- **Affected ROMs.** Any that read C-Up or C-Down.
+- **Status.** Open. No physical Windows check has been made.
+- **Capture.** On Windows, over Bluetooth and USB, press C-Up alone and then
+  C-Down alone with the input overlay on. If the wrong one lights, swap the
+  two indices for Windows only.

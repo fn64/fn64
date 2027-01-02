@@ -821,6 +821,47 @@ impl PadKind {
             Self::Named { n64, .. } => n64,
         }
     }
+
+    /// Whether this pad's buttons go by the glyphs of
+    /// [`fn64_ui::ControllerProfile::NsoN64`]: West is B and East is C-Down.
+    const fn n64_glyphs(self) -> bool {
+        matches!(
+            self,
+            Self::N64Direct(_)
+                | Self::Named {
+                    layout: Layout::DigitalC,
+                    ..
+                }
+        )
+    }
+
+    fn ui_nav(self, button: Button) -> Option<GamepadNavEvent> {
+        if self.n64_glyphs() {
+            n64_pads::ui_nav(button)
+        } else {
+            button_to_ui_nav(button)
+        }
+    }
+}
+
+/// The latest press, kept until press-to-bind capture takes it.
+#[derive(Debug, Clone, Copy, Default)]
+struct LastPress {
+    button: Option<Button>,
+    /// The press means Back on the pad it came from.
+    back: bool,
+}
+
+impl LastPress {
+    /// Record a press and return what it does in a menu.
+    fn record(&mut self, kind: PadKind, button: Button) -> Option<GamepadNavEvent> {
+        let nav = kind.ui_nav(button);
+        *self = Self {
+            button: Some(button),
+            back: nav == Some(GamepadNavEvent::Back),
+        };
+        nav
+    }
 }
 
 /// One pad's state at one instant, detached from gilrs so that port
@@ -871,12 +912,10 @@ impl PadSample {
         config: &InputConfig,
         tracker: &mut RightStickTracker,
     ) -> (u16, i8, i8) {
+        let map = config.pad_map_for_port(port, self.kind.n64_glyphs());
         let buttons = match self.kind {
-            PadKind::N64Direct(_) => {
-                n64_pads::mapped_buttons(&config.effective_n64_pad_map_for_port(port), self.held)
-            }
+            PadKind::N64Direct(_) => n64_pads::mapped_buttons(&map, self.held),
             PadKind::Named { layout, .. } => {
-                let map = config.effective_gamepad_map_for_port(port);
                 let (cx, cy) = self.right_stick;
                 // Right stick -> C-buttons with configurable threshold,
                 // hysteresis, and axis invert. Additive with any C bindings.
@@ -898,7 +937,7 @@ impl PadSample {
     }
 
     fn menu_button_held(&self) -> bool {
-        let buttons: &[Button] = if matches!(self.kind, PadKind::N64Direct(_)) {
+        let buttons: &[Button] = if self.kind.n64_glyphs() {
             &n64_pads::MENU_BUTTONS
         } else {
             &[Button::South, Button::East, Button::Start, Button::Select]
@@ -1137,7 +1176,7 @@ pub struct Gamepads {
     ports: PortSlots<GamepadId>,
     /// Most recent button press drained by `poll`, for the overlay's
     /// press-to-bind capture. Cleared by `take_pressed`.
-    last_pressed: Option<Button>,
+    last_press: LastPress,
     /// Queued UI navigation events produced by button presses during `poll`.
     pending_nav: Vec<GamepadNavEvent>,
     nav_tracker: UiNavTracker,
@@ -1196,11 +1235,15 @@ impl Gamepads {
                 None
             }
         };
+        Self::with_backend(gilrs, ports)
+    }
+
+    fn with_backend(gilrs: Option<Gilrs>, ports: PortSlots<GamepadId>) -> Self {
         Gamepads {
             gilrs,
             sticks: calibration::Session::default(),
             ports,
-            last_pressed: None,
+            last_press: LastPress::default(),
             pending_nav: Vec::new(),
             nav_tracker: UiNavTracker::default(),
             suppress_p1_until_nav_release: false,
@@ -1289,9 +1332,22 @@ impl Gamepads {
         });
         self.sticks.select(player);
         while let Some(Event { id, event, .. }) = calibration::next_event(gilrs, &mut self.sticks) {
-            let direct = gilrs.connected_gamepad(id).and_then(|pad| {
-                n64_pads::direct_model(&pad).map(|model| model.held(&n64_pads::snapshot(&pad)))
-            });
+            // A pad that is already gone has no mapping left to inspect.
+            let (kind, direct) = gilrs.connected_gamepad(id).map_or(
+                (
+                    PadKind::Named {
+                        layout: Layout::Standard,
+                        n64: false,
+                    },
+                    None,
+                ),
+                |pad| match PadKind::detect(&pad) {
+                    kind @ PadKind::N64Direct(model) => {
+                        (kind, Some(model.held(&n64_pads::snapshot(&pad))))
+                    }
+                    kind @ PadKind::Named { .. } => (kind, None),
+                },
+            );
             let (named, n64) = match (direct, event) {
                 (Some(held), _) => {
                     let before = self.n64_held.insert(id, held).unwrap_or(0);
@@ -1299,11 +1355,6 @@ impl Gamepads {
                 }
                 (None, EventType::ButtonPressed(button, _)) => (Some(button), None),
                 (None, _) => (None, None),
-            };
-            let nav_for: fn(Button) -> Option<GamepadNavEvent> = if direct.is_some() {
-                n64_pads::ui_nav
-            } else {
-                button_to_ui_nav
             };
             for button in named.into_iter().chain(n64.into_iter().flatten()) {
                 let (_, swapped_from) = self.ports.note_input(id);
@@ -1323,8 +1374,7 @@ impl Gamepads {
                     self.right_sticks[old_slot].set(RightStickTracker::default());
                     self.last_rumble_mask &= !(1u8 | (1u8 << old_slot));
                 }
-                self.last_pressed = Some(button);
-                if let Some(nav) = nav_for(button) {
+                if let Some(nav) = self.last_press.record(kind, button) {
                     self.pending_nav.push(nav);
                 }
             }
@@ -1578,7 +1628,41 @@ impl Gamepads {
 
     /// The most recent button press since the last call (capture mode).
     pub fn take_pressed(&mut self) -> Option<Button> {
-        self.last_pressed.take()
+        self.last_press.button.take()
+    }
+
+    /// Whether the latest press means Back on the pad it came from: B on an
+    /// N64 pad, East on others. Stays readable after [`Self::take_pressed`].
+    pub fn last_press_is_back(&self) -> bool {
+        self.last_press.back
+    }
+
+    /// Whether the pad on 0-based `port` plays with the N64's own layout, see
+    /// [`InputConfig::pad_map_for_port`].
+    pub fn uses_n64_map(&self, port: usize) -> bool {
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        pad.is_some_and(|pad| PadKind::detect(&pad).n64_glyphs())
+    }
+
+    /// No controller backend, so tests do not depend on attached hardware.
+    #[cfg(test)]
+    pub fn without_hardware() -> Self {
+        Self::with_backend(None, PortSlots::default())
+    }
+
+    /// Record a press as if a pad of `model` sent it, or a modern pad if `None`.
+    #[cfg(test)]
+    pub fn press(&mut self, model: Option<n64_pads::N64PadModel>, button: Button) {
+        let modern = PadKind::Named {
+            layout: Layout::Standard,
+            n64: false,
+        };
+        self.last_press
+            .record(model.map_or(modern, PadKind::N64Direct), button);
     }
 
     /// Raw left-stick position in [-1, 1] per axis, for the overlay's live

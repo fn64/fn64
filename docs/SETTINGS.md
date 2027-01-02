@@ -303,25 +303,65 @@ digital and stick C-button access out of the box. In **Controllers & Paks**,
 use the **Port 1..4** selector to inspect and rebind any player port, and use
 the **Push-to-Talk** row to bind a keyboard key (default `V`) or gamepad button
 for mid-game room voice chat.
-On an SDL mapping named with an `N64` token and no West button, East
-substitutes for the missing West binding. With West and all four spare
-digital controls present, North, East, LeftThumb and RightThumb give C up,
-down, left and right. Explicit bindings take priority.
+
+**N64 controllers.** On Windows and macOS, fn64 recognizes these pads by
+USB vendor and product ID and reads their own button numbers. All 14 buttons
+are mapped without setup, and each port keeps the layout of its own pad, so an N64
+pad and a DualSense can play together.
+
+| Maker | Recognized IDs |
+| --- | --- |
+| Nintendo Switch Online N64 | `057e:2019` |
+| 8BitDo | `2dc8:9002`, `2dc8:3830`, `2dc8:2869`, `2dc8:3019` |
+| Hyperkin | `2e24:200b`, `2e24:0bff`, `0079:954e` |
+| Mayflash | `2f24:00f4`, `2f24:00f5`, `0079:1879` |
+| Raphnet | `289b:003c`, `289b:0061`, `289b:0063`, `289b:0064` |
+| Adaptoid, RetroPort | `06f7:0001`, `1234:0004` |
+
+- **Bindings.** Your own bindings take priority. Built-in presets that a port
+  only inherits from P1, and the two extra C bindings of **Modern
+  Dual-Stick**, do not apply to an N64 pad. The C buttons can be rebound in
+  **Controllers & Paks**. An unbound C direction returns to its own C button,
+  so it cannot be switched off.
+- **Menus.** A confirms, B goes back and C-Left opens options. B also cancels
+  while fn64 waits for a button to rebind. Home opens the menu. On a pad
+  without Home, hold **L+Start** for 1 second. Holding R as well cancels
+  this, because L+R+Start recenters an N64 stick.
+- **Stick.** The pad's own octagonal gate already limits the stick, so
+  `octagonal_gate` does not reshape it.
+- **Rumble.** gilrs 0.11.2 has no rumble for these pads on macOS, or on
+  Windows when it reads them as raw controllers.
+
+The layouts come from the mappings shipped with gilrs 0.11.2 and are checked
+in unit tests, not yet with a physical pad. See
+[entry 73](HARDWARE-AMBIGUITY.md#73-c-up-and-c-down-on-the-switch-online-n64-pad)
+for the open question about C-Up and C-Down on Windows. Combined Raphnet GameCube and N64 adapters
+(`289b:0032`, `289b:0060`) are not in the table because the ID does not say
+which pad is plugged in.
+
+Linux and unlisted pads use the SDL mapping. If its name has an `N64` token
+and it has no West button, East substitutes for the missing West binding. With
+West and all four spare digital controls present, North, East, LeftThumb and
+RightThumb give C up, down, left and right, and the menu buttons follow the
+N64 layout above. An SDL mapping of your own that includes West also takes
+this path on a recognized pad. Explicit bindings take priority.
 
 The `gamepad::database::stock_database_reachability` test checks 52 N64
 and 28 ordinary gamepad mappings. The fixture is a selection from
 SDL_GameControllerDB shipped with gilrs 0.11.2 (see the accompanying
 [license](../crates/fn64-shell/src/gamepad/LICENSE)). Run with `--nocapture`
-to see missing controls per entry. This checks routing, not hardware.
-Twenty-eight stock entries use signed right-stick halves for digital C
-buttons. gilrs drops the sign, so these need a digital SDL override.
-Settings cannot rebind those physical C buttons because they arrive as
-axes. Other buttons can be bound to C directions.
+to see missing controls per entry. This checks routing through SDL mappings,
+not hardware or the direct N64 layouts above. Twenty-eight stock entries use
+signed right-stick halves for digital C buttons, and gilrs drops the sign.
+On Linux these need a digital SDL override, and Settings cannot rebind those
+C buttons because they arrive as axes. Windows and macOS read the buttons of
+recognized pads directly and need no override.
 Two Android Admiral mappings lack D-pad entries, four combined Raphnet
 mappings lack L and one Windows Mayflash mapping lacks R.
 
-**Controller calibration.** On macOS the NSO N64 mapping with SDL GUID
-`030000007e0500001920000001000000` uses a fixed stick calibration. A
+**Controller calibration.** The NSO N64 pad uses a fixed stick calibration on
+macOS (SDL GUID `030000007e0500001920000001000000`) and on Windows
+(`030000007e0500001920000000000000`). It was measured on macOS only. A
 12-second rest and full-travel check on one Bluetooth controller gave
 the following HID readings against a declared range of 0–65535. The
 center is the median during the first half-second at rest.
@@ -359,8 +399,9 @@ Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
 `p3` / `p4`), `stick_sensitivity` (`0.5..=2.0`, default `1.0`), and
 `octagonal_gate` (default `true`, projecting circular thumbsticks onto the N64
-octagonal boundary). Hold **Start+Select** for 1 second on a gamepad to open
-the settings overlay without a keyboard or mouse. Enable **Show input overlay**
+octagonal boundary; N64 pads ignore it). Hold **Start+Select** for 1 second on
+a gamepad, or **L+Start** on an N64 pad, to open the settings overlay without a
+keyboard or mouse. Enable **Show input overlay**
 in the Video tab (or pass `--input-overlay true`, or set `input-overlay = true`
 under `[video]` in `fn64.toml`) to draw a live N64 controller schematic in the
 bottom-left corner showing the controller state and rumble bit the guest reads

@@ -2723,8 +2723,9 @@ impl RomDropApp {
                 if let Some(gilrs_btn) = crate::gamepad::gilrs_button_from_physical(physical) {
                     self.controls_draft_snapshot
                         .get_or_insert_with(|| self.pad_preview_config.clone());
-                    self.pad_preview_config.swap_physical_pad_button_for_port(
+                    self.pad_preview_config.swap_pad_button_for_port(
                         port_idx,
+                        self.gamepads.uses_n64_map(port_idx),
                         gilrs_btn,
                         target.map(crate::input_map::N64Button::from_ui),
                     );
@@ -4665,15 +4666,11 @@ impl ApplicationHandler<Wake> for RomDropApp {
         );
         if self.couch.controls_wants_raw_input() {
             if let Some(button) = pad_press {
-                // Circle / B (East) obeys the `(O) Cancel` legend so gamepad
-                // users can always leave Phase A cleanly.
-                if button == gilrs::Button::East && self.couch.cancel_controls_physical_pick() {
+                let back = self.gamepads.last_press_is_back();
+                if press_controls_pick(&mut self.couch, button, back) {
                     consumed = true;
-                } else if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
-                    if self.couch.select_controls_physical_button(phys) {
-                        consumed = true;
-                    } else if let Some(fn64_ui::Capture::Pad(target)) = self.couch.controls_capture()
-                    {
+                } else if crate::gamepad::physical_button_from_gilrs(button).is_some() {
+                    if let Some(fn64_ui::Capture::Pad(target)) = self.couch.controls_capture() {
                         self.controls_draft_snapshot
                             .get_or_insert_with(|| self.pad_preview_config.clone());
                         self.pad_preview_config.remap_pad_swap_for_port(
@@ -4709,6 +4706,17 @@ impl ApplicationHandler<Wake> for RomDropApp {
             .map_or(now + GAMEPAD_POLL, |deadline| deadline.min(now + GAMEPAD_POLL));
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
+}
+
+/// Feed a pad press to "Change a button" while it waits for one. `back` marks
+/// the pad's own Back button, which obeys the `Cancel` legend. Returns `false`
+/// when the screen was not waiting.
+fn press_controls_pick(couch: &mut CouchUi, button: gilrs::Button, back: bool) -> bool {
+    if back && couch.cancel_controls_physical_pick() {
+        return true;
+    }
+    crate::gamepad::physical_button_from_gilrs(button)
+        .is_some_and(|physical| couch.select_controls_physical_button(physical))
 }
 
 /// Update `next_repaint_at` from a rendered [`fn64_ui::couch::CouchFrame`].
@@ -5598,6 +5606,42 @@ mod tests {
         VettedRom {
             path: path.into(),
             sha256: digit.repeat(64),
+        }
+    }
+
+    #[test]
+    fn the_pads_own_back_button_cancels_change_a_button() {
+        use crate::gamepad::n64_pads::N64PadModel;
+        use fn64_ui::controls::OnePadScreen;
+        use fn64_ui::PhysicalButton as P;
+        use gilrs::Button;
+
+        let n64 = Some(N64PadModel::SwitchOnline);
+        for (model, button, picked) in [
+            (n64, Button::West, None),
+            (n64, Button::East, Some(P::East)),
+            (None, Button::East, None),
+            (None, Button::West, Some(P::West)),
+        ] {
+            let mut couch = CouchUi::new();
+            couch.select_home_tab(HomeTab::Settings);
+            couch.set_controls_open(true);
+            couch.controls_state_mut().screen = OnePadScreen::ChangeButton;
+            let mut gamepads = Gamepads::without_hardware();
+            gamepads.press(model, button);
+            let pressed = gamepads.take_pressed().unwrap();
+            let back = gamepads.last_press_is_back();
+
+            assert!(press_controls_pick(&mut couch, pressed, back));
+            let state = couch.controls_state_mut();
+            assert_eq!(state.selected_physical, picked, "{model:?} {button:?}");
+            let screen = match picked {
+                None => OnePadScreen::Main,
+                Some(_) => OnePadScreen::ChangeButton,
+            };
+            assert_eq!(state.screen, screen, "{model:?} {button:?}");
+            // The screen no longer waits, so the press is not taken twice.
+            assert!(!press_controls_pick(&mut couch, pressed, back));
         }
     }
 

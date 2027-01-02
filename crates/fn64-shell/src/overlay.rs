@@ -210,6 +210,8 @@ pub struct Overlay {
     pending_pak_choice: Option<fn64_ui::couch::P1AccessoryChoice>,
     pending_pak_restart: bool,
     controls_draft_snapshot: Option<InputConfig>,
+    /// The latest pad press means Back on the pad it came from.
+    pad_press_is_back: bool,
 }
 
 impl Default for Overlay {
@@ -258,6 +260,7 @@ impl Overlay {
             pending_pak_choice: None,
             pending_pak_restart: false,
             controls_draft_snapshot: None,
+            pad_press_is_back: false,
         }
     }
 
@@ -378,9 +381,9 @@ impl Overlay {
     /// button" physical-button pick was armed.
     pub fn apply_pad_capture(&mut self, config: &mut InputConfig, button: gilrs::Button) {
         if self.inner.controls_awaiting_physical_button() {
-            // Circle / B (East) obeys the `(O) Cancel` legend so gamepad users
-            // can always cancel out of Phase A without being trapped.
-            if button == gilrs::Button::East {
+            // The pad's own Back button obeys the `Cancel` legend so gamepad
+            // users can always cancel out of Phase A without being trapped.
+            if self.pad_press_is_back {
                 let _ = self.inner.cancel_controls_physical_pick();
                 return;
             }
@@ -415,6 +418,7 @@ impl Overlay {
         }
         gamepads.sticks.sync_overlay(&mut self.inner);
         gamepads.poll();
+        self.pad_press_is_back = gamepads.last_press_is_back();
     }
 
     pub fn stick_changed(&self, raw: (f32, f32), status: fn64_ui::StickCalibration) -> bool {
@@ -604,6 +608,7 @@ impl Overlay {
             title_settings,
             self.simulation_locked,
             self.selected_control_port,
+            std::array::from_fn(|port| gamepads.uses_n64_map(port)),
         ) {
             self.restart_requested = true;
         }
@@ -863,6 +868,7 @@ pub fn apply_commands_with_lock(
         title_settings,
         simulation_locked,
         0,
+        [false; 4],
     )
 }
 
@@ -877,6 +883,7 @@ pub fn apply_commands_with_lock_and_port(
     mut title_settings: Option<&mut crate::title::TitleSettingsState>,
     simulation_locked: bool,
     selected_port: usize,
+    n64_pads: [bool; 4],
 ) -> bool {
     let mut input_dirty = false;
     let mut video_dirty = false;
@@ -933,8 +940,9 @@ pub fn apply_commands_with_lock_and_port(
                     if config.active_game_id().is_some() {
                         let _ = config.enable_active_game_profile();
                     }
-                    config.swap_physical_pad_button_for_port(
+                    config.swap_pad_button_for_port(
                         port_idx,
+                        n64_pads[port_idx],
                         gilrs_btn,
                         target.map(n64_button_from_ui),
                     );
@@ -1552,6 +1560,80 @@ mod tests {
         assert_eq!(overlay.capture, None);
         assert!(!overlay.apply_key_capture(&mut config, KeyCode::F11));
         assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::F12));
+    }
+
+    #[test]
+    fn the_pads_own_back_button_cancels_change_a_button() {
+        use crate::gamepad::n64_pads::N64PadModel;
+        use fn64_ui::controls::OnePadScreen;
+        use fn64_ui::PhysicalButton as P;
+        use gilrs::Button;
+
+        let n64 = Some(N64PadModel::SwitchOnline);
+        for (model, button, picked) in [
+            (n64, Button::West, None),
+            (n64, Button::East, Some(P::East)),
+            (None, Button::East, None),
+            (None, Button::West, Some(P::West)),
+        ] {
+            let mut overlay = Overlay::new();
+            let mut config = scratch_config();
+            overlay.open = true;
+            overlay.select_tab(fn64_ui::Tab::Input);
+            overlay.controls_state_mut().screen = OnePadScreen::ChangeButton;
+            let mut gamepads = Gamepads::without_hardware();
+            gamepads.press(model, button);
+            assert!(overlay.controls_awaiting_raw_pad_input());
+
+            overlay.poll_gamepads(&mut gamepads);
+            overlay.apply_pad_capture(&mut config, gamepads.take_pressed().unwrap());
+            assert!(!overlay.controls_awaiting_raw_pad_input());
+            let state = overlay.controls_state_mut();
+            assert_eq!(state.selected_physical, picked, "{model:?} {button:?}");
+            let screen = match picked {
+                None => OnePadScreen::Main,
+                Some(_) => OnePadScreen::ChangeButton,
+            };
+            assert_eq!(state.screen, screen, "{model:?} {button:?}");
+            assert_eq!(config.gamepad, InputConfig::default().gamepad);
+        }
+    }
+
+    #[test]
+    fn a_swap_command_uses_the_layout_of_the_pad_on_that_port() {
+        let swap = |n64_pads| {
+            let mut config = scratch_config();
+            apply_commands_with_lock_and_port(
+                &[fn64_ui::UiCommand::SwapPhysicalPadButton {
+                    port: 1,
+                    physical: fn64_ui::PhysicalButton::North,
+                    target: Some(fn64_ui::N64Button::A),
+                }],
+                &mut config,
+                &mut VideoConfig {
+                    persist: false,
+                    ..VideoConfig::default()
+                },
+                &mut scratch_audio(),
+                None,
+                true,
+                None,
+                false,
+                0,
+                n64_pads,
+            );
+            config.gamepad
+        };
+        // North is C-Up on an N64 pad, so A takes it over. A modern pad has
+        // nothing on North to hand back.
+        for (n64_pads, c_up) in [
+            ([true, false, false, false], Some(gilrs::Button::South)),
+            ([false, true, true, true], None),
+        ] {
+            let map = swap(n64_pads);
+            assert_eq!(map.get(&N64Button::A), Some(&gilrs::Button::North));
+            assert_eq!(map.get(&N64Button::CUp).copied(), c_up);
+        }
     }
 
     #[test]

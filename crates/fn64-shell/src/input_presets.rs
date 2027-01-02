@@ -336,6 +336,23 @@ impl OwnedControlsInspector {
     }
 }
 
+/// The physical control the drawing labels with each N64 button. An unbound C
+/// direction is on the right stick.
+fn drawn_pad_buttons(map: &BTreeMap<N64Button, GamepadButton>) -> [Option<PhysicalButton>; 14] {
+    N64Button::ALL.map(|btn| {
+        if let Some(&gilrs_btn) = map.get(&btn) {
+            return physical_button_from_gilrs(gilrs_btn);
+        }
+        match btn {
+            N64Button::CUp => Some(PhysicalButton::RightStickUp),
+            N64Button::CDown => Some(PhysicalButton::RightStickDown),
+            N64Button::CLeft => Some(PhysicalButton::RightStickLeft),
+            N64Button::CRight => Some(PhysicalButton::RightStickRight),
+            _ => None,
+        }
+    })
+}
+
 /// Build a full [`OwnedControlsInspector`] snapshot from live shell state.
 #[allow(clippy::too_many_arguments)]
 pub fn build_controls_inspector(
@@ -381,26 +398,13 @@ pub fn build_controls_inspector(
 
     let eff_kb = config.effective_keyboard();
     let eff_stick = config.effective_keyboard_stick();
-    let eff_pad = config.effective_gamepad_map_for_port(port_idx);
+    let eff_pad = config.pad_map_for_port(port_idx, gamepads.uses_n64_map(port_idx));
 
     let key_labels = std::array::from_fn(|i| {
         let btn = N64Button::ALL[i];
         eff_kb.get(&btn).map(|&code| format_key_code_label(code))
     });
-    let pad_buttons = std::array::from_fn(|i| {
-        let btn = N64Button::ALL[i];
-        if let Some(&gilrs_btn) = eff_pad.get(&btn) {
-            physical_button_from_gilrs(gilrs_btn)
-        } else {
-            match btn {
-                N64Button::CUp => Some(PhysicalButton::RightStickUp),
-                N64Button::CDown => Some(PhysicalButton::RightStickDown),
-                N64Button::CLeft => Some(PhysicalButton::RightStickLeft),
-                N64Button::CRight => Some(PhysicalButton::RightStickRight),
-                _ => None,
-            }
-        }
-    });
+    let pad_buttons = drawn_pad_buttons(&eff_pad);
     let pad_fallbacks = std::array::from_fn(|i| {
         let btn = N64Button::ALL[i];
         if eff_pad.contains_key(&btn) {
@@ -791,6 +795,58 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_profile_draws_the_c_buttons_of_the_pad_in_use() {
+        use PhysicalButton as P;
+        const C_BUTTONS: [N64Button; 4] = [
+            N64Button::CUp,
+            N64Button::CDown,
+            N64Button::CLeft,
+            N64Button::CRight,
+        ];
+        let drawn = |config: &InputConfig, port, n64_pad| {
+            drawn_pad_buttons(&config.pad_map_for_port(port, n64_pad))
+        };
+        let row = |buttons: [Option<P>; 14], n64: N64Button| {
+            buttons[N64Button::ALL.iter().position(|b| *b == n64).unwrap()]
+        };
+
+        let fresh = InputConfig::default();
+        for port in 0..4 {
+            let n64 = drawn(&fresh, port, true);
+            assert_eq!(n64, BuiltInPreset::NsoN64.preview_pad_buttons());
+            assert!(n64.iter().all(Option::is_some));
+            let dualsense = drawn(&fresh, port, false);
+            assert_eq!(
+                C_BUTTONS.map(|c| row(dualsense, c)),
+                [
+                    Some(P::RightStickUp),
+                    Some(P::RightStickDown),
+                    Some(P::RightStickLeft),
+                    Some(P::RightStickRight),
+                ]
+            );
+        }
+
+        // Modern's spare face buttons are drawn on a DualSense alone.
+        let mut modern = InputConfig::default();
+        apply_builtin_preset_for_port(&mut modern, 0, BuiltInPreset::Modern);
+        assert_eq!(
+            drawn(&modern, 0, true),
+            BuiltInPreset::NsoN64.preview_pad_buttons()
+        );
+        assert_eq!(
+            drawn(&modern, 0, false),
+            BuiltInPreset::Modern.preview_pad_buttons()
+        );
+    }
+
+    #[test]
+    fn no_hardware_leaves_every_port_on_the_stored_map() {
+        let gamepads = Gamepads::without_hardware();
+        assert!((0..4).all(|port| !gamepads.uses_n64_map(port)));
+    }
+
+    #[test]
     fn classic_modern_and_keyboard_presets_apply_cleanly_without_destroying_other_state() {
         let rom_other = "1".repeat(64);
         let mut cfg = InputConfig::default();
@@ -1116,6 +1172,7 @@ mod tests {
             None,
             false,
             0,
+            [false; 4],
         );
         assert!(
             cfg.has_active_game_profile(),
@@ -1133,6 +1190,7 @@ mod tests {
             None,
             false,
             0,
+            [false; 4],
         );
         assert!(!cfg.has_active_game_profile());
     }
@@ -1277,6 +1335,7 @@ mod tests {
             None,
             false,
             0,
+            [false; 4],
         );
 
         // Global preset stays Modern ("Other games stay on Modern"), Game A uses Shooter.
@@ -1315,6 +1374,7 @@ mod tests {
             None,
             false,
             0,
+            [false; 4],
         );
         assert!(!reloaded.has_active_game_profile());
         assert_eq!(
@@ -1339,6 +1399,7 @@ mod tests {
             None,
             false,
             0,
+            [false; 4],
         );
         assert!(!reloaded.has_active_game_profile());
         reloaded.set_active_game(Some(game_b));
@@ -1413,6 +1474,7 @@ mod tests {
         let mut audio = crate::audio_config::AudioConfig::default();
         crate::overlay::apply_commands_with_lock_and_port(
             cmds, cfg, &mut video, &mut audio, None, true, None, false, port,
+            [false; 4],
         );
     }
 
