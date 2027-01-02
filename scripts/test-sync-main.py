@@ -329,9 +329,11 @@ exit 1
         fake_gh = self.fake_bin / "gh"
         fake_gh.write_text(
             "#!/usr/bin/env python3\n"
-            "import json\n"
+            "import json, sys\n"
+            "event = 'schedule' if 'scheduled-main.yml' in sys.argv else 'push'\n"
             "print(json.dumps([{'databaseId': 1, 'workflowName': 'CI', 'headSha': '0' * 40, "
-            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T00:00:00Z', "
+            "'status': 'completed', 'conclusion': 'success', 'event': event, "
+            "'createdAt': '2027-01-01T00:00:00Z', "
             "'url': 'https://example.invalid/runs/1'}]))\n"
         )
         fake_gh.chmod(0o755)
