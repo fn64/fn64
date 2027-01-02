@@ -1372,6 +1372,13 @@ pub mod rollback {
             if !Rc::ptr_eq(&saved.feed.0, &self.feed.0) {
                 return Err(SaveStateError::Incompatible("another rollback session"));
             }
+            // An RSP batch can span the VI where correction stops the pump.
+            // Its guest retirement cannot fire until we resume, so join it
+            // on the abandoned timeline before replacing RDRAM and RDP state.
+            if task_dispatch::async_lle_render_pending() {
+                self.input.checkpoint()?; // The batch must belong to this live session.
+                task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+            }
             self.eligible()?;
             let state = LoadableState(decode_state(&slot.owners[..saved.len])?);
             state.check_session()?;

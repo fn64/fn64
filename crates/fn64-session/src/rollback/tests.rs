@@ -580,3 +580,105 @@ fn rollback_sparse_polls_cannot_extend_the_field_limit() {
         assert_eq!(fn64_abi::simulation_state_digest().unwrap(), late);
     });
 }
+
+// Route the synthetic kernel's fill through the RSP instead of CPU DPC_END.
+// At the synthetic kernel's VI timing, 45 full-screen fills retire after
+// the next retrace but before its SI poll. Worker speed cannot move this cut.
+fn install_spanning_batch(session: &mut Rollback) {
+    use fn64_abi::recompiled::{read_guest_physical, write_guest_physical};
+    assert_eq!(
+        read_guest_physical(0x4088, 4).unwrap(),
+        0x3c1a_a408u32.to_be_bytes()
+    );
+    let words = [
+        0x3c1a_a480u32, // SI_STATUS
+        0x8f5b_0018,
+        0x337b_0003,
+        0x1760_fffd,
+        0, // wait for SI to finish
+        0x3c1a_a408,
+        0xaf40_0000, // SP_PC
+        0x3c1a_a404,
+        0x341b_0101,
+        0xaf5b_0010, // start SP
+        0,
+        0,
+    ];
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+    assert!(write_guest_physical(0x4088, &bytes));
+    wait(session, 0);
+    let mut tail = 0xf64f_c3bc_0000_0000u64.to_be_bytes().repeat(45);
+    tail.extend(0xe900_0000_0000_0000u64.to_be_bytes());
+    assert!(write_guest_physical(0x18_0028, &tail));
+    let program = [
+        0x2402_0001,
+        0x4082_5800, // clear XBUS
+        0x3c02_0018,
+        0x4082_4000, // DPC_START
+        0x2442_0028 + tail.len() as u32,
+        0x4082_4800, // DPC_END
+        0x0000_000d, // BREAK
+    ];
+    for (i, word) in program.into_iter().enumerate() {
+        assert!(fn64_abi::write_live_device_mmio(
+            0xa400_1000 + 4 * i as u64,
+            word
+        ));
+    }
+}
+
+#[test]
+fn rollback_corrects_an_rsp_batch_spanning_vi() {
+    let run = |late| {
+        on_session_thread(move || {
+            let mut session = boot();
+            let mut trace = Trace::default();
+            let mut probe = Checkpoint::new(0);
+            install_spanning_batch(&mut session);
+            for n in 0..12 {
+                if n != 0 {
+                    wait(&mut session, n);
+                }
+                let predict = late && (1..=10).contains(&n);
+                if !predict {
+                    ready(&mut session, n);
+                }
+                let poll = Poll::new(n);
+                assert_eq!(session.advance().unwrap(), Boundary::Committed(poll));
+                let i = n as usize % WINDOW_POLLS;
+                let speculative = session.ring[i].digest;
+                let crossed = || {
+                    fn64_abi::concurrent_vi_presentations()
+                        + fn64_abi::audio_priority_vi_join_skips()
+                };
+                let before = crossed();
+                assert_eq!(session.advance().unwrap(), Boundary::Field);
+                assert_eq!(crossed(), before + 1);
+                assert!(matches!(
+                    session.machine.capture(&mut probe),
+                    Err(SaveStateError::Busy("a graphics task is rendering"))
+                ));
+                if predict {
+                    ready(&mut session, n);
+                    session.reconcile()?;
+                    assert_ne!(session.ring[i].digest, speculative);
+                    assert_eq!(crossed(), before + 2);
+                }
+                trace.collect(&mut session);
+                assert_eq!(trace.digests.len(), n as usize + 1);
+            }
+            Ok::<_, Error>(trace)
+        })
+    };
+    let baseline = run(false).unwrap();
+    let corrected = run(true).unwrap();
+    assert_eq!(corrected.digests, baseline.digests);
+    assert_eq!(corrected.audio, baseline.audio);
+    assert!(baseline.pcm.iter().any(|&sample| sample != 0));
+    assert!(corrected.pcm == baseline.pcm);
+    eprintln!(
+        "10 corrections, {} poll digests, {} PCM samples",
+        corrected.digests.len(),
+        corrected.pcm.len()
+    );
+}

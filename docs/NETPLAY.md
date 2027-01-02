@@ -1178,7 +1178,10 @@ Each slot holds a detached 8 MiB RDRAM copy, up to 4 MiB of encoded owners
 (CPU, executor, devices, DMA, RSP, RDP and media), the exact catalog exit,
 SI poll and port ordinals, last commit, wait and held time target. The
 coordinator records the input cursor, VI age and pending audio cut. Restore
-invalidates abandoned renderer contents and both pending VI deliveries.
+joins an outstanding RSP graphics batch on the abandoned timeline before
+replacing RDRAM and RDP state. Otherwise a correction at a VI edge could
+wait forever for the next guest deadline while the pump is stopped.
+Restore invalidates abandoned renderer contents and both pending VI deliveries.
 An open step, unresolved GPU work or a checkpoint over budget prevents
 prediction. The caller can submit authority at the same held poll and retry.
 
@@ -1206,6 +1209,11 @@ capture, and one- and two-field corrections each matched the uncaptured
 baseline across nine ordered poll digests, 12,288 PCM samples, six post-VI
 images, eight motor changes and eight save changes. An uncorrected wrong
 pad changed all five outputs.
+
+`rollback_corrects_an_rsp_batch_spanning_vi` forces a threaded RSP batch
+across each VI edge. Capture still refused the outstanding batch. All ten
+consecutive corrections matched the on-time run across twelve poll digests,
+the AI event stream and 16,384 PCM samples.
 
 Run the release measurement with
 `FN64_ROLLBACK_TIMINGS=1 scripts/pipeline-slot.sh cargo test --release --locked -p fn64-session --lib rollback_ring_reuses_storage_and_measures_replay -- --nocapture`.
