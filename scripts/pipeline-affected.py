@@ -40,6 +40,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -163,6 +164,56 @@ def workspace_graph(meta: dict, *, include_dev: bool = True) -> tuple[dict[str, 
         crate_dirs[directory] = package["name"]
         deps[package["name"]] = {d["name"] for d in package["dependencies"]
                                  if d["name"] in names and d.get("path") and (include_dev or d.get("kind") != "dev")}
+    return crate_dirs, deps
+
+
+def workspace_graph_from_manifests(root: Path = ROOT, *, include_dev: bool = True) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Build `(crate_dirs, deps)` directly from Cargo.toml manifests without invoking `cargo`
+    (so `--self-test` stays safe inside no-build light-gate streams where `cargo` is stubbed)."""
+    resolved_root = root.resolve()
+    ws = tomllib.loads((resolved_root / "Cargo.toml").read_text(encoding="utf-8")).get("workspace", {})
+    ws_deps = ws.get("dependencies", {})
+    excludes = {p.resolve() for pat in ws.get("exclude", []) for p in resolved_root.glob(pat)}
+    crate_dirs: dict[str, str] = {}
+    manifests: list[tuple[str, Path, dict]] = []
+    for member in ws.get("members", []):
+        paths = sorted(resolved_root.glob(member)) if any(c in member for c in "*?[") else [resolved_root / member]
+        for member_dir in paths:
+            member_dir = member_dir.resolve()
+            manifest_path = member_dir / "Cargo.toml"
+            if member_dir in excludes or not manifest_path.is_file():
+                continue
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            pkg_name = manifest.get("package", {}).get("name")
+            if not pkg_name:
+                continue
+            rel_dir = member_dir.relative_to(resolved_root).as_posix()
+            crate_dirs[rel_dir] = pkg_name
+            manifests.append((pkg_name, member_dir, manifest))
+    dep_sections = ("dependencies", "build-dependencies", *(() if not include_dev else ("dev-dependencies",)))
+    deps: dict[str, set[str]] = {}
+    for pkg_name, member_dir, manifest in manifests:
+        found: set[str] = set()
+        tables = [manifest, *(manifest.get("target") or {}).values()]
+        for table in tables:
+            if not isinstance(table, dict):
+                continue
+            for section in dep_sections:
+                for dep_key, spec in (table.get(section) or {}).items():
+                    if not isinstance(spec, dict):
+                        continue
+                    base_dir = member_dir
+                    if spec.get("workspace"):
+                        spec = ws_deps.get(dep_key, {})
+                        base_dir = resolved_root
+                    if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                        try:
+                            dep_rel = (base_dir / spec["path"]).resolve().relative_to(resolved_root).as_posix()
+                        except ValueError:
+                            continue
+                        if dep_rel in crate_dirs:
+                            found.add(crate_dirs[dep_rel])
+        deps[pkg_name] = found
     return crate_dirs, deps
 
 
@@ -982,13 +1033,10 @@ def self_test() -> int:
     assert any(rewrite(c, real_plan, f) is None for f, c in commands), "no real command was narrowed away"
 
     # Cross-package #[path] / include! / include_str! / include_bytes! regression sweep:
-    # Scan every tracked .rs file across the real workspace and verify 0 omitted consumers!
-    meta = json.loads(subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-        cwd=ROOT, capture_output=True, text=True, check=True,
-    ).stdout)
-    real_dirs, real_deps = workspace_graph(meta)
-    real_build_deps = workspace_graph(meta, include_dev=False)[1]
+    # Scan every tracked .rs file across the real workspace without invoking `cargo`
+    # (light-gate streams stub `cargo` to exit 97) and verify 0 omitted consumers!
+    real_dirs, real_deps = workspace_graph_from_manifests(ROOT, include_dev=True)
+    real_build_deps = workspace_graph_from_manifests(ROOT, include_dev=False)[1]
     real_consumers = cross_package_source_consumers(real_dirs)
     tracked_rs = [p for p in git("ls-files", "*.rs").splitlines() if p]
     cross_pkg_sites: list[tuple[str, str, str, str]] = []
