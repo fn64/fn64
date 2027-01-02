@@ -1249,6 +1249,8 @@ pub(crate) struct HleRenderContinuation {
     pub(crate) completion_latency: u64,
     /// Issue clock only: when that chunk ends and the next one starts.
     pub(crate) next_chunk_at: u64,
+    /// Master cycle before which the started task's microcode cannot end.
+    pub(crate) microcode_ends_at: u64,
     pub(crate) rspboot_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
     pub(crate) admission_generation: RspTaskAdmissionGeneration,
     pub(crate) guest_task_observation:
@@ -1340,6 +1342,14 @@ pub(crate) fn try_advance_hle_render_task() -> Result<(), crate::GuestCrashRepor
     Ok(())
 }
 
+/// The RCP cycles the last chunk of a task takes: its own, and whatever is left
+/// of the microcode floor. `rsp_cycles_to_master` of the result is the first
+/// representable wait that reaches the floor.
+fn last_hle_chunk_rsp_cycles(microcode_ends_at: u64) -> u64 {
+    let left = microcode_ends_at.saturating_sub(with_host(|host| host.device_fabric.now().get()));
+    (left.saturating_sub(1) * 2 / 3 + 1).max(HLE_CHUNK_RSP_CYCLES)
+}
+
 /// When the running HLE task's next chunk starts, on the issue clock.
 pub(crate) fn next_hle_chunk_at() -> Option<u64> {
     HLE_RENDER_CONTINUATION.with(|cell| {
@@ -1417,7 +1427,7 @@ pub(crate) fn step_hle_render_chunk() {
             );
             crate::pi::finish_live_rcp_task(
                 rcp_completion_plan(full_sync, "complete HLE chunk"),
-                HLE_CHUNK_RSP_CYCLES,
+                last_hle_chunk_rsp_cycles(pending.microcode_ends_at),
             )
             .unwrap_or_else(|error| panic!("complete HLE chunk completion: {error}"));
             commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
@@ -1438,7 +1448,7 @@ pub(crate) fn step_hle_render_chunk() {
             crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELDED);
             crate::pi::finish_live_rcp_task(
                 fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                HLE_CHUNK_RSP_CYCLES,
+                last_hle_chunk_rsp_cycles(pending.microcode_ends_at),
             )
                 .unwrap_or_else(|error| panic!("cooperative HLE chunk completion: {error}"));
             commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
@@ -4347,11 +4357,10 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     ),
                 };
             guest_task_observation = resumed_observation;
-            let chunk_completion_latency = hle_entry
+            let rspboot_rsp_cycles = hle_entry
                 .as_ref()
                 .expect("gfx HLE chunk requires an admitted entry")
-                .pre_ucode_rsp_cycles()
-                .saturating_add(HLE_CHUNK_RSP_CYCLES);
+                .pre_ucode_rsp_cycles();
             let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
             match result.status {
                 fn64_render::RenderTaskChunkStatus::Complete => unscheduled_hle_dp_full_sync(
@@ -4372,8 +4381,12 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                             output_addr,
                             dp_full_sync: prior_full_sync,
                             dp_full_sync_scheduled: prior_full_sync_scheduled,
-                            completion_latency: chunk_completion_latency,
+                            completion_latency: rspboot_rsp_cycles.saturating_add(HLE_CHUNK_RSP_CYCLES),
                             next_chunk_at: 0,
+                            microcode_ends_at: with_host(|host| host.device_fabric.now().get())
+                                .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(
+                                    rspboot_rsp_cycles.saturating_add(HLE_GFX_UCODE_RSP_CYCLES),
+                                )),
                             rspboot_state: hle_compatibility_state.clone(),
                             admission_generation,
                             guest_task_observation: guest_task_observation.take(),
@@ -4583,7 +4596,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
 }
 
 /// RCP cycles (32 us) a high-level graphics task's microcode takes after its
-/// rspboot, whatever it drew. A floor, not a measured cost: see "Microcode time
+/// rspboot, whatever it drew and in however many chunks. A floor, not a measured cost: see "Microcode time
 /// of a high-level graphics task" in docs/HARDWARE-AMBIGUITY.md.
 pub(crate) const HLE_GFX_UCODE_RSP_CYCLES: u64 = 2_000;
 

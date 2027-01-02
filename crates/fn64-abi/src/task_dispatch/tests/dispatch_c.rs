@@ -879,8 +879,12 @@ fn chunked_hle_observes_sig0_between_commits_and_consumes_resume_once() {
             fn64_render::RenderTaskStep::Resume(fn64_render::RenderTaskContinuation::new(1))
         ]
     );
+    // The resumed task takes its own microcode time, from its own start.
+    let resumed_ends = SYNTHETIC_HLE_SP_LATENCY + SYNTHETIC_HLE_GFX_SP_LATENCY;
     crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY);
-    crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY + 1);
+    crate::advance_virtual_time(resumed_ends - 1);
+    assert!(with_host(|host| host.device_fabric.snapshot().sp_busy));
+    crate::advance_virtual_time(resumed_ends + 1);
     assert_eq!(
         steps.lock().unwrap().as_slice(),
         [
@@ -1068,7 +1072,7 @@ fn running_hle_continuation_settled_on_cpu_sp_set_halt_allows_replacement_task()
             fn64_render::RenderTaskStep::Resume(fn64_render::RenderTaskContinuation::new(2)),
         ]
     );
-    crate::advance_virtual_time(crate::sim_time() + SYNTHETIC_HLE_SP_LATENCY);
+    crate::advance_virtual_time(crate::sim_time() + SYNTHETIC_HLE_GFX_SP_LATENCY);
     with_host(|host| {
         let snapshot = host.device_fabric.snapshot();
         assert!(!snapshot.sp_busy);

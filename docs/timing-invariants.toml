@@ -56,7 +56,7 @@ min_fraction = 0.9
 min_applicable_s = 2
 confidence = "heuristic"
 owner = "lane2"
-statement = "Under GuestKernel, each Count==Compare match raises IP7 and the guest, which keeps IP7 enabled, takes one timer exception per match. Masked IP7 defers it. Count also meets a Compare the guest never set, once per 2^32 increments (91.6 s); such lone matches are not scored, and one applicable second is too little to tell them from a lost interrupt."
+statement = "Under GuestKernel, each Count==Compare match raises IP7 and the guest, which keeps IP7 enabled, takes one timer exception per match. Masked IP7 defers it. Count also meets a Compare the guest never set, once per 2^32 increments (91.6 s); matches that one free-running Count explains are not scored, and one applicable second is too little to tell them from a lost interrupt. The census does not record Compare writes, so a timer that fires once per wrap and is always lost goes unseen."
 source = "NEC VR4300 User's Manual sections 6.2-6.3, as cited by fn64's CpuInterruptLine::enabled_by_status (crates/fn64-cpu-runtime/src/execution/mod.rs)"
 quote = "VR4300 User's Manual sections 6.2-6.3 require global IE, clear EXL/ERL, and the line's Status.IM bit."
 

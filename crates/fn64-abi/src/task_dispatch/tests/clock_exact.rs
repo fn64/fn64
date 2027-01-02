@@ -5,8 +5,11 @@ use fn64_render::{RenderTaskChunkStatus, RenderTaskContinuation, RenderTaskStep}
 
 const CHUNKS: u64 = 5;
 
-/// Commits one chunk per call and finishes with chunk `CHUNKS`.
-struct Chunks;
+/// Commits one chunk per call and completes or yields with the last one.
+struct Chunks {
+    count: u64,
+    yields: bool,
+}
 
 impl RenderBackend for Chunks {
     fn create(&mut self, _cfg: &RenderConfig) -> Result<(), RenderError> {
@@ -37,8 +40,12 @@ impl RenderBackend for Chunks {
             RenderTaskStep::Start => 1,
             RenderTaskStep::Resume(token) => token.get() + 1,
         };
-        Ok(if done == CHUNKS {
-            RenderTaskChunkStatus::Complete
+        Ok(if done == self.count {
+            if self.yields {
+                RenderTaskChunkStatus::Yielded
+            } else {
+                RenderTaskChunkStatus::Complete
+            }
         } else {
             RenderTaskChunkStatus::Continue(RenderTaskContinuation::new(done))
         })
@@ -75,6 +82,10 @@ fn select_issue_clock() {
 
 /// Start the chunked task at cycle 0.
 fn start_chunks() -> Vec<u8> {
+    start_chunks_of(CHUNKS, false)
+}
+
+fn start_chunks_of(count: u64, yields: bool) -> Vec<u8> {
     crate::load_rom(Vec::new());
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     let mut rdram = vec![0u8; 0x400];
@@ -83,7 +94,7 @@ fn start_chunks() -> Vec<u8> {
     ctx.r4 = 0x8000_0000 + HEADER as u64;
     admit_synthetic_hle_task(&mut rdram, HEADER, &mut ctx);
     prepare_renderer_rdram(&mut rdram);
-    set_render_backend(Box::new(Chunks), rdram.len());
+    set_render_backend(Box::new(Chunks { count, yields }), rdram.len());
     // SAFETY: `rdram` outlives the task, which `drop_backends` ends.
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
     rdram
@@ -132,22 +143,40 @@ fn same_for_every_host(run: impl Fn(u64, u32) -> u64) -> u64 {
 
 #[test]
 fn s3_a_host_cut_does_not_move_a_chunked_hle_completion() {
-    let at = same_for_every_host(|stride, asks| {
-        let _rdram = start_chunks();
-        let first = next_hle_chunk_at().expect("the first chunk is running");
-        assert_eq!(crate::next_device_deadline(), Some(first));
-        let at = run_host(stride, asks);
-        drop_backends();
-        // One RCP cycle is two master cycles, rounded up. The first chunk also
-        // pays its rspboot.
-        assert_eq!(at, first + 2 * (CHUNKS - 1));
-        at
-    });
-    assert!(at > 2 * CHUNKS, "rspboot costs time: {at}");
+    // Few chunks end with the microcode floor, like a task without chunks.
+    // Many run past it, and it adds nothing to them.
+    for (chunks, yields, past_the_floor) in [
+        (1, false, false),
+        (2, false, false),
+        (CHUNKS, false, false),
+        (CHUNKS, true, false),
+        (2_000, false, true),
+    ] {
+        same_for_every_host(|stride, asks| {
+            let _rdram = start_chunks_of(chunks, yields);
+            let chunks_end = next_hle_chunk_at().map(|first| {
+                assert_eq!(crate::next_device_deadline(), Some(first));
+                // One RCP cycle is two master cycles, rounded up. The first
+                // chunk also pays its rspboot.
+                first + 2 * (chunks - 1)
+            });
+            let at = run_host(stride, asks);
+            drop_backends();
+            let want = if past_the_floor {
+                chunks_end.expect("the first chunk is running")
+            } else {
+                SYNTHETIC_HLE_GFX_SP_LATENCY
+            };
+            assert_eq!(at, want, "{chunks} chunks, yields: {yields}");
+            assert!(at >= SYNTHETIC_HLE_GFX_SP_LATENCY);
+            at
+        });
+    }
 }
 
-/// The block clock runs one chunk per host request, so its completion still
-/// moves with the host. Play keeps that until it switches clocks.
+/// The block clock runs one chunk per host request, so a host that asks too
+/// seldom still completes the task late. Play keeps that until it switches
+/// clocks. The microcode floor hides it from the other hosts here.
 #[test]
 fn control_the_block_clock_steps_a_chunk_per_host_request() {
     let seen = HOSTS.map(|(stride, asks)| {
@@ -156,7 +185,7 @@ fn control_the_block_clock_steps_a_chunk_per_host_request() {
         drop_backends();
         at
     });
-    assert_eq!(seen, [5, 23, 3_002, 200_002, 2]);
+    assert_eq!(seen, [3_017, 3_017, 3_017, 200_002, 3_017]);
 }
 
 /// The CPU asks for a yield inside the first chunk. The task yields where that

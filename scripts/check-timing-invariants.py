@@ -223,16 +223,18 @@ _COUNT_WRAP_CYCLES = 2**33
 
 def _compare_armed(seconds: list[Second]) -> bool:
     """False when nothing shows that the guest ever set a timer: no timer
-    interrupt was taken, and the Count==Compare matches are single ones a
-    whole Count wrap apart, which is what Count does on its own."""
+    interrupt was taken, and one free-running Count explains every
+    Count==Compare match. The census does not record Compare writes, so a timer
+    that fires exactly once per wrap and is lost every time looks the same."""
     if any(s.c("guest_interrupt_timer") for s in seconds):
         return True
     matches = [s for s in seconds if s.c("cp0_compare_match")]
     if any(s.c("cp0_compare_match") > 1 for s in matches):
         return True
-    wrap_s = _COUNT_WRAP_CYCLES / seconds[0].master_hz if seconds else 0
-    # Each match is known to its whole second, so a gap is known to within one.
-    return any(abs(b.index - a.index - wrap_s) >= 1 for a, b in zip(matches, matches[1:]))
+    # A match is known to its whole second. Moved back to the first match, each
+    # one bounds when that happened; the bounds must share a cycle.
+    first = [s.index * s.master_hz - wrap * _COUNT_WRAP_CYCLES for wrap, s in enumerate(matches)]
+    return bool(first) and max(first) >= min(first) + matches[0].master_hz
 
 
 def load_census(doc: dict) -> list[Second]:
@@ -316,17 +318,17 @@ def rom_id(run_dir: Path) -> str:
     """The corpus key of the run's ROM: the start of its file's SHA-256. In
     run.json that is the stamp's `raw_file_key`. `rom_sha256` there is of the
     big-endian image, so for a .n64 or .v64 file it names no corpus entry."""
+    # One directory has one key, however the caller spells its path.
+    at = run_dir.resolve()
+    run = at / "run.json"
+    doc = json.loads(run.read_text(encoding="utf-8")) if run.exists() else {}
+    stamped = (doc.get("timing_stamp") or {}).get("raw_file_key")
     # stage_d.py files each run under runs/<corpus key>/<role>.
-    at = run_dir.absolute()
     if at.parent.parent.name == "runs" and _ROM_KEY.fullmatch(at.parent.name):
+        if stamped and stamped != at.parent.name:
+            raise ValueError(f"{at}: run.json is stamped for ROM {stamped}")
         return at.parent.name
-    run = run_dir / "run.json"
-    if run.exists():
-        doc = json.loads(run.read_text(encoding="utf-8"))
-        key = (doc.get("timing_stamp") or {}).get("raw_file_key") or doc.get("rom_sha256")
-        if key:
-            return key[:12]
-    return run_dir.name[:12]
+    return (stamped or doc.get("rom_sha256") or at.name)[:12]
 
 
 def census_doc(run_dir: Path) -> dict | None:

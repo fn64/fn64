@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """check-timing-invariants.py: an untouched Compare is not a lost timer interrupt, and a verdict
 carries the corpus key of its ROM whatever the file's byte order."""
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -37,7 +38,10 @@ class CompareInterrupt(unittest.TestCase):
         self.assertStatus("not_applicable", 180, {91: (1, 0)})
         # A longer run wraps more than once. 2**33 master cycles are 91.63 s.
         self.assertStatus("not_applicable", 600, {int(k * 2**33 / 93_750_000): (1, 0) for k in range(1, 7)})
-        # Count need not start from zero.
+        # Count need not start from zero, nor wrap on a second's edge.
+        for start in range(0, 91 * 4):
+            at = [int(start / 4 + k * 2**33 / 93_750_000) for k in range(4)]
+            self.assertStatus("not_applicable", 400, {second: (1, 0) for second in at})
         self.assertStatus("not_applicable", 180, {40: (1, 0), 132: (1, 0)})
 
     def test_a_lost_interrupt_still_fails(self):
@@ -45,6 +49,8 @@ class CompareInterrupt(unittest.TestCase):
                        {91: (1, 0), 120: (1, 0)},
                        {91: (1, 0), 183: (2, 0)},
                        {91: (1, 0), 185: (1, 0)},
+                       # Each gap could be a wrap, but two wraps take 183.25 s.
+                       {10: (1, 0), 101: (1, 0), 192: (1, 0)},
                        # Spaced like wraps, but the guest took one: it has a timer.
                        {5: (1, 1), 96: (1, 0), 188: (1, 0)},
                        {at: (30, 0) for at in range(5, 100)},
@@ -98,6 +104,22 @@ class RomKey(unittest.TestCase):
         for order, raw in self.raw.items():
             path = self.run_dir(f"adhoc-{order}", rom_sha256=self.normalized, timing_stamp={"raw_file_key": raw[:12]})
             self.assertEqual(checker.rom_id(path), raw[:12])
+
+    def test_one_directory_has_one_key_however_it_is_spelled(self):
+        raw = self.raw["n64"][:12]
+        for record in ({"rom_sha256": self.normalized}, None):
+            path = self.run_dir(f"runs/{raw}/{'stampless' if record else 'crashed'}", **(record or {}))
+            if record is None:
+                (path / "run.json").unlink()
+            for spelling in (path, path / ".." / path.name, path.parent / "." / path.name):
+                self.assertEqual(checker.rom_id(spelling), raw, spelling)
+            with contextlib.chdir(path):
+                self.assertEqual(checker.rom_id(Path(".")), raw)
+
+    def test_a_directory_and_a_stamp_that_disagree_are_refused(self):
+        path = self.run_dir(f"runs/{self.raw['n64'][:12]}/driven", timing_stamp={"raw_file_key": self.raw["v64"][:12]})
+        with self.assertRaisesRegex(ValueError, "is stamped for ROM"):
+            checker.check_dir(INVARIANTS, path)
 
     def test_runs_without_a_stamp_keep_a_key(self):
         old = self.run_dir("old", rom_sha256=self.normalized)

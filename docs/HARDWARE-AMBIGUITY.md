@@ -160,11 +160,13 @@ next lane doesn't argue it again and a capture can settle it later.
 - **Decision** — On the issue clock (#1087) a resumable renderer's chunk takes
   one RCP cycle (`HLE_CHUNK_RSP_CYCLES` in `lifecycle.rs`), and the first chunk
   also takes its rspboot's cycles. The next chunk starts at that deadline. SIG0
-  is sampled there; a yield completes one RCP cycle later.
+  is sampled there; a yield completes one RCP cycle later. The last chunk also
+  waits for the microcode time below.
 - **Evidence** — None from hardware: the RSP has no such chunks. The values are
   the ones the block clock already gives a chunk's completion. There, each host
-  request ran one chunk, so a five-chunk test task completed at cycle 5, 23,
-  3,002, 10,002, 2 or 30,002 depending only on the host's stops.
+  request ran one chunk, so before the microcode time below a five-chunk test
+  task completed at cycle 5, 23, 3,002, 10,002, 2 or 30,002 depending only on
+  the host's stops.
 - **Alternatives and capture** — The accuracy path runs the real microcode and
   needs no such choice. A cost per display-list command would be closer to
   hardware but needs a measured model. To settle it, record on hardware the time
@@ -172,10 +174,13 @@ next lane doesn't argue it again and a capture can settle it later.
 
 ## Microcode time of a high-level graphics task
 
-- **Decision** — A graphics task that the renderer finishes or yields in the
-  call that started it takes its rspboot's cycles plus 2,000 RCP cycles, 32 us
-  (`HLE_GFX_UCODE_RSP_CYCLES` in `lifecycle.rs`). It had been one cycle, so
-  such a task completed 0.47 to 1.12 us after its start.
+- **Decision** — A graphics task that the renderer finishes or yields takes at
+  least its rspboot's cycles plus 2,000 RCP cycles, 32 us, from its start
+  (`HLE_GFX_UCODE_RSP_CYCLES` in `lifecycle.rs`). Chunks count toward that time
+  and a task that runs longer gets nothing added. It had been one cycle, so a
+  task without chunks completed 0.47 to 1.12 us after its start. A resumed task
+  takes the time again from its own start. A task that the guest asks to yield
+  (SIG0) still yields at the next chunk boundary, however early.
 - **Evidence** — None from hardware for the value. It is a floor: the smallest
   round count that stays clear of the 20 us heuristic bound of
   `rcp.task_turnaround` in `docs/timing-invariants.toml`. The microcode has to
@@ -187,7 +192,7 @@ next lane doesn't argue it again and a capture can settle it later.
   needs no such choice.
 - **Limits** — A heavy list completes too early. DP completion still follows one
   master cycle after SP. Audio tasks under a translated microcode still take
-  one cycle, and so does each later chunk of a resumable renderer (above).
+  one cycle.
 - **Capture** — Record on hardware the time from the SP start to the SP
   interrupt for an empty display list and for lists of known length.
 
