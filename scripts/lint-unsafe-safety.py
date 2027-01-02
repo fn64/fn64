@@ -15,18 +15,23 @@ to the operation it justifies; one that has drifted a screen away from its
 block has stopped being a claim about that block. Three lines allows a short
 wrapped comment plus an attribute line, and nothing more.
 
-# Warn mode (current)
+# Per-file baseline ratchet (default)
 
-This lint currently runs in WARN mode: it reports the count and every
-unjustified site, and exits 0. Task 4.7 introduced it against a real backlog
-(measured at introduction: 1,200 sites across the workspace, 200 of them
-already justified), and a lint that fails on day one against a four-figure
-backlog is a lint everyone learns to skip. It runs in CI so the number is
-visible on every build and cannot quietly grow unnoticed.
+In default mode, this lint enforces the per-file baseline in
+`.github/ci/unsafe-safety-baseline.json`:
+  - Any unbaselined file (including every zero-site crate) with `> 0`
+    unjustified `unsafe` sites fails immediately (exit 1).
+  - Any baselined file whose unjustified count exceeds its recorded baseline
+    fails immediately (exit 1).
+  - Dropping a file's count below its baseline passes (exit 0) so parallel
+    cleanups that delete or justify `unsafe` sites never break CI, and prints
+    a notice encouraging `python3 scripts/lint-unsafe-safety.py --write-baseline`
+    to lock in the lower count.
+  - `--write-baseline` writes sorted, deterministic JSON and refuses to raise
+    any per-file count unless `--allow-raise` is passed explicitly.
 
-Pass `--fail` to exit non-zero on any finding; pass `--max <n>` to fail only
-if the count EXCEEDS `n`, which is how this becomes a ratchet before it
-becomes a wall. Task 4.7 Step 3 flips the default once the count reaches zero.
+Pass `--fail` for strict zero tolerance (ignoring the baseline); pass `--max N`
+to fail if the total count exceeds `N` (ignoring the baseline).
 
 # Scope
 
@@ -37,18 +42,24 @@ to, and a path allowlist would go stale the moment a generator's output moved.
 This follows `lint-hot-path-env.py`'s convention of making the rule a property
 of the tree rather than of a registry someone has to remember to update.
 
-Run with `--self-test` to exercise the checker against synthetic sources,
-including a planted unjustified block that must be reported.
+Run with `--self-test` to exercise the checker and per-file ratchet against
+synthetic sources.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import json
 import pathlib
 import re
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+DEFAULT_BASELINE = ROOT / ".github" / "ci" / "unsafe-safety-baseline.json"
+SCHEMA = "fn64.unsafe-safety-baseline.v1"
 
 # How many lines above a site a `// SAFETY:` comment may sit and still count
 # as adjacent to it.
@@ -219,52 +230,31 @@ def check_source(relative: str, source: str) -> list[str]:
     return findings
 
 
-def source_files() -> list[pathlib.Path]:
-    crates = ROOT / "crates"
+def source_files(root: pathlib.Path = ROOT) -> list[pathlib.Path]:
+    crates = root / "crates"
     if not crates.is_dir():
-        raise SystemExit("crates/ does not exist")
+        raise FileNotFoundError(f"crates/ does not exist under {root}")
     return sorted(
         path
         for crate in sorted(crates.iterdir())
-        if crate.is_dir()
+        if crate.is_dir() and (crate / "src").is_dir()
         for path in (crate / "src").rglob("*.rs")
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--self-test",
-        action="store_true",
-        help="check the checker against synthetic sources and exit",
-    )
-    parser.add_argument(
-        "--fail",
-        action="store_true",
-        help="exit non-zero on any unjustified site (task 4.7 Step 3)",
-    )
-    parser.add_argument(
-        "--max",
-        type=int,
-        default=None,
-        metavar="N",
-        help="exit non-zero only if the count exceeds N (ratchet mode)",
-    )
-    parser.add_argument(
-        "--list",
-        action="store_true",
-        help="print every finding (default: print only a per-crate summary)",
-    )
-    args = parser.parse_args(argv)
-    if args.self_test:
-        return self_test()
+def scan_tree(
+    root: pathlib.Path = ROOT,
+) -> tuple[dict[str, list[str]], dict[str, int], int, int]:
+    """Scan all hand-written crate sources under `root`.
 
-    findings: list[str] = []
+    Returns `(findings_by_file, per_crate, checked_count, generated_count)`.
+    """
+    findings_by_file: dict[str, list[str]] = {}
+    per_crate: dict[str, int] = {}
     checked = 0
     generated = 0
-    per_crate: dict[str, int] = {}
-    for path in source_files():
-        relative = str(path.relative_to(ROOT))
+    for path in source_files(root):
+        relative = path.relative_to(root).as_posix()
         source = path.read_text(encoding="utf-8", errors="replace")
         if is_generated(source):
             generated += 1
@@ -272,13 +262,201 @@ def main(argv: list[str] | None = None) -> int:
         checked += 1
         found = check_source(relative, source)
         if found:
-            crate = path.relative_to(ROOT / "crates").parts[0]
+            findings_by_file[relative] = found
+            crate = path.relative_to(root / "crates").parts[0]
             per_crate[crate] = per_crate.get(crate, 0) + len(found)
-        findings.extend(found)
+    return dict(sorted(findings_by_file.items())), per_crate, checked, generated
 
-    if args.list:
+
+def count_by_file(findings_by_file: dict[str, list[str]]) -> dict[str, int]:
+    return dict(
+        sorted((rel, len(items)) for rel, items in findings_by_file.items() if items)
+    )
+
+
+def load_baseline(path: pathlib.Path) -> dict[str, int]:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != SCHEMA
+        or not isinstance(doc.get("counts"), dict)
+    ):
+        raise ValueError(f"{path}: invalid baseline schema (expected {SCHEMA})")
+    out: dict[str, int] = {}
+    for key, value in doc["counts"].items():
+        if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{path}: invalid count entry for {key!r}: {value!r}")
+        if value > 0:
+            out[key] = value
+    return dict(sorted(out.items()))
+
+
+def check_against_baseline(
+    findings_by_file: dict[str, list[str]],
+    baseline: dict[str, int],
+) -> tuple[list[tuple[str, int, int, list[str]]], list[tuple[str, int, int]]]:
+    """Compare per-file findings against `baseline`.
+
+    Returns `(violations, reductions)`:
+      - `violations`: `(relative, allowed, actual, findings)` for every file
+        whose live count exceeds its baseline (including unbaselined files
+        whose implicit baseline is 0).
+      - `reductions`: `(relative, allowed, actual)` for every baselined file
+        whose live count dropped below its baseline.
+    """
+    violations: list[tuple[str, int, int, list[str]]] = []
+    for relative, items in sorted(findings_by_file.items()):
+        allowed = baseline.get(relative, 0)
+        if len(items) > allowed:
+            violations.append((relative, allowed, len(items), items))
+
+    reductions: list[tuple[str, int, int]] = []
+    for relative, allowed in sorted(baseline.items()):
+        actual = len(findings_by_file.get(relative, ()))
+        if actual < allowed:
+            reductions.append((relative, allowed, actual))
+
+    return violations, reductions
+
+
+def write_baseline(
+    path: pathlib.Path,
+    counts: dict[str, int],
+    prior: dict[str, int] | None = None,
+    allow_raise: bool = False,
+    quiet: bool = False,
+) -> int:
+    """Write sorted deterministic baseline JSON, refusing raises unless `allow_raise` is set."""
+    clean_counts = dict(sorted((k, v) for k, v in counts.items() if v > 0))
+    if prior is not None and not allow_raise:
+        raised = [
+            (key, prior.get(key, 0), count)
+            for key, count in clean_counts.items()
+            if count > prior.get(key, 0)
+        ]
+        if raised:
+            if not quiet:
+                for key, old, new in raised[:10]:
+                    print(
+                        f"FAIL: refusing to raise baseline for {key}: {old} -> {new}",
+                        file=sys.stderr,
+                    )
+                if len(raised) > 10:
+                    print(
+                        f"... and {len(raised) - 10} more raised file(s)",
+                        file=sys.stderr,
+                    )
+                print(
+                    "unsafe-safety baseline only shrinks; add `// SAFETY:` comments "
+                    "(or `# Safety` rustdoc on `unsafe fn`) instead of raising the baseline",
+                    file=sys.stderr,
+                )
+            return 1
+
+    doc = {
+        "_doc": (
+            "Per-file baseline ratchet for scripts/lint-unsafe-safety.py: "
+            "`relative_path` -> allowed unjustified `unsafe` site count. "
+            "Unlisted files and zero-site crates have an implicit baseline of 0. "
+            "Counts may only decrease as `// SAFETY:` comments or `# Safety` "
+            "rustdoc sections are added or `unsafe` sites are removed. "
+            "Regenerate after reductions with "
+            "`python3 scripts/lint-unsafe-safety.py --write-baseline`."
+        ),
+        "schema": SCHEMA,
+        "counts": clean_counts,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    if not quiet:
+        print(
+            f"unsafe-safety baseline written: {len(clean_counts)} file(s), "
+            f"{sum(clean_counts.values())} unjustified site(s) -> {path}"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="check the checker and baseline ratchet against synthetic sources and exit",
+    )
+    parser.add_argument(
+        "--root",
+        type=pathlib.Path,
+        default=ROOT,
+        help="repository root to scan",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=pathlib.Path,
+        default=None,
+        help="path to per-file baseline JSON (default: <root>/.github/ci/unsafe-safety-baseline.json)",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="regenerate sorted deterministic baseline JSON (refuses raises unless --allow-raise is set)",
+    )
+    parser.add_argument(
+        "--allow-raise",
+        action="store_true",
+        help="allow --write-baseline to raise per-file counts",
+    )
+    parser.add_argument(
+        "--fail",
+        action="store_true",
+        help="strict zero tolerance: exit non-zero on any unjustified site, ignoring baseline",
+    )
+    parser.add_argument(
+        "--max",
+        type=int,
+        default=None,
+        metavar="N",
+        help="exit non-zero only if the total count exceeds N, ignoring baseline",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print every finding (default: print per-crate summary plus any baseline violations)",
+    )
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+
+    root = args.root.resolve()
+    baseline_path = (
+        args.baseline
+        if args.baseline is not None
+        else (root / ".github" / "ci" / "unsafe-safety-baseline.json")
+    )
+    try:
+        findings_by_file, per_crate, checked, generated = scan_tree(root)
+    except FileNotFoundError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+
+    counts = count_by_file(findings_by_file)
+    findings = [item for items in findings_by_file.values() for item in items]
+
+    if args.list and findings:
         print("\n".join(findings))
-    for crate, count in sorted(per_crate.items(), key=lambda kv: -kv[1]):
+
+    if args.write_baseline:
+        prior: dict[str, int] | None = None
+        if baseline_path.is_file():
+            try:
+                prior = load_baseline(baseline_path)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"FAIL: {exc}", file=sys.stderr)
+                return 2
+        return write_baseline(
+            baseline_path, counts, prior=prior, allow_raise=args.allow_raise
+        )
+
+    for crate, count in sorted(per_crate.items(), key=lambda kv: (-kv[1], kv[0])):
         print(f"  {count:5d}  {crate}")
     print(
         f"unsafe-safety lint: {len(findings)} unsafe site(s) without an adjacent "
@@ -286,26 +464,235 @@ def main(argv: list[str] | None = None) -> int:
         f"({generated} generated sources skipped)"
     )
 
-    if args.fail and findings:
+    if args.fail:
+        if findings:
+            print(
+                f"FAIL: {len(findings)} unjustified unsafe site(s) (--fail)",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    if args.max is not None:
+        if len(findings) > args.max:
+            print(
+                f"FAIL: {len(findings)} unjustified unsafe site(s) exceeds the "
+                f"--max {args.max} ratchet",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    if not baseline_path.is_file():
         print(
-            f"FAIL: {len(findings)} unjustified unsafe site(s)",
+            f"FAIL: baseline not found at {baseline_path}; run "
+            "`python3 scripts/lint-unsafe-safety.py --write-baseline` to initialize",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        baseline = load_baseline(baseline_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+
+    violations, reductions = check_against_baseline(findings_by_file, baseline)
+    if violations:
+        for relative, allowed, actual, items in violations:
+            delta = actual - allowed
+            print(
+                f"{relative}: {actual} unjustified unsafe site(s) exceeds baseline "
+                f"{allowed} (+{delta}) -- add `// SAFETY:` within {SAFETY_WINDOW} lines "
+                "(or `# Safety` rustdoc on `unsafe fn`)",
+                file=sys.stderr,
+            )
+            for item in items:
+                print(f"  {item}", file=sys.stderr)
+        print(
+            f"FAIL: {len(violations)} file(s) exceeded unsafe-safety baseline "
+            f"({len(findings)} total unjustified site(s) across {len(counts)} file(s))",
             file=sys.stderr,
         )
         return 1
-    if args.max is not None and len(findings) > args.max:
+
+    if reductions:
+        baseline_total = sum(baseline.values())
+        dropped = sum(allowed - actual for _, allowed, actual in reductions)
         print(
-            f"FAIL: {len(findings)} unjustified unsafe site(s) exceeds the "
-            f"--max {args.max} ratchet",
-            file=sys.stderr,
+            f"unsafe-safety ratchet notice: {dropped} fewer unjustified site(s) across "
+            f"{len(reductions)} file(s) (baseline {baseline_total} -> current {len(findings)}); "
+            "run `python3 scripts/lint-unsafe-safety.py --write-baseline` to lock in the lower baseline"
         )
-        return 1
-    if not args.fail and args.max is None:
-        print("warn mode: not failing the build (task 4.7 Step 3 flips this)")
+
+    print(
+        f"unsafe-safety lint: ok ({len(findings)} baselined site(s) across {len(counts)} file(s))"
+    )
     return 0
 
 
+def _run_cli_captured(argv: list[str]) -> tuple[int, str, str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+        rc = main(argv)
+    return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _ratchet_self_test() -> int:
+    """Exercise per-file baseline ratchet, --write-baseline, --fail, and --max."""
+    failed = 0
+
+    def check(label: str, cond: bool, detail: str = "") -> None:
+        nonlocal failed
+        if cond:
+            print(f"SELF-TEST ok: {label}")
+        else:
+            failed += 1
+            suffix = f": {detail}" if detail else ""
+            print(f"SELF-TEST FAIL: {label}{suffix}", file=sys.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="fn64-unsafe-ratchet-") as tmp:
+        root = pathlib.Path(tmp)
+        bl_path = root / ".github" / "ci" / "unsafe-safety-baseline.json"
+        file_z = root / "crates" / "fn64-zeta" / "src" / "lib.rs"
+        file_a = root / "crates" / "fn64-alpha" / "src" / "lib.rs"
+        file_clean = root / "crates" / "fn64-clean" / "src" / "lib.rs"
+        for p in (file_z, file_a, file_clean):
+            p.parent.mkdir(parents=True, exist_ok=True)
+
+        file_z.write_text("fn z() {\n    unsafe { g() }\n}\n", encoding="utf-8")
+        file_a.write_text(
+            "fn a() {\n    unsafe { g() }\n    unsafe { h() }\n}\n",
+            encoding="utf-8",
+        )
+        file_clean.write_text("pub fn ok() -> u32 { 7 }\n", encoding="utf-8")
+
+        # 1. Missing baseline fails closed (exit 2).
+        rc, _, err = _run_cli_captured(["--root", str(root)])
+        check("missing baseline fails closed (exit 2)", rc == 2 and "baseline not found" in err, f"rc={rc} err={err!r}")
+
+        # 2. --write-baseline produces sorted deterministic JSON matching exact counts (omitting 0-site files).
+        rc, _, err = _run_cli_captured(["--root", str(root), "--write-baseline"])
+        raw1 = bl_path.read_text(encoding="utf-8") if bl_path.is_file() else ""
+        doc = json.loads(raw1) if raw1 else {}
+        expected_counts = {
+            "crates/fn64-alpha/src/lib.rs": 2,
+            "crates/fn64-zeta/src/lib.rs": 1,
+        }
+        rc_repeat, _, _ = _run_cli_captured(["--root", str(root), "--write-baseline"])
+        raw2 = bl_path.read_text(encoding="utf-8") if bl_path.is_file() else ""
+        check(
+            "--write-baseline produces sorted deterministic JSON matching exact counts",
+            rc == 0
+            and rc_repeat == 0
+            and doc.get("schema") == SCHEMA
+            and doc.get("counts") == expected_counts
+            and list(doc.get("counts", {}).keys()) == sorted(expected_counts.keys())
+            and "crates/fn64-clean/src/lib.rs" not in doc.get("counts", {})
+            and raw1 == raw2
+            and raw1.endswith("\n"),
+            f"rc={rc} err={err!r} doc={doc!r}",
+        )
+
+        # 3. Clean tree matching baseline passes.
+        rc, out, err = _run_cli_captured(["--root", str(root)])
+        check("matching baseline passes", rc == 0 and "unsafe-safety lint: ok" in out, f"rc={rc} out={out!r} err={err!r}")
+
+        # 4. --fail (strict zero) ignores baseline and fails; --max enforces total cap.
+        rc_fail, _, err_fail = _run_cli_captured(["--root", str(root), "--fail"])
+        rc_max_ok, _, _ = _run_cli_captured(["--root", str(root), "--max", "3"])
+        rc_max_bad, _, err_max = _run_cli_captured(["--root", str(root), "--max", "2"])
+        check(
+            "--fail and --max flags stay backwards compatible",
+            rc_fail == 1
+            and "--fail" in err_fail
+            and rc_max_ok == 0
+            and rc_max_bad == 1
+            and "--max 2" in err_max,
+            f"rc_fail={rc_fail} rc_max_ok={rc_max_ok} rc_max_bad={rc_max_bad}",
+        )
+
+        # 5. Planted unjustified unsafe in an unbaselined file FAILS.
+        file_clean.write_text("pub fn bad() { unsafe { g() } }\n", encoding="utf-8")
+        rc, _, err = _run_cli_captured(["--root", str(root)])
+        check(
+            "planted unjustified unsafe in unbaselined file fails",
+            rc == 1 and "crates/fn64-clean/src/lib.rs" in err and "exceeds baseline 0" in err,
+            f"rc={rc} err={err!r}",
+        )
+        # --write-baseline refuses to raise an unbaselined file without --allow-raise.
+        rc_refuse, _, err_refuse = _run_cli_captured(["--root", str(root), "--write-baseline"])
+        check(
+            "--write-baseline refuses new unbaselined site without --allow-raise",
+            rc_refuse == 1 and "refusing to raise baseline" in err_refuse and bl_path.read_text(encoding="utf-8") == raw1,
+            f"rc={rc_refuse} err={err_refuse!r}",
+        )
+        file_clean.write_text("pub fn ok() -> u32 { 7 }\n", encoding="utf-8")
+
+        # 6. Planted extra unjustified unsafe in an already-baselined file (k -> k+1) FAILS.
+        file_a.write_text(
+            "fn a() {\n    unsafe { g() }\n    unsafe { h() }\n    unsafe { k() }\n}\n",
+            encoding="utf-8",
+        )
+        rc, _, err = _run_cli_captured(["--root", str(root)])
+        check(
+            "planted extra unjustified unsafe in baselined file (k -> k+1) fails",
+            rc == 1 and "crates/fn64-alpha/src/lib.rs" in err and "exceeds baseline 2 (+1)" in err,
+            f"rc={rc} err={err!r}",
+        )
+        rc_refuse_k, _, err_refuse_k = _run_cli_captured(["--root", str(root), "--write-baseline"])
+        check(
+            "--write-baseline refuses k -> k+1 without --allow-raise",
+            rc_refuse_k == 1 and "refusing to raise baseline" in err_refuse_k,
+            f"rc={rc_refuse_k} err={err_refuse_k!r}",
+        )
+
+        # 7. Removing an unjustified unsafe (k -> k-1) PASSES and reports ratchet notice.
+        file_a.write_text("fn a() {\n    unsafe { g() }\n}\n", encoding="utf-8")
+        rc, out, err = _run_cli_captured(["--root", str(root)])
+        check(
+            "removing an unjustified unsafe (k -> k-1) passes with ratchet notice",
+            rc == 0 and "ratchet notice" in out and "--write-baseline" in out,
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+
+        # 8. Adding // SAFETY: within 3 lines passes and lowers the file count to 0.
+        file_a.write_text(
+            "fn a() {\n    // SAFETY: g's preconditions hold.\n    #[allow(unused)]\n"
+            "    let _x = 1;\n    unsafe { g() }\n}\n",
+            encoding="utf-8",
+        )
+        rc, out, err = _run_cli_captured(["--root", str(root)])
+        check(
+            "adding // SAFETY: within 3 lines passes",
+            rc == 0 and "ratchet notice" in out,
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+
+        # 9. --write-baseline ratchets down and omits files that reached 0.
+        rc_down, _, err_down = _run_cli_captured(["--root", str(root), "--write-baseline"])
+        ratcheted = load_baseline(bl_path)
+        check(
+            "--write-baseline ratchets down and omits zero-site files",
+            rc_down == 0 and ratcheted == {"crates/fn64-zeta/src/lib.rs": 1},
+            f"rc={rc_down} err={err_down!r} ratcheted={ratcheted!r}",
+        )
+
+        # 10. Once ratcheted to 0, reintroducing an unjustified site in that file fails.
+        file_a.write_text("fn a() {\n    unsafe { g() }\n}\n", encoding="utf-8")
+        rc_reintro, _, err_reintro = _run_cli_captured(["--root", str(root)])
+        check(
+            "reintroducing unjustified unsafe after ratcheting to 0 fails",
+            rc_reintro == 1 and "crates/fn64-alpha/src/lib.rs" in err_reintro,
+            f"rc={rc_reintro} err={err_reintro!r}",
+        )
+
+    return failed
+
+
 def self_test() -> int:
-    """Exercise the checker, including a planted unjustified block."""
+    """Exercise the checker, including planted unjustified blocks and per-file ratchet."""
     cases: list[tuple[str, str, int]] = [
         (
             "a file with no unsafe passes",
@@ -443,10 +830,12 @@ def self_test() -> int:
         else:
             print(f"SELF-TEST ok: {label}")
 
+    failed += _ratchet_self_test()
+
     if failed:
         print(f"{failed} self-test case(s) failed", file=sys.stderr)
         return 1
-    print(f"unsafe-safety lint self-test: {len(cases)} cases passed")
+    print(f"unsafe-safety lint self-test: {len(cases)} source cases + ratchet suite passed")
     return 0
 
 

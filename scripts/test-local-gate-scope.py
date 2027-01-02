@@ -264,6 +264,9 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertIn("python3 scripts/lint-per-rom.py", ran_light_cmds)
         self.assertIn("python3 scripts/lint-clean-room-names.py", ran_light_cmds)
         self.assertIn("python3 scripts/knob-registry.py", ran_light_cmds)
+        self.assertIn("python3 scripts/lint-unsafe-safety.py --self-test", ran_light_cmds)
+        self.assertIn("python3 scripts/lint-unsafe-safety.py", ran_light_cmds)
+        self.assertIn("python3 scripts/check-sanitizers.py --self-test", ran_light_cmds)
         self.assertIn("cargo build --workspace --all-targets", ran_lane_cmds)
 
         # Tool workspace check scoped strictly to crates/fn64-shell/play/Cargo.toml (not tools/stage-d etc.)

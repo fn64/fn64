@@ -216,15 +216,19 @@ jobs:
       - run: python3 scripts/lint-abi-boundary.py --self-test
       # local-gate: light
       - run: python3 scripts/lint-abi-boundary.py
-      # Task 4.7. Same "check the checker first" reason as above, and for the
-      # same reason it matters more here: this one runs in WARN mode against a
-      # four-figure backlog, so a checker that silently stopped matching would
-      # report a falling count as progress. It exits 0 today; Step 3 flips it
-      # to `--fail` once the count reaches zero.
+      # Every hand-written `unsafe {` / `unsafe fn` needs an adjacent SAFETY
+      # justification or must stay at or below its per-file ratchet in
+      # .github/ci/unsafe-safety-baseline.json (unlisted files and zero-site
+      # crates have a baseline of 0). Self-test runs first so a broken checker
+      # cannot report clean.
       # local-gate: light
       - run: python3 scripts/lint-unsafe-safety.py --self-test
       # local-gate: light
       - run: python3 scripts/lint-unsafe-safety.py
+      # Focused Miri/TSan/ASan runner self-test (live nightly sanitizer suites
+      # run in scheduled-main.yml so push-time CI stays fast).
+      # local-gate: light
+      - run: python3 scripts/check-sanitizers.py --self-test
       # crates/fn64-shell/rs is a standalone workspace, so NOTHING else in CI
       # builds it: a dependency added to crates/fn64-shell/Cargo.toml alone is
       # invisible until someone runs scripts/play-wm2000.sh. That is exactly

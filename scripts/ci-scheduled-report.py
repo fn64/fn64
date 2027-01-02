@@ -2,11 +2,12 @@
 """File or update one issue when the scheduled main CI has a real failure.
 
 Run by the `report` job of .github/workflows/scheduled-main.yml. It reads this run's jobs
-(the called ci.yml and portable-tests.yml jobs appear in the caller's run) and treats a job
-as a real failure when it failed and its name does not contain `known-failing`: those lanes
-are expected red and each is tied to its own issue (docs/CI.md). A real failure opens the issue
-"Scheduled CI failed on main", or comments on the open one; a clean run changes nothing and
-never closes an issue (a person closes it once the cause is fixed).
+(the called ci.yml and portable-tests.yml jobs plus direct jobs such as `sanitizers` appear
+in the caller's run) and treats a job as a real failure when it failed and its name does not
+contain `known-failing`: those lanes are expected red and each is tied to its own issue
+(docs/CI.md). A real failure opens the issue "Scheduled CI failed on main", or comments on
+the open one; a clean run changes nothing and never closes an issue (a person closes it once
+the cause is fixed).
 
     ci-scheduled-report.py [--self-test]
 
@@ -72,13 +73,18 @@ def self_test() -> int:
         {"name": "ci / clippy (workspace, -D warnings)", "conclusion": "failure"},
         {"name": "ci / desktop build & test (macos-latest)", "conclusion": "cancelled"},
         {"name": "portable / portable abi 1/1 (ubuntu-latest)", "conclusion": "timed_out"},
+        {"name": "sanitizers (Miri / TSan / ASan)", "conclusion": "failure"},
         {"name": "ci / doc-drift lint", "conclusion": None},
     ]
     names = [j["name"] for j in real_failures(jobs)]
-    assert names == ["ci / clippy (workspace, -D warnings)", "portable / portable abi 1/1 (ubuntu-latest)"], names
-    assert real_failures([jobs[0], jobs[1]]) == []
+    assert names == [
+        "ci / clippy (workspace, -D warnings)",
+        "portable / portable abi 1/1 (ubuntu-latest)",
+        "sanitizers (Miri / TSan / ASan)",
+    ], names
+    assert real_failures([jobs[0], jobs[1], {"name": "sanitizers (Miri / TSan / ASan)", "conclusion": "success"}]) == []
     text = body("https://example.invalid/run", "a" * 40, real_failures(jobs))
-    assert "clippy" in text and "known-failing" not in text.split("Run:")[1]
+    assert "clippy" in text and "sanitizers (Miri / TSan / ASan)" in text and "known-failing" not in text.split("Run:")[1]
     print("self-test: ok")
     return 0
 

@@ -18,7 +18,7 @@ for CI-recovery commits). Read the full summary with `scripts/ci-main-status.sh`
 | `release-windows.yml` | Windows x64, manual dispatch only | native write tracking, picker and replay tests, release link and audited unsigned preview zip |
 | `release-preview.yml` | macOS arm64, Windows x64, Linux x64, manual dispatch only | builds, audits and attaches unsigned 3-platform preview archives and `SHA256SUMS.txt` to a GitHub Release (draft prerelease by default) |
 | `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
-| `scheduled-main.yml` | same as the two rows above | `ci.yml` and `portable-tests.yml` on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
+| `scheduled-main.yml` | same as the two rows above | `ci.yml`, `portable-tests.yml`, and Linux `sanitizers` (`scripts/check-sanitizers.py`: Miri, TSan, ASan) on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
 
@@ -31,10 +31,13 @@ in the target directory. Mixing feature sets there can select a stale library.
 
 Every push cancels the in-progress `ci.yml` run, so during a landing burst no run on main reaches its
 nextest and macOS jobs. `scheduled-main.yml` calls `ci.yml` and `portable-tests.yml` (both have a
-`workflow_call` trigger) on main's HEAD at minute 17 of every third hour. Its concurrency group
+`workflow_call` trigger) and runs the Linux `sanitizers` job (`scripts/check-sanitizers.py`: `--self-test`,
+`--list`, and live `miri`, `tsan`, and `asan` suites on nightly with `rust-src` and `miri`) on main's HEAD
+at minute 17 of every third hour. Its concurrency group
 (`scheduled-main`, and `ci-schedule-...` inside the called workflows) is separate from the push groups and
-never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push, with no
-Windows builds on GitHub. The `report` job runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
+never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push, plus
+the scheduled sanitizer job, with no Windows builds on GitHub. The `report` job waits on `[ci, portable, sanitizers]`
+and runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
 contain `known-failing` opens the issue "Scheduled CI failed on main", or comments on the open one. A clean
 run never closes it. `scripts/ci-main-status.sh` lists the workflow with the others, with the tracked lanes apart.
 `desktop-platforms` is skipped on GitHub unless a `workflow_call` caller passes `run_macos: true` (while no
@@ -57,12 +60,25 @@ its reasoning are in `docs/CLEAN-ROOM.md#generic-behavior-only`.
 
 ## Guest-reachable panics (guest-panic lint)
 
-`ci.yml`'s `doc-drift lint` job and the local gate run `scripts/test-lint-guest-panics.py` and
+`ci.yml`'s `scripts` job and the local gate run `scripts/test-lint-guest-panics.py` and
 `scripts/lint-guest-panics.py`. The lint counts non-test `panic!`, `unwrap`/`expect` and `assert`
 sites in the hardware/device paths listed in its docstring. A site needs a `// host-invariant:`
 reason or a matching per-symbol count in `.github/ci/guest-panics-baseline.json`. Counts only
 shrink: `--write-baseline` lowers them, and raising one needs `--allow-raise` plus a reason in the
 commit message.
+
+## Unjustified unsafe sites (unsafe-safety lint)
+
+`ci.yml`'s `scripts` job and the local gate run `scripts/lint-unsafe-safety.py --self-test`,
+`scripts/lint-unsafe-safety.py`, and `scripts/check-sanitizers.py --self-test` in the light step
+stream. Every `unsafe {` block or `unsafe fn` in hand-written `crates/*/src` sources needs an
+adjacent `// SAFETY:` comment within three preceding lines (or a `# Safety` rustdoc section on
+`unsafe fn`), or must stay at or below its per-file count in `.github/ci/unsafe-safety-baseline.json`.
+Unlisted files and zero-site crates have an implicit baseline of 0 and fail immediately on any new
+unjustified site. Lowering a file's count passes CI and prints a notice encouraging `--write-baseline`
+to lock in the lower count; `--write-baseline` refuses to raise any file's count unless `--allow-raise`
+is passed. Live Miri, TSan, and ASan suites run on Linux in `scheduled-main.yml` rather than push-time
+`ci.yml`.
 
 ## No retail titles (title lint)
 
