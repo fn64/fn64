@@ -65,8 +65,10 @@ class ShellCoverageTests(unittest.TestCase):
 
     def test_missing_or_different_coverage_runs_standalone_and_propagates_failure(self):
         changed = {"fn64-shell": {**self.standalone["fn64-shell"], "cpu": {"default,dev-interpreter"}}}
+        default_profile_group = ["nextest", "run", "-p", "fn64-shell", "-p", "fn64-session"]
         for completed, graphs, test_ids in (
             ([], [], []),
+            ([default_profile_group], [], []),
             ([self.group + ["-E", "test(one)"]], [], []),
             ([self.group + ["--partition", "hash:1/2"]], [], []),
             ([self.group + ["--test", "integration"]], [], []),
@@ -88,13 +90,21 @@ class ShellCoverageTests(unittest.TestCase):
                     mock.patch.object(lanes_mod, "record_timing"), mock.patch.object(subprocess, "run") as run:
                 run.return_value.returncode = 17
                 self.assertEqual(lanes_mod.finish_shell(completed), 17)
-                run.assert_called_once_with(["cargo", "nextest", "run", "-p", "fn64-shell"], cwd=ROOT)
+                run.assert_called_once_with(["cargo", "nextest", "run", "--profile", "ci", "-p", "fn64-shell"], cwd=ROOT)
+
+        # Also prove the reverse direction: `--profile ci` CANNOT discharge a `default`-profile target.
+        with mock.patch.object(lanes_mod, "feature_sets") as fs, \
+                mock.patch.object(lanes_mod, "listed_test_ids") as li:
+            self.assertFalse(lanes_mod.equivalent_coverage(["nextest", "run", "-p", "fn64-shell"], [self.group]))
+            fs.assert_not_called()
+            li.assert_not_called()
 
     def test_local_gate_wires_cover_shell_and_exact_duplicate_suppression(self):
         gate_text = LOCAL_GATE.read_text(encoding="utf-8")
         self.assertIn("--cover-shell", gate_text)
         self.assertIn("--completed-file", gate_text)
         self.assertIn('"$cmd" == "cargo nextest run -p fn64-shell"', gate_text)
+        self.assertIn('cmd="cargo nextest run --profile ci -p fn64-ui"', gate_text)
 
         ui_graph = {"fn64-ui": {"fn64-ui": {"default"}}}
         ui_ids = frozenset({("fn64-ui::fn64-ui", "test_keys")})
@@ -113,7 +123,11 @@ class ShellCoverageTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory(prefix="fn64-cover-shell-") as td:
             completed_file = Path(td) / "completed.jsonl"
-            completed_file.write_text(json.dumps(["nextest", "run", "-p", "fn64-ui"]) + "\n", encoding="utf-8")
+            # Matching `--profile ci` completed UI run discharges shell-ui's `--profile ci` UI run.
+            completed_file.write_text(
+                json.dumps(["nextest", "run", "--profile", "ci", "-p", "fn64-ui"]) + "\n",
+                encoding="utf-8",
+            )
             ran_cmds: list[list[str]] = []
 
             def fake_run(cmd, **kwargs):
@@ -143,8 +157,6 @@ class ShellCoverageTests(unittest.TestCase):
                     completed_file=str(completed_file),
                 )
             self.assertEqual(code, 0)
-            # Duplicate `-p fn64-ui` suppressed; `--no-default-features` STILL runs;
-            # group `-p fn64-shell -p fn64-session` runs; standalone `-p fn64-shell` suppressed!
             self.assertEqual(
                 ran_cmds,
                 [
@@ -153,9 +165,29 @@ class ShellCoverageTests(unittest.TestCase):
                 ],
             )
 
+            # Negative control: a `default`-profile UI run MUST NOT discharge `--profile ci -p fn64-ui`!
+            completed_file.write_text(
+                json.dumps(["nextest", "run", "-p", "fn64-ui"]) + "\n",
+                encoding="utf-8",
+            )
+            ran_cmds.clear()
+            with mock.patch.object(lanes_mod, "feature_sets", side_effect=fake_features), \
+                    mock.patch.object(lanes_mod, "listed_test_ids", side_effect=fake_ids), \
+                    mock.patch.object(lanes_mod, "record_timing"), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run):
+                code2 = lanes_mod.run_local(
+                    lanes_data,
+                    fast=False,
+                    cover_shell=True,
+                    completed_file=str(completed_file),
+                )
+            self.assertEqual(code2, 0)
+            self.assertIn(["cargo", "nextest", "run", "--profile", "ci", "-p", "fn64-ui"], ran_cmds)
+
     def test_cross_package_source_consumers_zero_omissions(self):
-        """FN64-623: Every cross-package #[path = "..."] / include!("...") consumer in the
-        workspace is seeded in pipeline-affected.py (0 omitted across all 23 sites)."""
+        """FN64-623: Every cross-package #[path] / include! / include_str! / include_bytes!
+        consumer in the workspace is seeded in pipeline-affected.py (0 omitted across all sites),
+        plus syntax-aware fixtures covering raw strings, block comments, inline mods, and fail-closed."""
         meta = json.loads(
             subprocess.check_output(
                 ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -192,28 +224,19 @@ class ShellCoverageTests(unittest.TestCase):
         )
         self.assertNotIn("fn64-render-rt64", leaf_pl["crates"])
 
-        # Exhaustive repo-wide sweep across all tracked .rs files.
+        # Exhaustive repo-wide sweep across all tracked .rs files (all 4 constructs).
         tracked_rs = subprocess.check_output(["git", "ls-files", "*.rs"], cwd=ROOT, text=True).splitlines()
-        rs_include_re = pa_mod.re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include!\s*\(\s*"([^"]+)"\s*\)', pa_mod.re.MULTILINE)
         sites = []
         for src_rel in tracked_rs:
             src_owner = pa_mod._owner_crate(src_rel, crate_dirs)
             if not src_owner:
                 continue
-            cleaned = "\n".join(
-                "" if line.lstrip().startswith("//") else line
-                for line in (ROOT / src_rel).read_text(encoding="utf-8", errors="replace").splitlines()
-            )
-            src_dir = pa_mod.posixpath.dirname(src_rel)
-            for m in rs_include_re.finditer(cleaned):
-                rel = m.group(1) or m.group(2)
-                tgt_rel = pa_mod.posixpath.normpath(pa_mod.posixpath.join(src_dir, rel))
-                if tgt_rel.startswith(".."):
-                    continue
+            src_text = (ROOT / src_rel).read_text(encoding="utf-8", errors="replace")
+            for tgt_rel in sorted(pa_mod._scan_rust_includes(src_text, src_rel, crate_dirs)):
                 tgt_owner = pa_mod._owner_crate(tgt_rel, crate_dirs)
                 if tgt_owner and tgt_owner != src_owner:
                     sites.append((src_rel, src_owner, tgt_rel, tgt_owner))
-        self.assertGreaterEqual(len(sites), 23)
+        self.assertGreaterEqual(len(sites), 29)
         for src_rel, src_owner, tgt_rel, tgt_owner in sites:
             pl = pa_mod.make_plan(
                 [tgt_rel], rules, crate_dirs, deps,
@@ -221,6 +244,48 @@ class ShellCoverageTests(unittest.TestCase):
             )
             self.assertIn(tgt_owner, pl["crates"], (src_rel, tgt_rel, pl))
             self.assertIn(src_owner, pl["crates"], (src_rel, tgt_rel, pl))
+
+        # Independent temporary git-repo fixtures covering raw strings, block comments,
+        # inline-mod #[path] resolution, and fail-closed unresolved dynamic includes!
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        fixture_cases = (
+            ("raw_include_bytes", 'const B: &[u8] = include_bytes!(r"../../b/src/x.rs");\n'),
+            ("comment_include_str", 'const S: &str = include_str!(/* comment */ "../../b/src/x.rs");\n'),
+            ("raw_path_attr", '#[path = r#"../../b/src/x.rs"#]\nmod x;\n'),
+            ("inline_mod_path", 'mod sub {\n    #[path = "../../../b/src/x.rs"]\n    mod x;\n}\n'),
+        )
+        for label, code_body in fixture_cases:
+            with self.subTest(syntax_fixture=label), tempfile.TemporaryDirectory(prefix=f"fn64-inc-{label}-") as td:
+                repo = Path(td)
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
+                (repo / "crates" / "a" / "src").mkdir(parents=True)
+                (repo / "crates" / "b" / "src").mkdir(parents=True)
+                (repo / "crates" / "a" / "src" / "lib.rs").write_text(code_body, encoding="utf-8")
+                (repo / "crates" / "b" / "src" / "x.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+                fdirs = {"crates/a": "a", "crates/b": "b"}
+                found = pa_mod.cross_package_source_consumers(fdirs, root=repo)
+                self.assertEqual(found.get("crates/b/src/x.rs"), {"a"}, (label, found))
+
+        # Unresolved dynamic include MUST fail closed (raise RuntimeError -> full mode).
+        with tempfile.TemporaryDirectory(prefix="fn64-inc-dyn-") as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
+            (repo / "crates" / "a" / "src").mkdir(parents=True)
+            (repo / "crates" / "a" / "src" / "lib.rs").write_text("include!(some_macro!());\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+            with self.assertRaises(RuntimeError):
+                pa_mod.cross_package_source_consumers({"crates/a": "a"}, root=repo)
 
     def test_workspace_filter_requires_active_unfiltered_linux_lane(self):
         command = {"args": ["nextest", "run", "-p", "fn64-shell"]}

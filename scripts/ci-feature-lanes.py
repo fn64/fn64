@@ -457,8 +457,8 @@ def listed_test_ids(argv: list[str], package: str) -> frozenset[tuple[str, str]]
 
 def equivalent_coverage(target_argv: list[str], completed: list[list[str]]) -> bool:
     """True iff an already-completed unfiltered nextest run proved identical coverage
-    for every root package in `target_argv`: same target, Cargo profile, build flags,
-    resolved package+dependency feature graph, AND identical non-empty test IDs."""
+    for every root package in `target_argv`: same nextest profile, target, Cargo profile,
+    build flags, resolved package+dependency feature graph, AND identical non-empty test IDs."""
     target_sig = parse_nextest_signature(target_argv)
     if target_sig is None:
         return False
@@ -472,7 +472,8 @@ def equivalent_coverage(target_argv: list[str], completed: list[list[str]]) -> b
         if not target_sig.roots.issubset(cand_sig.roots):
             continue
         if (
-            cand_sig.target != target_sig.target
+            cand_sig.nextest_profile != target_sig.nextest_profile
+            or cand_sig.target != target_sig.target
             or cand_sig.cargo_profile != target_sig.cargo_profile
             or cand_sig.build_flags != target_sig.build_flags
         ):
@@ -541,9 +542,12 @@ def covers(original: dict[str, set[str]], group: dict[str, set[str]]) -> bool:
     return bool(original) and all(group.get(pkg) == features for pkg, features in original.items())
 
 
-def finish_shell(completed: list[list[str]]) -> int:
+def finish_shell(completed: list[list[str]], nextest_profile: str = "ci") -> int:
     target = "fn64-shell"
-    target_argv = ["nextest", "run", "-p", target]
+    if nextest_profile == "default":
+        target_argv = ["nextest", "run", "-p", target]
+    else:
+        target_argv = ["nextest", "run", "--profile", nextest_profile, "-p", target]
     if equivalent_coverage(target_argv, completed):
         print("== standalone shell covered by successful unfiltered lane with identical features, build flags, target, profile, and test IDs")
         return 0

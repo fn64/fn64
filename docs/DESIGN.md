@@ -71,30 +71,39 @@ dependencies; leaf crates `fn64-runtime`, `fn64-render-ir`, `fn64-cpu-runtime`,
 
 ```
 fn64-shell               ──> fn64-abi, fn64-app, fn64-audio, fn64-boot-harness, fn64-extension-host*,
-                             fn64-net, fn64-render, fn64-render-reference, fn64-render-rt64*,
+                             fn64-net, fn64-render, fn64-render-reference, fn64-render-rt64,
                              fn64-render-wgpu, fn64-rom-intake, fn64-runtime, fn64-save-format*,
                              fn64-session*, fn64-timing-trace, fn64-ui
 fn64-session             ──> fn64-abi, fn64-audio, fn64-cpu-runtime, fn64-discover-core, fn64-render,
                              fn64-render-wgpu, fn64-runtime
 fn64-boot-harness        ──> fn64-abi, fn64-audio, fn64-cpu-runtime*, fn64-runtime, fn64-title
 fn64-release-harness     ──> fn64-abi, fn64-audio, fn64-boot-harness, fn64-cpu-runtime*, fn64-runtime
+fn64-title               ──> fn64-runtime
+fn64-rom-intake          ──> fn64-title
 fn64-abi                 ──> fn64-audio, fn64-cpu-runtime*, fn64-render, fn64-runtime
-fn64-render-wgpu         ──> fn64-render, fn64-render-ir, fn64-runtime
+fn64-audio               ──> fn64-runtime
 fn64-render-reference    ──> fn64-render, fn64-runtime
 fn64-render-rt64         ──> fn64-render, fn64-runtime
+fn64-render-wgpu         ──> fn64-render, fn64-render-ir, fn64-runtime
+fn64-render              ──> fn64-render-ir, fn64-runtime
 fn64-rt64-characterization ─> fn64-render-ir, fn64-render-wgpu  (one-way leaf; nothing depends on it)
 fn64-render-conformance  ──> fn64-render*, fn64-render-ir, fn64-render-reference*,
                              fn64-render-rt64*, fn64-render-wgpu*, fn64-runtime*
 fn64-certification       ──> fn64-release-harness, fn64-render, fn64-render-rt64, fn64-runtime
-fn64-discover-core       ──> fn64-abi, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
-                             fn64-release-harness*, fn64-timing-trace
 fn64-discover            ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen, fn64-discover-core,
                              fn64-release-harness*, fn64-runtime
+fn64-discover-core       ──> fn64-abi, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
+                             fn64-release-harness*, fn64-timing-trace
 fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
+fn64-timing-trace        ──> fn64-runtime
 fn64-inspect             ──> fn64-render-ir, fn64-runtime
 fn64-net                 ──> fn64-relay-local, fn64-runtime
-fn64-rom-intake          ──> fn64-title ──> fn64-runtime
+fn64-relay-local         ──> fn64-runtime
 ```
+
+Deterministic boot capture calls the ABI’s SI command executor directly so that
+the runtime and discovery answer the same PIF frames. This requires the base
+`fn64-abi` dependency. Dynamic host bindings remain feature-gated.
 
 ### Runtime, presentation, and inspection boundaries
 

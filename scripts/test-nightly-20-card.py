@@ -1019,8 +1019,8 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(rc_ctrl, 0, res_ctrl["alerts"])
         g1 = res_ctrl["games"]["panel_game_01"]
         self.assertEqual(g1["metrics_schema"], N20.APM.METRICS_SCHEMA)
-        self.assertEqual(g1["hd_per_field"], round(292 / 300, 6))
-        self.assertEqual(g1["hd_per_submission"], round(292 / 300, 6))
+        self.assertEqual(g1["hd_per_field"], 292 / 300)
+        self.assertEqual(g1["hd_per_submission"], 292 / 300)
         self.assertEqual(g1["submission_coverage"], 1.0)
         self.assertEqual(g1["effective_cpu_lane"], "native")
         self.assertTrue(g1["emulation_within_16_67ms"])
@@ -1197,6 +1197,90 @@ class Nightly20CardTests(unittest.TestCase):
         pal_kinds = {a["kind"] for a in res_pal_slow["alerts"] if a["scene_id"] == "panel_game_02"}
         self.assertIn("worst_second_fps_below_target", pal_kinds)
         self.assertIn("worst_second_fps_drop", pal_kinds)
+
+        # R2-B1: Unrounded boundary checks (59.496 fps, 49.496 fps, 16.6704 ms MUST FAIL and block baseline).
+        for label, target_scenes, mut, expected_kind in (
+            (
+                "unrounded_59_496_60hz",
+                self.scenes,
+                {"wall_ms": {"p50": 16.67, "p95": 17.0, "max": 18.0, "worst_second_fps": 59.496}},
+                "worst_second_fps_below_target",
+            ),
+            (
+                "unrounded_16_6704_60hz",
+                self.scenes,
+                {"emulation_ms": {"p50": 10.0, "p95": 16.6704, "max": 18.0, "mean": 11.0}},
+                "emulation_budget_exceeded",
+            ),
+        ):
+            with self.subTest(edge=label):
+                edge_state = self.root / f"edge-{label}"
+                rc_edge, res_edge = N20.evaluate_panel(
+                    scenes=target_scenes,
+                    state_dir=edge_state,
+                    baseline_path=edge_state / "baseline.json",
+                    thresholds=self.thresholds,
+                    summary_path=self.write_summary(overrides_by_scene={"panel_game_01": mut}),
+                    expected_count=len(target_scenes),
+                    expected_engine_sha=self.engine_sha,
+                    write_baseline_mode=True,
+                    run_id=label,
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc_edge, 1)
+                self.assertFalse((edge_state / "baseline.json").exists())
+                self.assertIn(expected_kind, {a["kind"] for a in res_edge["alerts"] if a["scene_id"] == "panel_game_01"})
+
+        # R2-B2: Weakening AlertThresholds overrides MUST NOT disable unconditional regional floors.
+        weak_thr = N20.AlertThresholds(
+            min_worst_second_fps=25.0,
+            max_emulation_p95_ms=30.0,
+            min_submission_coverage=0.1,
+        )
+        rc_weak, res_weak = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=weak_thr,
+            summary_path=self.write_summary(
+                overrides_by_scene={
+                    "panel_game_02": {
+                        "wall_ms": {"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9},
+                        "emulation_ms": {"p50": 18.0, "p95": 22.0, "max": 24.0, "mean": 19.0},
+                        "submitted_presents": 75,
+                        "unique_presents": 75,
+                        "hd_fields": 73,
+                        "ws_fields": 73,
+                    }
+                }
+            ),
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="weak-thresholds-blocked",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_weak, 1)
+        wk_kinds = {a["kind"] for a in res_weak["alerts"] if a["scene_id"] == "panel_game_02"}
+        self.assertTrue(
+            {"worst_second_fps_below_target", "emulation_budget_exceeded", "submission_coverage_low"}.issubset(wk_kinds),
+            wk_kinds,
+        )
+
+        # R2-B4: Malformed nightly baselines (missing worst_second_fps, bool native_instructions,
+        # wrong metrics_version) MUST be rejected by load_baseline.
+        clean_base = json.loads(self.baseline_path.read_text(encoding="utf-8"))
+        for bad_lbl, mut_fn in (
+            ("missing_worst_fps", lambda g: g.pop("wall_ms_worst_second_fps", None)),
+            ("bool_native_ins", lambda g: g.update(native_instructions=False, play_native_instructions=0)),
+            ("wrong_metrics_version", lambda g: g.update(metrics_version=99)),
+        ):
+            with self.subTest(bad_baseline=bad_lbl):
+                corrupted = json.loads(json.dumps(clean_base))
+                mut_fn(corrupted["games"]["panel_game_01"])
+                bp = self.root / f"corrupt-{bad_lbl}.json"
+                bp.write_text(json.dumps(corrupted), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    N20.load_baseline(bp)
 
     def test_no_private_literals(self):
         forbidden = re.compile(

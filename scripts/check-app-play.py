@@ -447,6 +447,13 @@ def _load_flagship_panel(
                     f"{actual_rom_sha} != panel key {rom_sha}"
                 )
         script_sha = compute_file_sha256(script_path) if script_path.is_file() else None
+        target_hz_raw = item.get("target_hz")
+        if target_hz_raw is not None:
+            target_hz: int | None = APM.resolve_target_hz({"target_hz": target_hz_raw})
+        elif "tv_standard" in item and item["tv_standard"] is not None:
+            target_hz = APM.resolve_target_hz({"tv_standard": item["tv_standard"]})
+        else:
+            target_hz = None
 
         base_scene = SceneSpec(
             scene_id=rom_sha,
@@ -463,6 +470,7 @@ def _load_flagship_panel(
             min_unique_presents=1,
             expected_rom_sha256=rom_sha,
             expected_script_sha256=script_sha,
+            target_hz=target_hz,
             extra_args=("--hd-textures", "false"),
         )
         scenes.append(base_scene)
@@ -489,6 +497,7 @@ def _load_flagship_panel(
                     min_unique_presents=1,
                     expected_rom_sha256=rom_sha,
                     expected_script_sha256=script_sha,
+                    target_hz=target_hz,
                     extra_args=("--hd-texture-pack", str(pack_path)),
                 )
             )
@@ -1236,16 +1245,48 @@ def compare_against_baseline(
     elif actual.get("emulation_cpu_ms") is None:
         failures.append("actual report missing emulation_cpu_ms")
 
-    # Enforce absolute product gates alongside baseline comparison (avoid duplicating active audio).
+    # Bind regional target_hz strictly against baseline.
+    base_hz = baseline.get("target_hz")
+    if type(base_hz) is not int or base_hz not in APM.REGIONAL_TARGETS:
+        failures.append("baseline missing valid target_hz (regenerate baseline)")
+    elif actual_metrics["target_hz"] != base_hz:
+        failures.append(
+            f"baseline target_hz mismatch: report has {actual_metrics['target_hz']}Hz, "
+            f"baseline has {base_hz}Hz"
+        )
+
+    # Always enforce unconditional absolute product gates alongside baseline comparison
+    # (including active audio ceiling even if a baseline had non-zero underruns).
+    abs_kinds_emitted: set[str] = set()
     for finding in abs_findings:
-        if finding.kind != "active_audio_underrun":
+        abs_kinds_emitted.add(finding.kind)
+        if finding.kind == "active_audio_underrun":
+            failures.append(
+                f"{finding.message} "
+                f"(audio_underrun_slots={actual['audio_underrun_slots']}, "
+                f"audio_idle_silence_ms={actual['audio_idle_silence_ms']})"
+            )
+        else:
             failures.append(finding.message)
 
-    try:
-        base_metrics = APM.compute_metrics(baseline, target_hz=target_hz, thresholds=metric_thresholds)
-    except (ValueError, KeyError, TypeError) as exc:
-        failures.append(f"malformed baseline metrics: {exc}")
+    base_validation_errors = APM.validate_metrics_input(
+        baseline, is_baseline=True, require_mean=True
+    )
+    if base_validation_errors:
+        for err in base_validation_errors:
+            failures.append(f"malformed baseline: {err}")
         base_metrics = None
+    else:
+        try:
+            base_metrics = APM.compute_metrics(
+                baseline,
+                target_hz=base_hz,
+                thresholds=metric_thresholds,
+                is_baseline=True,
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            failures.append(f"malformed baseline metrics: {exc}")
+            base_metrics = None
 
     if base_metrics is not None:
         rel_findings = APM.evaluate_relative_gates(
@@ -1294,8 +1335,10 @@ def extract_baseline_entry(
     report: Mapping[str, Any],
     *,
     target_hz: int | None = None,
+    thresholds: Thresholds | None = None,
 ) -> dict[str, Any]:
-    metrics = APM.compute_metrics(report, target_hz=target_hz)
+    metric_thresholds = thresholds.to_metric_thresholds() if thresholds is not None else None
+    metrics = APM.compute_metrics(report, target_hz=target_hz, thresholds=metric_thresholds)
     return {
         "metrics_schema": metrics["metrics_schema"],
         "metrics_version": metrics["metrics_version"],
@@ -1598,6 +1641,23 @@ def run_suite(
                             )
                         )
 
+            scene_metrics: dict[str, Any] | None = None
+            if report_loaded and isinstance(report_obj, dict) and not scene_failures:
+                scene_metrics = APM.compute_metrics(
+                    report_obj,
+                    target_hz=scene.target_hz,
+                    thresholds=scene_thresholds.to_metric_thresholds(),
+                )
+            elif report_loaded and isinstance(report_obj, dict):
+                try:
+                    scene_metrics = APM.compute_metrics(
+                        report_obj,
+                        target_hz=scene.target_hz,
+                        thresholds=scene_thresholds.to_metric_thresholds(),
+                    )
+                except (ValueError, KeyError, TypeError):
+                    scene_metrics = None
+
             for f in scene_failures:
                 all_failures.append(f"{scene.scene_id}: {f}")
 
@@ -1608,6 +1668,7 @@ def run_suite(
                     "elapsed_secs": elapsed,
                     "report_path": str(report_path) if reports_dir is not None else None,
                     "report": report_obj if isinstance(report_obj, dict) else None,
+                    "metrics": scene_metrics,
                     "failures": scene_failures,
                 }
             )
@@ -1628,16 +1689,32 @@ def run_suite(
     return (not all_failures), summary
 
 
-def write_baseline_file(path: Path, raw_reports: Mapping[str, Mapping[str, Any]]) -> None:
+def write_baseline_file(
+    path: Path,
+    raw_reports: Mapping[str, Mapping[str, Any]],
+    *,
+    scenes: Sequence[SceneSpec] | None = None,
+    thresholds: Thresholds | None = None,
+) -> None:
     if not raw_reports:
         raise ValueError("cannot write empty baseline")
+    scenes_by_id = {s.scene_id: s for s in (scenes or ())}
     first = next(iter(raw_reports.values()))
+    base_thresholds = thresholds or Thresholds()
+    baseline_scenes: dict[str, dict[str, Any]] = {}
+    for sid, rep in sorted(raw_reports.items()):
+        scene = scenes_by_id.get(sid)
+        scene_hz = scene.target_hz if scene is not None else None
+        scene_thr = base_thresholds.with_overrides(scene.thresholds) if scene is not None else base_thresholds
+        baseline_scenes[sid] = extract_baseline_entry(
+            rep, target_hz=scene_hz, thresholds=scene_thr
+        )
     payload = {
         "schema": BASELINE_SCHEMA_V1,
         "platform": first["platform"],
         "gpu_backend": first["gpu_backend"],
         "engine_sha": first["engine_sha"],
-        "scenes": {sid: extract_baseline_entry(rep) for sid, rep in sorted(raw_reports.items())},
+        "scenes": baseline_scenes,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
@@ -2664,8 +2741,8 @@ def run_self_test() -> int:
                 assert m["product_verdict"] == "pass"
                 assert m["emulation_within_16_67ms"] is True
                 assert m["effective_cpu_lane"] == "native"
-                assert m["hd_per_field"] == round(292 / 300, 6)
-                assert m["hd_per_submission"] == round(292 / 300, 6)
+                assert m["hd_per_field"] == 292 / 300
+                assert m["hd_per_submission"] == 292 / 300
                 assert m["submission_coverage"] == 1.0
 
         # 50 Hz PAL regional cadence check: 49.8 fps PASS, 45.0 fps FAIL.
@@ -2735,7 +2812,145 @@ def run_self_test() -> int:
         assert mislabeled_metrics["effective_cpu_lane"] != "native"
         assert mislabeled_metrics["cpu_lane_consistent"] is False
         assert mislabeled_metrics["product_verdict"] == "fail"
-        print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity)")
+
+        # R2-B1: Exact unrounded boundary tests (59.496 fps, 49.496 fps, 16.6704 ms MUST FAIL).
+        for label, scene_list, rep_patch, needle in (
+            (
+                "unrounded_59_496_fps_60hz",
+                scenes,
+                {"wall_ms": {"p50": 16.67, "p95": 17.0, "max": 18.0, "worst_second_fps": 59.496}},
+                "below 60Hz regional target",
+            ),
+            (
+                "unrounded_49_496_fps_50hz",
+                pal_scenes,
+                {"wall_ms": {"p50": 20.0, "p95": 20.4, "max": 22.0, "worst_second_fps": 49.496}},
+                "below 50Hz regional target",
+            ),
+            (
+                "unrounded_16_6704_ms_60hz",
+                scenes,
+                {"emulation_ms": {"p50": 10.0, "p95": 16.6704, "max": 18.0, "mean": 11.0}},
+                "exceeded 60Hz field budget",
+            ),
+        ):
+            r_edge = make_report(**rep_patch)
+            m_edge = APM.compute_metrics(r_edge, target_hz=scene_list[0].target_hz)
+            assert m_edge["product_verdict"] == "fail", f"{label}: expected fail verdict, got {m_edge}"
+            if label == "unrounded_16_6704_ms_60hz":
+                assert m_edge["emulation_within_field_budget"] is False
+            mock_payload_file.write_text(json.dumps(r_edge), encoding="utf-8")
+            ok_edge, sum_edge = run_suite(
+                app_cmd, scene_list, thresholds, baseline_data=None,
+                require_clean=True, expected_engine_sha=expected_sha, host_sampler=quiet_sampler,
+            )
+            assert not ok_edge and any(needle in f for f in sum_edge["failures"]), (label, sum_edge["failures"])
+
+        # R2-B2: Weakening scene threshold overrides MUST NOT disable unconditional product floors;
+        # tightening overrides MUST still take effect.
+        weak_scene = [
+            dataclasses.replace(
+                scenes[0],
+                thresholds={
+                    "min_worst_second_fps": 25.0,
+                    "max_emulation_p95_ms": 30.0,
+                    "min_submission_coverage": 0.1,
+                },
+            )
+        ]
+        bad_prod_rep = make_report(
+            wall_ms={"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9},
+            emulation_ms={"p50": 18.0, "p95": 22.0, "max": 24.0, "mean": 19.0},
+            submitted_presents=75,
+            unique_presents=75,
+            hd_fields=73,
+            ws_fields=73,
+        )
+        mock_payload_file.write_text(json.dumps(bad_prod_rep), encoding="utf-8")
+        ok_weak, sum_weak = run_suite(
+            app_cmd, weak_scene, thresholds, baseline_data=None,
+            require_clean=True, expected_engine_sha=expected_sha, host_sampler=quiet_sampler,
+        )
+        joined_weak = " ; ".join(sum_weak["failures"])
+        assert not ok_weak
+        assert "below 60Hz regional target" in joined_weak
+        assert "exceeded 60Hz field budget" in joined_weak
+        assert "submission_coverage below floor" in joined_weak
+
+        tight_scene = [dataclasses.replace(scenes[0], thresholds={"max_emulation_p95_ms": 5.0})]
+        mock_payload_file.write_text(json.dumps(make_report()), encoding="utf-8")  # emu p95 = 5.5ms
+        ok_tight, sum_tight = run_suite(
+            app_cmd, tight_scene, thresholds, baseline_data=None,
+            require_clean=True, expected_engine_sha=expected_sha, host_sampler=quiet_sampler,
+        )
+        assert not ok_tight and any("exceeded 60Hz field budget" in f for f in sum_tight["failures"])
+
+        # R2-B3: PAL identity preserved across flagship load (base+pack), write_baseline_file, CLI output, and region binding.
+        pal_flagship_path = root / "flagship-pal.json"
+        pal_flagship_path.write_text(
+            json.dumps({
+                "schema": FLAGSHIP_PANEL_SCHEMA_V1,
+                "scenes": {
+                    rom_sha: {
+                        "rom": "synthetic.z64",
+                        "script": "synthetic.play.json",
+                        "pins": [60, 180, 300],
+                        "pack": "pack_dir",
+                        "target_hz": 50,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        pal_fl_scenes = load_scenes(pal_flagship_path)
+        assert pal_fl_scenes[0].target_hz == 50 and pal_fl_scenes[1].target_hz == 50
+        pal_19ms = make_report(
+            wall_ms={"p50": 20.0, "p95": 20.4, "max": 22.0, "worst_second_fps": 49.8},
+            emulation_ms={"p50": 15.0, "p95": 19.0, "max": 19.5, "mean": 16.0},
+            emulation_cpu_ms={"p50": 14.0, "p95": 18.0, "max": 19.0, "mean": 15.0},
+        )
+        mock_payload_file.write_text(json.dumps(pal_19ms), encoding="utf-8")
+        ok_p19, sum_p19 = run_suite(
+            app_cmd, pal_scenes, thresholds, baseline_data=None,
+            require_clean=True, expected_engine_sha=expected_sha, host_sampler=quiet_sampler,
+        )
+        assert ok_p19, f"49.8fps/19ms PAL run must pass: {sum_p19['failures']}"
+        assert sum_p19["scenes"][0]["metrics"]["target_hz"] == 50
+        assert sum_p19["scenes"][0]["metrics"]["product_verdict"] == "pass"
+        pal_base_file = root / "pal-baseline.json"
+        write_baseline_file(pal_base_file, sum_p19["_raw_reports"], scenes=pal_scenes, thresholds=thresholds)
+        pal_base_loaded = load_baseline(pal_base_file)
+        assert pal_base_loaded["scenes"][pal_scenes[0].scene_id]["target_hz"] == 50
+        assert pal_base_loaded["scenes"][pal_scenes[0].scene_id]["product_verdict"] == "pass"
+        # Comparing a 60Hz scene against a 50Hz baseline MUST fail with target_hz mismatch.
+        mock_payload_file.write_text(json.dumps(make_report()), encoding="utf-8")
+        ok_hz_mis, sum_hz_mis = run_suite(
+            app_cmd, scenes, thresholds, baseline_data=pal_base_loaded,
+            require_clean=True, expected_engine_sha=expected_sha, host_sampler=quiet_sampler,
+        )
+        assert not ok_hz_mis and any("baseline target_hz mismatch" in f for f in sum_hz_mis["failures"])
+
+        # R2-B4: Malformed baselines (missing worst_second_fps, bool native_instructions, NaN shares,
+        # bool submitted_presents, wrong metrics_version) MUST fail closed.
+        base_entry_clean = extract_baseline_entry(clean)
+        for bad_name, bad_patch in (
+            ("missing_worst_fps", {"wall_ms": {"p50": 16.67, "p95": 17.2, "max": 18.5}}),
+            ("bool_native_ins", {"native_instructions": False, "play_native_instructions": 0}),
+            ("nan_native_share", {"play_native_share": float("nan")}),
+            ("bool_submitted", {"submitted_presents": True}),
+            ("wrong_metrics_version", {"metrics_version": 99}),
+        ):
+            bad_b = {**base_entry_clean, **bad_patch}
+            errs = compare_against_baseline(clean, bad_b, thresholds)
+            assert errs, f"malformed baseline {bad_name} unexpectedly passed!"
+
+        # R2-B5: Absolute active audio ceiling (0) MUST still fail even when baseline also had 1 underrun.
+        audio_base = {**base_entry_clean, "audio_active_underrun_slots": 1, "audio_underrun_slots": 1}
+        audio_act = make_report(audio_active_underrun_slots=1, audio_underrun_slots=1)
+        audio_errs = compare_against_baseline(audio_act, audio_base, thresholds)
+        assert any("exceeded absolute ceiling" in e for e in audio_errs), audio_errs
+
+        print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity + R2-B1..B5)")
 
     print(
         f"[check-app-play] self-test passed (clean + idle-silence + flagship-panel + "
@@ -2959,10 +3174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.summary_out.parent.mkdir(parents=True, exist_ok=True)
         args.summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
+    scenes_by_id = {s.scene_id: s for s in scenes}
     for entry in summary["scenes"]:
         rep = entry.get("report")
         if rep:
-            metrics = APM.compute_metrics(rep)
+            scene = scenes_by_id.get(entry["id"])
+            scene_hz = scene.target_hz if scene is not None else None
+            scene_thr = thresholds.with_overrides(scene.thresholds) if scene is not None else thresholds
+            metrics = entry.get("metrics") or APM.compute_metrics(
+                rep, target_hz=scene_hz, thresholds=scene_thr.to_metric_thresholds()
+            )
             emu = rep["emulation_ms"]
             cpu = rep.get("emulation_cpu_ms") or {}
             wall = rep["wall_ms"]
@@ -2986,7 +3207,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  FAIL: {msg}", file=sys.stderr)
 
     if ok and args.write_baseline is not None:
-        write_baseline_file(args.write_baseline, raw_reports)
+        write_baseline_file(
+            args.write_baseline,
+            raw_reports,
+            scenes=scenes,
+            thresholds=thresholds,
+        )
         print(f"[check-app-play] wrote baseline to {args.write_baseline}")
 
     if not ok:

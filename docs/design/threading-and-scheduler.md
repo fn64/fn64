@@ -422,7 +422,7 @@ poll uses a host timeout. Its outcome selects the guest instant at which the
 batch is published and FullSync is scheduled. Identical reference-title command and
 guest-read inputs produced different guest interrupt times in two default
 runs; deferring one poll reproduced the later interrupt. See
-[`reference-title-TIMING-PERFORMANCE-CLOSURE.md`](../plans/reference-title-TIMING-PERFORMANCE-CLOSURE.md)
+[timing and performance closure plan](../plans/NEXT.md)
 for the measured case. Hardware timing remains a separate authority.
 A batch without FullSync legitimately has no DP
 terminal record. These records expose the current policy for measurement;
@@ -1089,7 +1089,7 @@ batch counting loops.
   authority. Public Nintendo `rcp.h` establishes `SI_STATUS_REG` and the busy
   and interrupt bits but supplies no direct-control timing formula. The exact
   trace scope, hashes, and next-divergence frontier are retained in
-  [`reference-title-TIMING-PERFORMANCE-CLOSURE.md`](../plans/reference-title-TIMING-PERFORMANCE-CLOSURE.md).
+  [timing and performance closure plan](../plans/NEXT.md).
   Above that physical PIF authority, the
   ABI owns the public libultra Controller Manager lifecycle and polling prefix:
   `osContInit` initializes once with four channels, while a later

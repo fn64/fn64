@@ -208,10 +208,340 @@ def referenced_by(path: str, crate_dirs: dict[str, str]) -> set[str]:
     return found
 
 
-CROSS_PKG_INCLUDE_RE = re.compile(
-    r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include(?:_str|_bytes)?!\s*\(\s*"([^"]+)"\s*\)',
-    re.MULTILINE,
-)
+def _lex_rust_tokens(src: str) -> list[tuple[str, str]]:
+    """Lex Rust source into `(kind, value)` tokens, skipping `//` and nested `/* */` comments.
+
+    Kinds: `STR` (unescaped regular/raw/byte string value), `IDENT`, `PUNCT`.
+    Handles char literals vs lifetimes cleanly so apostrophes never corrupt scanning.
+    """
+    tokens: list[tuple[str, str]] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+            continue
+        # Line comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        # Raw / raw-byte string literal: r"...", r#"..."#, br"...", br#"..."#
+        raw_prefix = 0
+        if ch == "r":
+            raw_prefix = 1
+        elif ch == "b" and i + 1 < n and src[i + 1] == "r":
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                close = '"' + ("#" * hashes)
+                end = src.find(close, j)
+                if end == -1:
+                    raise RuntimeError("unterminated raw string literal during Rust include scan")
+                tokens.append(("STR", src[j:end]))
+                i = end + len(close)
+                continue
+        # Byte string literal: b"..."
+        if ch == "b" and i + 1 < n and src[i + 1] == '"':
+            i += 1
+            ch = '"'
+        # Regular string literal: "..."
+        if ch == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n and src[i] != '"':
+                if src[i] == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        while i < n and src[i] in " \t":
+                            i += 1
+                        continue
+                    buf.append({"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}.get(nxt, nxt))
+                    i += 2
+                else:
+                    buf.append(src[i])
+                    i += 1
+            if i >= n:
+                raise RuntimeError("unterminated string literal during Rust include scan")
+            tokens.append(("STR", "".join(buf)))
+            i += 1
+            continue
+        # Byte char literal b'...' or char literal '...' (avoid eating lifetimes like `'a`)
+        if ch == "b" and i + 1 < n and src[i + 1] == "'":
+            i += 2
+            if i < n and src[i] == "\\":
+                i += 2
+            while i < n and src[i] != "'" and src[i] != "\n":
+                i += 1
+            if i < n and src[i] == "'":
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and src[i + 1] == "\\":
+                k = i + 2
+                while k < n and src[k] != "'" and src[k] != "\n" and k - i <= 12:
+                    k += 1
+                if k < n and src[k] == "'":
+                    i = k + 1
+                    continue
+            elif i + 2 < n and src[i + 2] == "'":
+                i += 3
+                continue
+            tokens.append(("PUNCT", "'"))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            tokens.append(("IDENT", src[i:j]))
+            i = j
+            continue
+        tokens.append(("PUNCT", ch))
+        i += 1
+    return tokens
+
+
+def _find_matching(tokens: list[tuple[str, str]], open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        if tokens[idx] == ("PUNCT", open_ch):
+            depth += 1
+        elif tokens[idx] == ("PUNCT", close_ch):
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise RuntimeError(f"unmatched {open_ch!r} during Rust include scan")
+
+
+def _extract_attr_paths(attr_tokens: list[tuple[str, str]], src_rel: str) -> list[str]:
+    """Extract literal `path = "..."` values from inside `#[ ... ]`, failing closed on dynamic path attrs."""
+    found: list[str] = []
+    i = 0
+    while i < len(attr_tokens):
+        if attr_tokens[i] == ("IDENT", "path") and i + 1 < len(attr_tokens) and attr_tokens[i + 1] == ("PUNCT", "="):
+            # Must be at attribute root or immediately after `,` / `(` (e.g. `cfg_attr(..., path = "...")`).
+            if i == 0 or attr_tokens[i - 1] in (("PUNCT", ","), ("PUNCT", "(")):
+                if i + 2 < len(attr_tokens) and attr_tokens[i + 2][0] == "STR":
+                    found.append(attr_tokens[i + 2][1])
+                    i += 3
+                    continue
+                raise RuntimeError(f"{src_rel}: unresolved non-literal #[path = ...] attribute")
+        i += 1
+    return found
+
+
+def _resolve_include_macro_args(
+    args: list[tuple[str, str]],
+    src_rel: str,
+    file_dir: str,
+    owner_dir: str,
+) -> list[str]:
+    """Resolve `include!`/`include_str!`/`include_bytes!` arguments; fail closed on unknown cross-crate exprs."""
+    # Trim trailing comma if any
+    trimmed = args[:-1] if args and args[-1] == ("PUNCT", ",") else args
+    if len(trimmed) == 1 and trimmed[0][0] == "STR":
+        return [posixpath.normpath(posixpath.join(file_dir, trimmed[0][1]))]
+    # `env!("...")` — build-script / cargo env var (same-crate artifact)
+    if (
+        len(trimmed) >= 4
+        and trimmed[0] == ("IDENT", "env")
+        and trimmed[1] == ("PUNCT", "!")
+        and trimmed[2] == ("PUNCT", "(")
+        and trimmed[-1] == ("PUNCT", ")")
+        and len(trimmed) == 5
+        and trimmed[3][0] == "STR"
+    ):
+        return []
+    # `concat!(...)`
+    if (
+        len(trimmed) >= 4
+        and trimmed[0] == ("IDENT", "concat")
+        and trimmed[1] == ("PUNCT", "!")
+        and trimmed[2] == ("PUNCT", "(")
+        and trimmed[-1] == ("PUNCT", ")")
+    ):
+        inner = trimmed[3:-1]
+        # Split top-level comma-separated concat! parts
+        parts: list[list[tuple[str, str]]] = []
+        cur: list[tuple[str, str]] = []
+        depth = 0
+        for tok in inner:
+            if tok[0] == "PUNCT" and tok[1] in "([{":
+                depth += 1
+            elif tok[0] == "PUNCT" and tok[1] in ")]}":
+                depth -= 1
+            if depth == 0 and tok == ("PUNCT", ","):
+                if cur:
+                    parts.append(cur)
+                    cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            parts.append(cur)
+        # Check for env!("OUT_DIR")
+        for part in parts:
+            if (
+                len(part) == 5
+                and part[0] == ("IDENT", "env")
+                and part[1] == ("PUNCT", "!")
+                and part[2] == ("PUNCT", "(")
+                and part[3] == ("STR", "OUT_DIR")
+                and part[4] == ("PUNCT", ")")
+            ):
+                return []
+        # Check for env!("CARGO_MANIFEST_DIR") + literal segments
+        if (
+            parts
+            and len(parts[0]) == 5
+            and parts[0][0] == ("IDENT", "env")
+            and parts[0][1] == ("PUNCT", "!")
+            and parts[0][2] == ("PUNCT", "(")
+            and parts[0][3] == ("STR", "CARGO_MANIFEST_DIR")
+            and parts[0][4] == ("PUNCT", ")")
+        ):
+            if all(len(p) == 1 and p[0][0] == "STR" for p in parts[1:]):
+                joined = "".join(p[0][1] for p in parts[1:]).lstrip("/")
+                return [posixpath.normpath(posixpath.join(owner_dir, joined))]
+            raise RuntimeError(f"{src_rel}: unresolved dynamic CARGO_MANIFEST_DIR include")
+        # All literal parts
+        if parts and all(len(p) == 1 and p[0][0] == "STR" for p in parts):
+            joined = "".join(p[0][1] for p in parts)
+            return [posixpath.normpath(posixpath.join(file_dir, joined))]
+        # Literal prefix + macro metavariable (e.g. `concat!("../tests/blackbox/", $name, ".json")`):
+        # Safe only when the literal prefix stays strictly inside the owning crate!
+        if parts and len(parts[0]) == 1 and parts[0][0][0] == "STR":
+            prefix = parts[0][0][1]
+            norm_pfx = posixpath.normpath(posixpath.join(file_dir, prefix))
+            if norm_pfx == owner_dir or norm_pfx.startswith(owner_dir + "/"):
+                return []
+        raise RuntimeError(f"{src_rel}: unresolved cross-crate dynamic concat! include")
+    raise RuntimeError(f"{src_rel}: unresolved dynamic include*! macro expression")
+
+
+def _scan_rust_includes(src_text: str, src_rel: str, crate_dirs: dict[str, str]) -> set[str]:
+    """Syntax-aware scanner for `#[path = ...]`, `#[cfg_attr(..., path = ...)]`,
+    `include!`, `include_str!`, and `include_bytes!` including raw strings, block
+    comments, and inline `mod name { ... }` directory scoping."""
+    owner_dir = next((d for d in crate_dirs if src_rel.startswith(d + "/")), "")
+    file_dir = posixpath.dirname(src_rel)
+    stem = Path(src_rel).stem
+    is_mod_root = stem in ("lib", "main", "mod", "build") or "/src/" not in src_rel
+    tokens = _lex_rust_tokens(src_text)
+    targets: set[str] = set()
+
+    # Stack of (brace_depth, mod_dir) for inline `mod foo { ... }` blocks.
+    # At file top-level (depth 0), `#[path = ...]` resolves relative to `file_dir`;
+    # entering inline `mod foo { ... }` from a non-root src file uses `file_dir/stem/foo`,
+    # or `cur_dir/foo` from a root file (or the explicit `#[path = "..."]` dir if set).
+    mod_stack: list[tuple[int, str]] = [(0, file_dir)]
+    brace_depth = 0
+    pending_paths: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        # Attribute `#[...]` (skip inner `#![...]`)
+        if tok == ("PUNCT", "#") and i + 1 < n and tokens[i + 1] == ("PUNCT", "["):
+            end = _find_matching(tokens, i + 1, "[", "]")
+            pending_paths.extend(_extract_attr_paths(tokens[i + 2 : end], src_rel))
+            i = end + 1
+            continue
+        # Handle `mod <name> ;` or `mod <name> { ... }`
+        if tok == ("IDENT", "mod") and i + 1 < n and tokens[i + 1][0] == "IDENT":
+            mod_name = tokens[i + 1][1]
+            cur_dir = mod_stack[-1][1]
+            after = i + 2
+            if after < n and tokens[after] == ("PUNCT", ";"):
+                for rel in pending_paths:
+                    targets.add(posixpath.normpath(posixpath.join(cur_dir, rel)))
+                pending_paths.clear()
+                i = after + 1
+                continue
+            if after < n and tokens[after] == ("PUNCT", "{"):
+                brace_depth += 1
+                if pending_paths:
+                    next_dir = posixpath.normpath(posixpath.join(cur_dir, pending_paths[-1]))
+                    for rel in pending_paths:
+                        targets.add(posixpath.normpath(posixpath.join(cur_dir, rel)))
+                    pending_paths.clear()
+                else:
+                    if len(mod_stack) == 1 and not is_mod_root:
+                        next_dir = posixpath.normpath(posixpath.join(file_dir, stem, mod_name))
+                    else:
+                        next_dir = posixpath.normpath(posixpath.join(cur_dir, mod_name))
+                mod_stack.append((brace_depth, next_dir))
+                i = after + 1
+                continue
+        # Clear pending_paths only when we pass a non-visibility/non-attribute token that isn't `mod`
+        if pending_paths and tok not in (
+            ("IDENT", "pub"), ("IDENT", "crate"), ("IDENT", "super"), ("IDENT", "self"),
+            ("IDENT", "in"), ("IDENT", "unsafe"), ("PUNCT", "("), ("PUNCT", ")"),
+        ):
+            # Fallback: attribute on non-mod item or cfg-gated item; still record its path!
+            cur_dir = mod_stack[-1][1]
+            for rel in pending_paths:
+                targets.add(posixpath.normpath(posixpath.join(cur_dir, rel)))
+            pending_paths.clear()
+
+        if tok == ("PUNCT", "{"):
+            brace_depth += 1
+            i += 1
+            continue
+        if tok == ("PUNCT", "}"):
+            if len(mod_stack) > 1 and mod_stack[-1][0] == brace_depth:
+                mod_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+
+        # `include!(...)`, `include_str!(...)`, `include_bytes!(...)`
+        if (
+            tok[0] == "IDENT"
+            and tok[1] in ("include", "include_str", "include_bytes")
+            and i + 2 < n
+            and tokens[i + 1] == ("PUNCT", "!")
+            and tokens[i + 2][0] == "PUNCT"
+            and tokens[i + 2][1] in ("(", "[", "{")
+        ):
+            open_ch = tokens[i + 2][1]
+            close_ch = {"(": ")", "[": "]", "{": "}"}[open_ch]
+            end = _find_matching(tokens, i + 2, open_ch, close_ch)
+            for resolved in _resolve_include_macro_args(
+                tokens[i + 3 : end], src_rel, file_dir, owner_dir
+            ):
+                targets.add(resolved)
+            i = end + 1
+            continue
+        i += 1
+
+    if pending_paths:
+        cur_dir = mod_stack[-1][1]
+        for rel in pending_paths:
+            targets.add(posixpath.normpath(posixpath.join(cur_dir, rel)))
+    return {t for t in targets if not t.startswith("..") and t != "."}
 
 
 def _owner_crate(path: str, crate_dirs: dict[str, str]) -> str | None:
@@ -226,10 +556,10 @@ def cross_package_source_consumers(
     root: Path = ROOT,
 ) -> dict[str, set[str]]:
     """Map every workspace source file to the set of OTHER workspace crates that pull it in
-    via `#[path = "..."]`, `include!("...")`, `include_str!("...")`, or `include_bytes!("...")`
-    (transitively across file-to-file includes).
+    via `#[path = ...]`, `include!`, `include_str!`, or `include_bytes!` (transitively
+    across file-to-file includes), handling raw strings, comments, and inline `mod` scopes.
 
-    Raises RuntimeError if git fails so callers fail closed to `full` mode.
+    Raises RuntimeError if git or Rust include scanning fails so callers fail closed to `full` mode.
     """
     existing_dirs = [d + "/" for d in sorted(crate_dirs) if (root / d).is_dir()]
     if not existing_dirs:
@@ -240,7 +570,7 @@ def cross_package_source_consumers(
             "grep",
             "-l",
             "-E",
-            r"#\[[[:space:]]*path[[:space:]]*=|include(_str|_bytes)?![[:space:]]*\(",
+            r"path[[:space:]]*=|include(_str|_bytes)?![[:space:]]*[\(\[\{]",
             "--",
             *existing_dirs,
         ],
@@ -268,20 +598,8 @@ def cross_package_source_consumers(
         src_path = root / src_rel
         if not src_path.is_file():
             continue
-        # Strip pure `//` comment lines so commented examples never create edges,
-        # while preserving multi-line `#[path = ...]` / `include!(...)` calls.
-        cleaned = "\n".join(
-            "" if line.lstrip().startswith("//") else line
-            for line in src_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        )
-        src_dir = posixpath.dirname(src_rel)
-        for match in CROSS_PKG_INCLUDE_RE.finditer(cleaned):
-            rel = match.group(1) or match.group(2)
-            if not rel:
-                continue
-            target_rel = posixpath.normpath(posixpath.join(src_dir, rel))
-            if target_rel.startswith("..") or target_rel == ".":
-                continue
+        src_text = src_path.read_text(encoding="utf-8", errors="replace")
+        for target_rel in _scan_rust_includes(src_text, src_rel, crate_dirs):
             if _owner_crate(target_rel, crate_dirs) is None:
                 continue
             included_by.setdefault(target_rel, set()).add(src_rel)
@@ -623,7 +941,7 @@ def self_test() -> int:
         assert rewrite(command, {"mode": "full", "crates": []}, family) == command
     assert any(rewrite(c, real_plan, f) is None for f, c in commands), "no real command was narrowed away"
 
-    # Cross-package #[path = "..."] / include!("...") regression sweep:
+    # Cross-package #[path] / include! / include_str! / include_bytes! regression sweep:
     # Scan every tracked .rs file across the real workspace and verify 0 omitted consumers!
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -634,25 +952,16 @@ def self_test() -> int:
     real_consumers = cross_package_source_consumers(real_dirs)
     tracked_rs = [p for p in git("ls-files", "*.rs").splitlines() if p]
     cross_pkg_sites: list[tuple[str, str, str, str]] = []
-    rs_include_re = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include!\s*\(\s*"([^"]+)"\s*\)', re.MULTILINE)
     for src_rel in tracked_rs:
         src_owner = _owner_crate(src_rel, real_dirs)
         if not src_owner:
             continue
-        cleaned = "\n".join(
-            "" if line.lstrip().startswith("//") else line
-            for line in (ROOT / src_rel).read_text(encoding="utf-8", errors="replace").splitlines()
-        )
-        src_dir = posixpath.dirname(src_rel)
-        for m in rs_include_re.finditer(cleaned):
-            rel = m.group(1) or m.group(2)
-            tgt_rel = posixpath.normpath(posixpath.join(src_dir, rel))
-            if tgt_rel.startswith(".."):
-                continue
+        src_text = (ROOT / src_rel).read_text(encoding="utf-8", errors="replace")
+        for tgt_rel in sorted(_scan_rust_includes(src_text, src_rel, real_dirs)):
             tgt_owner = _owner_crate(tgt_rel, real_dirs)
             if tgt_owner and tgt_owner != src_owner:
                 cross_pkg_sites.append((src_rel, src_owner, tgt_rel, tgt_owner))
-    assert len(cross_pkg_sites) >= 23, f"expected >= 23 cross-package sites, found {len(cross_pkg_sites)}"
+    assert len(cross_pkg_sites) >= 29, f"expected >= 29 cross-package sites (23 path/include + 6 include_bytes), found {len(cross_pkg_sites)}"
     omitted = []
     for src_rel, src_owner, tgt_rel, tgt_owner in cross_pkg_sites:
         pl_site = make_plan(
@@ -663,6 +972,17 @@ def self_test() -> int:
             if tgt_owner not in pl_site["crates"] or src_owner not in pl_site["crates"]:
                 omitted.append((src_rel, src_owner, tgt_rel, tgt_owner, pl_site["crates"]))
     assert not omitted, f"omitted cross-package consumers: {omitted}"
+    # Syntax-aware scanner fixtures: raw strings, block comments, inline mod scopes, unresolved fail-closed.
+    fdirs = {"crates/a": "a", "crates/b": "b"}
+    assert _scan_rust_includes('const B: &[u8] = include_bytes!(r"../../b/src/x.rs");', "crates/a/src/lib.rs", fdirs) == {"crates/b/src/x.rs"}
+    assert _scan_rust_includes('const S: &str = include_str!(/* comment */ "../../b/src/x.rs");', "crates/a/src/lib.rs", fdirs) == {"crates/b/src/x.rs"}
+    assert _scan_rust_includes('#[path = r#"../../b/src/x.rs"#]\nmod x;', "crates/a/src/lib.rs", fdirs) == {"crates/b/src/x.rs"}
+    assert _scan_rust_includes('mod sub { #[path = "../../../b/src/x.rs"] mod x; }', "crates/a/src/lib.rs", fdirs) == {"crates/b/src/x.rs"}
+    try:
+        _scan_rust_includes('include!(dynamic_path!());', "crates/a/src/lib.rs", fdirs)
+        raise AssertionError("unresolved dynamic include! must fail closed")
+    except RuntimeError:
+        pass
     # Verify synthetic cross-package consumer seeding works cleanly too.
     synth_cross = make_plan(
         ["crates/d/src/shared.rs"], rules, dirs, deps,

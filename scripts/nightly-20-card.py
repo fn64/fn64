@@ -338,7 +338,7 @@ def _validate_baseline_game(sid: Any, entry: Any) -> None:
     for sha_key in ("rom_sha256", "play_script_sha256"):
         if not _is_hex_lower(entry.get(sha_key), 64):
             raise ValueError(f"baseline[{sid!r}].{sha_key} must be a 64-hex lowercase digest")
-    for str_key in ("platform", "gpu_backend", "engine_mode", "msaa", "widescreen"):
+    for str_key in ("platform", "gpu_backend", "engine_mode", "execution_lane", "msaa", "widescreen"):
         val = entry.get(str_key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"baseline[{sid!r}].{str_key} must be a non-empty string")
@@ -349,6 +349,10 @@ def _validate_baseline_game(sid: Any, entry: Any) -> None:
         "play_start_field",
         "play_end_field",
         "fields_run",
+        "submitted_presents",
+        "unique_presents",
+        "native_instructions",
+        "play_native_instructions",
         "hd_fields",
         "ws_fields",
         "hd_sd_switches",
@@ -358,19 +362,10 @@ def _validate_baseline_game(sid: Any, entry: Any) -> None:
             raise ValueError(f"baseline[{sid!r}].{int_key} must be a non-negative int (got {entry.get(int_key)!r})")
     if entry["scale"] < 1 or entry["fields_run"] < 1 or entry["play_end_field"] < entry["play_start_field"]:
         raise ValueError(f"baseline[{sid!r}] has invalid scale/field bounds")
-    for share_key in ("play_native_share", "non_idle_native_share"):
-        val = entry.get(share_key)
-        if not _is_finite(val) or not (0.0 <= float(val) <= 1.0):
-            raise ValueError(f"baseline[{sid!r}].{share_key} must be a finite number in [0, 1] (got {val!r})")
     for pct_key in ("hd_pct", "ws_pct"):
         val = entry.get(pct_key)
         if not _is_finite(val) or not (0.0 <= float(val) <= 100.0):
             raise ValueError(f"baseline[{sid!r}].{pct_key} must be a finite number in [0, 100] (got {val!r})")
-    if "submitted_presents" in entry:
-        if not _is_strict_nonneg_int(entry["submitted_presents"]) or entry["submitted_presents"] > entry["fields_run"]:
-            raise ValueError(
-                f"baseline[{sid!r}].submitted_presents invalid (got {entry['submitted_presents']!r})"
-            )
     for unit_key in (
         "submission_coverage",
         "hd_per_field",
@@ -384,20 +379,9 @@ def _validate_baseline_game(sid: Any, entry: Any) -> None:
                 raise ValueError(
                     f"baseline[{sid!r}].{unit_key} must be a finite number in [0, 1] (got {val!r})"
                 )
-    if "wall_ms_worst_second_fps" in entry:
-        val = entry["wall_ms_worst_second_fps"]
-        if not _is_finite(val) or float(val) < 0.0:
-            raise ValueError(
-                f"baseline[{sid!r}].wall_ms_worst_second_fps must be finite >= 0 (got {val!r})"
-            )
-    for ms_key in ("emulation_ms_p50", "emulation_ms_p95", "emulation_cpu_ms_p50", "emulation_cpu_ms_p95"):
-        val = entry.get(ms_key)
-        if not _is_finite(val) or float(val) < 0.0:
-            raise ValueError(f"baseline[{sid!r}].{ms_key} must be finite >= 0 (got {val!r})")
-    if float(entry["emulation_ms_p50"]) > float(entry["emulation_ms_p95"]):
-        raise ValueError(f"baseline[{sid!r}] has emulation_ms_p50 > emulation_ms_p95")
-    if float(entry["emulation_cpu_ms_p50"]) > float(entry["emulation_cpu_ms_p95"]):
-        raise ValueError(f"baseline[{sid!r}] has emulation_cpu_ms_p50 > emulation_cpu_ms_p95")
+    metric_errs = APM.validate_metrics_input(entry, is_baseline=True, require_mean=False)
+    if metric_errs:
+        raise ValueError(f"baseline[{sid!r}]: " + "; ".join(metric_errs))
     pins = entry.get("pin_hashes")
     if not isinstance(pins, dict) or not pins:
         raise ValueError(f"baseline[{sid!r}].pin_hashes must be a non-empty map")
@@ -634,7 +618,9 @@ def _compare_game_metrics(
     metric_thresholds = thresholds.to_metric_thresholds()
     target_hz = actual.get("target_hz")
     try:
-        base_metrics = APM.compute_metrics(base, target_hz=target_hz, thresholds=metric_thresholds)
+        base_metrics = APM.compute_metrics(
+            base, target_hz=target_hz, thresholds=metric_thresholds, is_baseline=True
+        )
     except (ValueError, KeyError, TypeError) as exc:
         add("corrupt_report", "critical", f"{scene_id}: malformed baseline metrics: {exc}", None, None, None)
         return alerts

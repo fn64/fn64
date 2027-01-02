@@ -307,14 +307,17 @@ while IFS=$'\t' read -r family ci_cmd; do
     printf '\n== skipped (outside gate scope): %s\n' "$ci_cmd"
     continue
   fi
-  # Workspace feature unification differs from standalone fn64-shell, while shell-ui's
-  # portable lane runs fn64-shell in a group. Defer standalone fn64-shell until
-  # ci-feature-lanes.py --cover-shell proves identical features, build flags, target,
-  # profile, and unfiltered test IDs — or executes the standalone fallback.
+  # Align standalone desktop UI/shell runs on nextest `--profile ci` (same execution
+  # policy as feature-lanes) so exact duplicate suppression and --cover-shell prove
+  # full equivalence (nextest profile, features, build flags, target, Cargo profile,
+  # and unfiltered test IDs) without weakening timeout/GPU-group policy.
   if [[ $fast -eq 0 && $non_rust_mode -eq 0 && "$cmd" == "cargo nextest run -p fn64-shell" ]]; then
     cover_shell=1
-    printf '\n== deferred standalone shell to feature-lanes --cover-shell: %s\n' "$cmd"
+    printf '\n== deferred standalone shell to feature-lanes --cover-shell (--profile ci): %s\n' "$cmd"
     continue
+  fi
+  if [[ $fast -eq 0 && $non_rust_mode -eq 0 && "$cmd" == "cargo nextest run -p fn64-ui" ]]; then
+    cmd="cargo nextest run --profile ci -p fn64-ui"
   fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
