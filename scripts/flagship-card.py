@@ -730,6 +730,12 @@ def main(argv=None):
     p.add_argument("--allow-simulation-picture-change", nargs=2, metavar=("CARD", "REASON"),
                    help="admit intentional 1x+4x simulation picture changes with exact pinned hashes (never waives crashes, pack effect, native, refusals, or unwaived metrics)")
     args = p.parse_args(argv)
+    if args.engine_mode == "dynamic" and not DYNAMIC_PROBE_FLAGSHIP_SUPPORTED:
+        print(
+            "flagship: setup failed (dynamic flagship mode is not yet wired in tools/k10-probe)",
+            file=sys.stderr,
+        )
+        return 2
     if os.getenv("GITHUB_ACTIONS") == "true" and not args.receipt and not args.write_baseline:
         print("::notice::Skipping private flagship scenes on GitHub Actions")
         return 0

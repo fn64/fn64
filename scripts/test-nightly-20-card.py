@@ -1566,6 +1566,38 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(rc_tmp, 1)
         self.assertIn("cpu_lane_mismatch", {a["kind"] for a in res_tmp["alerts"]})
 
+        # Malformed dynamic baseline stamped effective_cpu_lane="native" MUST fail load_baseline & check_freshness!
+        bad_lane_base_state = self.root / "bad-lane-base-state"
+        bad_lane_base_state.mkdir()
+        bad_base = json.loads(self.baseline_path.read_text(encoding="utf-8"))
+        bad_base["games"]["panel_game_01"]["effective_cpu_lane"] = "native"
+        (bad_lane_base_state / "baseline.json").write_text(json.dumps(bad_base), encoding="utf-8")
+        (bad_lane_base_state / "history.jsonl").write_bytes((self.state_dir / "history.jsonl").read_bytes())
+        with self.assertRaises(ValueError):
+            N20.load_baseline(bad_lane_base_state / "baseline.json")
+        rc_blb, res_blb = N20.check_freshness(state_dir=bad_lane_base_state, now_dt=fresh_now)
+        self.assertEqual(rc_blb, 1)
+        self.assertIn("corrupt_report", {a["kind"] for a in res_blb["alerts"]})
+
+        # Malformed dynamic history entry with play_native_share=None MUST fail check_freshness AND
+        # render default Markdown output cleanly without TypeError!
+        null_share_state = self.root / "null-share-history-state"
+        null_share_state.mkdir()
+        (null_share_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
+        null_line = json.loads((self.state_dir / "history.jsonl").read_text().splitlines()[-1])
+        null_line["games"]["panel_game_01"]["play_native_share"] = None
+        (null_share_state / "history.jsonl").write_text(json.dumps(null_line) + "\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as ns_out, contextlib.redirect_stderr(io.StringIO()):
+            rc_ns = N20.main([
+                "--check-freshness",
+                "--state-dir", str(null_share_state),
+                "--expected-engine-mode", "dynamic",
+                "--now-utc", N20.format_utc(fresh_now),
+            ])
+        self.assertEqual(rc_ns, 1)
+        self.assertIn("Nightly 20-Game Card: ALERT", ns_out.getvalue())
+        self.assertIn("| `panel_game_01` | PASS | `dynamic` | - |", ns_out.getvalue())
+
     def test_no_private_literals(self):
         forbidden = re.compile(
             "/" + "Users/" + "|" + "C:\\\\" + "Users\\\\" + r"|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b"

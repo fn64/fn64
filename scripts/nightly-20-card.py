@@ -1488,6 +1488,9 @@ def check_freshness(
                     )
                     continue
                 entry_lane, lane_errs = APM.resolve_effective_cpu_lane(entry)
+                for share_key in ("play_native_share", "non_idle_native_share"):
+                    if share_key not in entry:
+                        lane_errs.append(f"cpu lane mismatch: missing {share_key}")
                 base_entry = base_games[sid]
                 base_lane, _ = APM.resolve_effective_cpu_lane(base_entry)
                 if (
@@ -1674,20 +1677,28 @@ def format_summary_markdown(result: Mapping[str, Any]) -> str:
             else:
                 play = "PASS" if g.get("play_ok") else "FAIL"
                 lane = str(g.get("effective_cpu_lane") or g.get("engine_mode") or "unknown")
-                nat_pct = 100.0 * float(g.get("play_native_share", 0.0))
-                sub_pct = float(g.get("submission_coverage_pct", 100.0))
-                hd_pf = float(g.get("hd_per_field_pct", g["hd_pct"]))
-                hd_ps = float(g.get("hd_per_submission_pct", g["hd_pct"]))
-                ws_pf = float(g.get("ws_per_field_pct", g["ws_pct"]))
-                ws_ps = float(g.get("ws_per_submission_pct", g["ws_pct"]))
-                wfps = float(g.get("wall_ms_worst_second_fps", 0.0))
-                budget_ms = float(g.get("field_budget_ms", APM.PRODUCT_BUDGET_60HZ_MS))
+                raw_nat = g.get("play_native_share")
+                nat_str = f"{100.0 * float(raw_nat):.1f}%" if _is_finite(raw_nat) else "-"
+                sub_pct = float(g.get("submission_coverage_pct", 100.0)) if _is_finite(g.get("submission_coverage_pct", 100.0)) else 0.0
+                hd_pf_raw = g.get("hd_per_field_pct", g.get("hd_pct"))
+                hd_ps_raw = g.get("hd_per_submission_pct", g.get("hd_pct"))
+                ws_pf_raw = g.get("ws_per_field_pct", g.get("ws_pct"))
+                ws_ps_raw = g.get("ws_per_submission_pct", g.get("ws_pct"))
+                hd_pf = float(hd_pf_raw) if _is_finite(hd_pf_raw) else 0.0
+                hd_ps = float(hd_ps_raw) if _is_finite(hd_ps_raw) else 0.0
+                ws_pf = float(ws_pf_raw) if _is_finite(ws_pf_raw) else 0.0
+                ws_ps = float(ws_ps_raw) if _is_finite(ws_ps_raw) else 0.0
+                wfps = float(g.get("wall_ms_worst_second_fps", 0.0)) if _is_finite(g.get("wall_ms_worst_second_fps", 0.0)) else 0.0
+                budget_ms = float(g.get("field_budget_ms", APM.PRODUCT_BUDGET_60HZ_MS)) if _is_finite(g.get("field_budget_ms", APM.PRODUCT_BUDGET_60HZ_MS)) else APM.PRODUCT_BUDGET_60HZ_MS
                 verdict = str(g.get("product_verdict", "pass")).upper()
+                emu_p50 = float(g["emulation_ms_p50"]) if _is_finite(g.get("emulation_ms_p50")) else 0.0
+                emu_p95 = float(g["emulation_ms_p95"]) if _is_finite(g.get("emulation_ms_p95")) else 0.0
+                audio_u = int(g["audio_active_underrun_slots"]) if _is_strict_nonneg_int(g.get("audio_active_underrun_slots")) else -1
                 lines.append(
-                    f"| `{sid}` | {play} | `{lane}` | {nat_pct:.1f}% | {sub_pct:.1f}% | "
+                    f"| `{sid}` | {play} | `{lane}` | {nat_str} | {sub_pct:.1f}% | "
                     f"{hd_pf:.1f}% ({hd_ps:.1f}%) | {ws_pf:.1f}% ({ws_ps:.1f}%) | "
-                    f"{wfps:.2f} | {int(g['audio_active_underrun_slots'])} | "
-                    f"{float(g['emulation_ms_p50']):.2f} / {float(g['emulation_ms_p95']):.2f} | "
+                    f"{wfps:.2f} | {audio_u} | "
+                    f"{emu_p50:.2f} / {emu_p95:.2f} | "
                     f"{verdict} (<={budget_ms:.2f}ms) |"
                 )
     if result.get("alerts"):

@@ -1241,11 +1241,14 @@ class Gate(unittest.TestCase):
 
     def test_dynamic_mode_fails_fast_until_k10_probe_seam_lands(self):
         self.assertFalse(gate.DYNAMIC_PROBE_FLAGSHIP_SUPPORTED)
-        with (patch.object(gate, "build", side_effect=AssertionError("must fail before building")),
-              patch.object(subprocess, "run", side_effect=AssertionError("must fail before running")),
-              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
-            rc = gate.main(["--panel", str(self.panel), "--engine-mode", "dynamic"])
-        self.assertEqual(rc, 2)
+        for hosted in ("false", "true"):
+            with (self.subTest(hosted=hosted),
+                  patch.dict(os.environ, GITHUB_ACTIONS=hosted),
+                  patch.object(gate, "build", side_effect=AssertionError("must fail before building")),
+                  patch.object(subprocess, "run", side_effect=AssertionError("must fail before running")),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                rc = gate.main(["--panel", str(self.panel), "--engine-mode", "dynamic"])
+            self.assertEqual(rc, 2)
 
     def test_dynamic_mode_runs_single_probe_without_aot_build_and_enforces_pins_and_receipts(self):
         # Cross-mode check first (with dynamic readiness enabled): running --engine-mode dynamic

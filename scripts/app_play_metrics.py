@@ -174,6 +174,14 @@ def resolve_effective_cpu_lane(report: Mapping[str, Any]) -> tuple[str, list[str
                     f"!= native_instructions={native_ins}"
                 )
 
+    for share_key in ("play_native_share", "non_idle_native_share"):
+        if share_key in report:
+            share_val = report[share_key]
+            if not is_finite_number(share_val) or not (0.0 <= float(share_val) <= 1.0):
+                errors.append(
+                    f"cpu lane mismatch: {share_key} must be finite in [0, 1] (got {share_val!r})"
+                )
+
     if engine_mode == "native":
         if execution_lane not in NATIVE_EXECUTION_LANES:
             errors.append(
@@ -379,7 +387,17 @@ def validate_metrics_input(
         if not is_finite_number(val) or not (0.0 <= float(val) <= 1.0):
             errors.append(f"{share_key} must be finite in [0, 1] (got {val!r})")
 
-    _, lane_errors = resolve_effective_cpu_lane(source)
+    effective_lane, lane_errors = resolve_effective_cpu_lane(source)
+    if "effective_cpu_lane" in source and source["effective_cpu_lane"] != effective_lane:
+        lane_errors.append(
+            f"cpu lane mismatch: effective_cpu_lane={source['effective_cpu_lane']!r} "
+            f"!= derived {effective_lane!r}"
+        )
+    if "cpu_lane_consistent" in source and source["cpu_lane_consistent"] is not (len(lane_errors) == 0):
+        lane_errors.append(
+            f"cpu lane mismatch: cpu_lane_consistent={source['cpu_lane_consistent']!r} "
+            "contradicts lane consistency"
+        )
     if is_baseline and lane_errors:
         errors.extend(f"baseline {e}" for e in lane_errors)
 
