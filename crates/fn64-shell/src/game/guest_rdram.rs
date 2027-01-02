@@ -3,9 +3,6 @@
 //! Use `with_bytes` between pumps. Its exclusive borrow blocks pumping or
 //! tearing down the same shell during the visit. Do not re-enter the ABI
 //! directly from a visitor. Copy any bytes needed after the visit.
-//!
-//! The nine remaining `main.rs` calls to `bytes` (across both boot modes)
-//! migrate immediately after #1080. The legacy slice cannot enforce this scope.
 
 #[cfg(fn64_game_linked)]
 pub(super) struct GuestRdram(Vec<u8>);
@@ -18,11 +15,6 @@ impl GuestRdram {
 
     pub fn with_bytes<R>(&mut self, visit: impl for<'read> FnOnce(&'read [u8]) -> R) -> R {
         visit(&self.0)
-    }
-
-    /// Deprecated until the post-#1080 migration. Use [`Self::with_bytes`].
-    pub fn bytes(&self) -> &[u8] {
-        &self.0
     }
 }
 
@@ -38,25 +30,9 @@ impl GuestRdram {
         Self(std::marker::PhantomData)
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "runtime callers migrate after #1080")
-    )]
     pub fn with_bytes<R>(&mut self, visit: impl for<'read> FnOnce(&'read [u8]) -> R) -> R {
         fn64_abi::with_registered_physical_rdram_read(|rdram| rdram.with_storage_bytes(visit))
             .expect("fn64-session registers guest RDRAM before the shell reads it")
-    }
-
-    /// Deprecated until the post-#1080 migration. Use [`Self::with_bytes`].
-    pub fn bytes(&self) -> &[u8] {
-        fn64_abi::with_registered_physical_rdram_read(|rdram| {
-            let len = rdram.len();
-            // SAFETY: Registration covers len bytes until ABI teardown. Legacy
-            // callers on the sole emulation thread must finish reading before
-            // any guest/device work resumes or the session is torn down.
-            unsafe { std::slice::from_raw_parts(rdram.as_mut_ptr().cast_const(), len) }
-        })
-        .expect("fn64-session registers guest RDRAM before the shell reads it")
     }
 }
 

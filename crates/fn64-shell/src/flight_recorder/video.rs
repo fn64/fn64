@@ -1217,9 +1217,9 @@ pub fn write_wav_pcm16_stereo<W: Write>(
 /// `allow_pre_first_field_absent` is `true` and no framebuffer exists yet).
 /// Once a field has been captured, any missing/invalid/unaligned framebuffer
 /// fails loudly with [`OfflineVideoError::MidRunFieldCaptureFailed`].
-pub fn capture_committed_vi_field(
+fn capture_committed_vi_field(
     field_index: u64,
-    rdram: &[u8],
+    capture_rdram: impl FnOnce(RdramScanout) -> Result<CapturedVideoField, OfflineVideoError>,
     overscan: u32,
     allow_pre_first_field_absent: bool,
     require_backend_delivery: bool,
@@ -1325,65 +1325,100 @@ pub fn capture_committed_vi_field(
             reason: "VI framebuffer address became absent mid-replay".to_owned(),
         });
     };
-    let fb_offset = fb_offset_u32 as usize;
-    if !fb_offset.is_multiple_of(4) || fb_offset >= rdram.len() {
-        return Err(OfflineVideoError::MidRunFieldCaptureFailed {
-            field_index,
-            retrace_at: now.get(),
-            reason: format!(
-                "VI framebuffer offset {fb_offset:#x} is unaligned or outside {} bytes of RDRAM",
-                rdram.len()
-            ),
-        });
-    }
     let src_stride = fn64_abi::vi_width().map_or(FB_WIDTH, |w| w as usize);
     let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |h| {
         crate::present_policy::presented_height(h as usize)
     });
     let target_width = crate::present_policy::presented_width(src_stride, overscan as usize);
     let vi_blanked = fn64_abi::vi_blanked();
-    if !vi_blanked && target_width > 0 && target_height > 0 {
-        let required_end = fb_offset
-            .saturating_add(
-                target_height
-                    .saturating_sub(1)
-                    .saturating_mul(src_stride)
-                    .saturating_mul(2),
-            )
-            .saturating_add(target_width.saturating_mul(2));
-        if required_end > rdram.len() {
+    capture_rdram(RdramScanout {
+        field_index,
+        retrace_at: now,
+        fb_offset: fb_offset_u32,
+        src_stride,
+        target_width,
+        target_height,
+        vi_blanked,
+    })
+    .map(Some)
+}
+
+/// VI registers sampled before borrowing guest memory for this field.
+pub(crate) struct RdramScanout {
+    field_index: u64,
+    retrace_at: EmulatedInstant,
+    fb_offset: u32,
+    src_stride: usize,
+    target_width: usize,
+    target_height: usize,
+    vi_blanked: bool,
+}
+
+impl RdramScanout {
+    pub(crate) fn capture(self, rdram: &[u8]) -> Result<CapturedVideoField, OfflineVideoError> {
+        let Self {
+            field_index,
+            retrace_at: now,
+            fb_offset: fb_offset_u32,
+            src_stride,
+            target_width,
+            target_height,
+            vi_blanked,
+        } = self;
+        let fb_offset = fb_offset_u32 as usize;
+        if !fb_offset.is_multiple_of(4) || fb_offset >= rdram.len() {
             return Err(OfflineVideoError::MidRunFieldCaptureFailed {
                 field_index,
                 retrace_at: now.get(),
                 reason: format!(
-                    "VI framebuffer {target_width}x{target_height} (stride {src_stride}) at \
-                     {fb_offset:#x}..{required_end:#x} extends past {} bytes of RDRAM",
+                    "VI framebuffer offset {fb_offset:#x} is unaligned or outside {} bytes of RDRAM",
                     rdram.len()
                 ),
             });
         }
-    }
-    let mut rgba = vec![0u8; target_width * target_height * 4];
-    if vi_blanked {
-        framebuffer::fill_opaque_black(&mut rgba);
-    } else {
-        framebuffer::rgba5551_to_rgba8888(
-            RdramView::from_storage(rdram),
-            RdramAddr::from_offset(fb_offset_u32),
-            src_stride,
+        if !vi_blanked && target_width > 0 && target_height > 0 {
+            let required_end = fb_offset
+                .saturating_add(
+                    target_height
+                        .saturating_sub(1)
+                        .saturating_mul(src_stride)
+                        .saturating_mul(2),
+                )
+                .saturating_add(target_width.saturating_mul(2));
+            if required_end > rdram.len() {
+                return Err(OfflineVideoError::MidRunFieldCaptureFailed {
+                    field_index,
+                    retrace_at: now.get(),
+                    reason: format!(
+                        "VI framebuffer {target_width}x{target_height} (stride {src_stride}) at \
+                         {fb_offset:#x}..{required_end:#x} extends past {} bytes of RDRAM",
+                        rdram.len()
+                    ),
+                });
+            }
+        }
+        let mut rgba = vec![0u8; target_width * target_height * 4];
+        if vi_blanked {
+            framebuffer::fill_opaque_black(&mut rgba);
+        } else {
+            framebuffer::rgba5551_to_rgba8888(
+                RdramView::from_storage(rdram),
+                RdramAddr::from_offset(fb_offset_u32),
+                src_stride,
+                target_width,
+                target_height,
+                &mut rgba,
+            );
+        }
+        Ok(CapturedVideoField::from_rgba(
+            field_index,
+            now,
             target_width,
             target_height,
-            &mut rgba,
-        );
+            vi_blanked,
+            rgba,
+        ))
     }
-    Ok(Some(CapturedVideoField::from_rgba(
-        field_index,
-        now,
-        target_width,
-        target_height,
-        vi_blanked,
-        rgba,
-    )))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1454,7 +1489,7 @@ impl ViRetraceTracker {
 /// `fn64_abi::set_audio_backend` before calling `boot_thread0`.
 pub fn drive_offline_flight_replay(
     bundle: &FlightRecorderBundle,
-    rdram: &[u8],
+    mut capture_rdram: impl FnMut(RdramScanout) -> Result<CapturedVideoField, OfflineVideoError>,
     input_handle: &FlightReplayInputHandle,
     audio_handle: &OfflineAudioCaptureHandle,
     config: &OfflineVideoConfig,
@@ -1501,13 +1536,13 @@ pub fn drive_offline_flight_replay(
         Ok(())
     };
 
-    let record_vi_if_retrace = |vi_tracker: &mut ViRetraceTracker,
-                                fields: &mut Vec<CapturedVideoField>,
-                                buffered_rgba_bytes: &mut usize,
-                                explicit_vi_ticks: u32,
-                                prev_vi_deadline: Option<u64>,
-                                all_polls_consumed: bool,
-                                trailing_fields_after_last_poll: &mut u64|
+    let mut record_vi_if_retrace = |vi_tracker: &mut ViRetraceTracker,
+                                    fields: &mut Vec<CapturedVideoField>,
+                                    buffered_rgba_bytes: &mut usize,
+                                    explicit_vi_ticks: u32,
+                                    prev_vi_deadline: Option<u64>,
+                                    all_polls_consumed: bool,
+                                    trailing_fields_after_last_poll: &mut u64|
      -> Result<bool, OfflineVideoError> {
         let ticks = vi_tracker.detect_retrace_ticks(explicit_vi_ticks, prev_vi_deadline)?;
         if ticks == 0 {
@@ -1517,7 +1552,7 @@ pub fn drive_offline_flight_replay(
         let allow_absent = fields.is_empty();
         let captured = capture_committed_vi_field(
             fields.len() as u64,
-            rdram,
+            &mut capture_rdram,
             config.overscan,
             allow_absent,
             vi_tracker.seen_backend_delivery,
@@ -2764,7 +2799,7 @@ mod tests {
 
             let result = drive_offline_flight_replay(
                 &bundle,
-                &rdram,
+                |scanout| scanout.capture(&rdram),
                 &input_handle,
                 &audio_handle,
                 &run_cfg,

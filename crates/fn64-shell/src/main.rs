@@ -4325,7 +4325,7 @@ mod game {
                     crate::present_policy::framebuffer_reason(
                         crate::present_policy::FramebufferFacts {
                             framebuffer_offset: fb_offset,
-                            rdram_len: self.rdram.bytes().len(),
+                            rdram_len: self.rdram.with_bytes(<[u8]>::len),
                         },
                     )
                 });
@@ -4347,16 +4347,19 @@ mod game {
                 let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |height| {
                     crate::present_policy::presented_height(height as usize)
                 });
-                self.present_cache.probe(
-                    self.present_cache_mode,
-                    policy,
-                    self.rdram.bytes(),
-                    fb_offset,
-                    src_stride,
-                    target_width,
-                    target_height,
-                    fn64_abi::vi_blanked(),
-                )
+                let vi_blanked = fn64_abi::vi_blanked();
+                self.rdram.with_bytes(|bytes| {
+                    self.present_cache.probe(
+                        self.present_cache_mode,
+                        policy,
+                        bytes,
+                        fb_offset,
+                        src_stride,
+                        target_width,
+                        target_height,
+                        vi_blanked,
+                    )
+                })
             };
             Some(receipt.with_probe_ns(
                 u64::try_from(probe_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -4752,17 +4755,14 @@ mod game {
                 let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |h| {
                     crate::present_policy::presented_height(h as usize)
                 });
-                let end = fb_offset + FB_BYTES;
-                let rdram = self.rdram.bytes();
-                let region: &[u8] = if end <= rdram.len() {
-                    &rdram[fb_offset..end]
-                } else if fb_offset < rdram.len() {
-                    &rdram[fb_offset..]
-                } else {
-                    return None;
-                };
                 let vi_blanked = fn64_abi::vi_blanked();
-                blank = vi_blanked || framebuffer::is_uniform(region);
+                blank = self.rdram.with_bytes(|bytes| {
+                    if fb_offset >= bytes.len() {
+                        return None;
+                    }
+                    let end = (fb_offset + FB_BYTES).min(bytes.len());
+                    Some(vi_blanked || framebuffer::is_uniform(&bytes[fb_offset..end]))
+                })?;
                 let src_stride = fn64_abi::vi_width().map_or(FB_WIDTH, |w| w as usize);
                 // Overscan is a display POLICY (see video_config.rs); the
                 // resize log reports the CLAMPED column count.
@@ -4787,28 +4787,31 @@ mod game {
                 if !vi_blanked {
                     self.guest_source_size = (target_width as u32, target_height as u32);
                 }
-                dependency = self.present_cache_mode.samples_dependencies().then(|| {
-                    framebuffer::PresentDependency::capture(
-                        self.rdram.bytes(),
-                        fb_offset,
-                        src_stride,
-                        self.fb_width,
-                        self.fb_height,
-                        vi_blanked,
-                    )
+                dependency = self.rdram.with_bytes(|bytes| {
+                    let dependency = self.present_cache_mode.samples_dependencies().then(|| {
+                        framebuffer::PresentDependency::capture(
+                            bytes,
+                            fb_offset,
+                            src_stride,
+                            self.fb_width,
+                            self.fb_height,
+                            vi_blanked,
+                        )
+                    });
+                    if vi_blanked {
+                        framebuffer::fill_opaque_black(&mut self.rgba);
+                    } else {
+                        framebuffer::rgba5551_to_rgba8888(
+                            fn64_runtime::RdramView::from_storage(bytes),
+                            fn64_runtime::RdramAddr::from_offset(fb_offset as u32),
+                            src_stride,
+                            self.fb_width,
+                            self.fb_height,
+                            &mut self.rgba,
+                        );
+                    }
+                    dependency
                 });
-                if vi_blanked {
-                    framebuffer::fill_opaque_black(&mut self.rgba);
-                } else {
-                    framebuffer::rgba5551_to_rgba8888(
-                        fn64_runtime::RdramView::from_storage(self.rdram.bytes()),
-                        fn64_runtime::RdramAddr::from_offset(fb_offset as u32),
-                        src_stride,
-                        self.fb_width,
-                        self.fb_height,
-                        &mut self.rgba,
-                    );
-                }
                 self.last_resident_post_vi = None;
                 self.rgba_holds_a_frame = true;
             }
@@ -6508,7 +6511,7 @@ mod game {
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
             let flow = self.emu_pump(endpoint);
             if let Some(driver) = self.audio_pack_driver.as_mut() {
-                driver.poll(self.rdram.bytes());
+                self.rdram.with_bytes(|bytes| driver.poll(bytes));
             }
             if let Some(driver) = self.rdram_watcher_driver.as_mut() {
                 let swap_count = fn64_abi::vi_swap_count();
@@ -6518,7 +6521,8 @@ mod game {
                 }
                 if swap_count > self.last_watcher_swap_count {
                     self.last_watcher_swap_count = swap_count;
-                    driver.poll(self.rdram.bytes(), swap_count);
+                    self.rdram
+                        .with_bytes(|bytes| driver.poll(bytes, swap_count));
                 }
             }
             if let Some(ctrl) = &self.wgpu_control {
@@ -6530,7 +6534,10 @@ mod game {
                     }
                     if swap_count > self.last_interp_swap_count {
                         self.last_interp_swap_count = swap_count;
-                        match ctrl.capture_guest_tick_transforms(self.rdram.bytes(), swap_count) {
+                        let capture = self.rdram.with_bytes(|bytes| {
+                            ctrl.capture_guest_tick_transforms(bytes, swap_count)
+                        });
+                        match capture {
                             Ok(_) => self.interp_capture_error_logged = false,
                             Err(err) if !self.interp_capture_error_logged => {
                                 self.interp_capture_error_logged = true;
@@ -7064,12 +7071,12 @@ mod game {
         config.overscan = shell.video.overscan;
         let timeline_result = {
             let shell_ref: &mut Shell = &mut shell;
-            let rdram = shell_ref.rdram.bytes();
+            let rdram = &mut shell_ref.rdram;
             let title_settings_slot = &mut shell_ref.title_settings;
             let video = &mut shell_ref.video;
             crate::flight_recorder::video::drive_offline_flight_replay(
                 &bundle,
-                rdram,
+                |scanout| rdram.with_bytes(|bytes| scanout.capture(bytes)),
                 &input_handle,
                 &audio_handle,
                 &config,
