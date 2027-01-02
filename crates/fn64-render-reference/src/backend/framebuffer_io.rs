@@ -8,7 +8,7 @@ use super::hidden_bits::*;
 
 /// Bytes of `rdram` a Rambus device can answer for. A staged XBUS or captured
 /// image carries its command words past the 8 MiB physical limit.
-fn installed_rdram_len(rdram: &[u8]) -> usize {
+pub(super) fn installed_rdram_len(rdram: &[u8]) -> usize {
     rdram.len().min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
 }
 
@@ -281,6 +281,7 @@ pub(super) fn trace_ir_color_image_write(
 /// so the common red/intensity lane is the byte written by the memory model.
 pub(super) fn write_intensity8_framebuffer(rdram: &mut [u8], start: usize, fb: &Framebuffer) {
     let pixel_count = (fb.width * fb.height) as usize;
+    let installed = installed_rdram_len(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(
         u32::try_from(start).expect("I8 framebuffer RDRAM offset exceeds u32"),
     );
@@ -291,7 +292,7 @@ pub(super) fn write_intensity8_framebuffer(rdram: &mut [u8], start: usize, fb: &
         else {
             break;
         };
-        if destination.offset() as usize >= view.len() {
+        if destination.offset() as usize >= installed {
             break;
         }
         view.write_u8(destination, fb.pixels[index * 4]);
@@ -303,6 +304,7 @@ pub(super) fn write_intensity8_framebuffer(rdram: &mut [u8], start: usize, fb: &
 /// this format does not use RDRAM hidden bits.
 pub(super) fn write_rgba8888_framebuffer(rdram: &mut [u8], start: usize, fb: &Framebuffer) {
     let pixel_count = (fb.width * fb.height) as usize;
+    let installed = installed_rdram_len(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(
         u32::try_from(start).expect("framebuffer RDRAM offset exceeds u32"),
     );
@@ -322,7 +324,7 @@ pub(super) fn write_rgba8888_framebuffer(rdram: &mut [u8], start: usize, fb: &Fr
         let Some(destination) = start.checked_add(byte_offset) else {
             break;
         };
-        if destination.offset() as usize + 4 > view.len() {
+        if destination.offset() as usize + 4 > installed {
             break;
         }
         let source = index * 4;

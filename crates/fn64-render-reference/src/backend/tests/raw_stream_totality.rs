@@ -398,12 +398,21 @@ fn images_above_physical_rdram_do_not_reach_hidden_bits() {
     let fill = [0xef30_0000, 0, 0xf700_0000, 0xffff_ffff, 0xf601_c01c, 0];
     // A staged command image extends past RDRAM.
     let mut rdram = vec![0; LIMIT as usize + 0x1000];
-    for address in [LIMIT, LIMIT - 16] {
-        let words = [&[0xff10_000f, address][..], &fill, &FULL_SYNC].concat();
-        submit(&mut backend(), &mut rdram, &words).unwrap();
-        assert!(rdram[LIMIT as usize..].iter().all(|byte| *byte == 0));
+    let tail = LIMIT as usize - 16;
+    // The fill covers eight of sixteen pixels per row, so 8-bit rows fill
+    // half of the resident tail.
+    for (name, descriptor, filled) in
+        [("RGBA16", 0x02, 16), ("RGBA32", 0x03, 16), ("I8", 0x11, 8), ("CI8", 0x09, 8)]
+    {
+        rdram[tail..].fill(0);
+        for address in [LIMIT, LIMIT - 16] {
+            let image = [0xff00_000f | descriptor << 19, address];
+            let words = [&image[..], &fill, &FULL_SYNC].concat();
+            submit(&mut backend(), &mut rdram, &words).unwrap();
+            assert!(rdram[LIMIT as usize..].iter().all(|byte| *byte == 0), "{name} {address:#x}");
+        }
+        assert!(rdram[tail..tail + filled].iter().all(|byte| *byte == 0xff), "{name}");
     }
-    assert!(rdram[LIMIT as usize - 16..LIMIT as usize].iter().all(|byte| *byte == 0xff));
     let words = [&[0xfe00_0000, LIMIT][..], &FULL_SYNC].concat();
     let error = submit(&mut backend(), &mut rdram, &words).unwrap_err();
     assert!(error.to_string().contains("has no resident halfword"), "{error}");

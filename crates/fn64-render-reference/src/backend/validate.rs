@@ -3,6 +3,7 @@ use crate::{
 };
 use fn64_render::RenderError;
 
+use super::framebuffer_io::installed_rdram_len;
 use super::*;
 
 pub(super) fn validate_reference_color_image(
@@ -36,7 +37,7 @@ pub(super) fn validate_reference_color_image(
             ),
         });
     }
-    if rdram.len().saturating_sub(target.address as usize) < bytes_per_pixel {
+    if installed_rdram_len(rdram).saturating_sub(target.address as usize) < bytes_per_pixel {
         return Err(RenderError::Backend {
             backend: "reference",
             reason: format!("G_SETCIMG {} base {:#010x} has no resident pixel", layout.name(), target.address),
