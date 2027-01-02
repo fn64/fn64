@@ -30,6 +30,7 @@ train = load("land-train")
 watch = load("main-watch")
 affected = load("pipeline-affected")
 light = load("gate-light")
+REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class Gate(unittest.TestCase):
@@ -60,9 +61,11 @@ class Gate(unittest.TestCase):
                            instructions_per_field=100, hd_fields=5, ws_fields=3, hd_sd_switches=0,
                            refusal_reasons={}, hd_picture_hashes=["a" * 64] * 5, pictures=["b" * 64] * 5, pack_overrides=0)
         self.status = 0
-        self.assertEqual(self.invoke("--write-baseline"), 0)
+        self.assertEqual(self.invoke("--write-baseline", "--bootstrap"), 0)
 
     def simulate(self, cmd, **kwargs):
+        if cmd[0] == "git":
+            return REAL_SUBPROCESS_RUN(cmd, **kwargs)
         if cmd[1] == "build-aot-probe":
             stamp = dict(fn64_sha=self.head, dirty="false", rom_sha256=gate.digest(cmd[3]))
             return subprocess.CompletedProcess(cmd, 0, json.dumps(stamp).encode())
@@ -330,6 +333,344 @@ class Gate(unittest.TestCase):
     def test_no_private_literals(self):
         for path in (Path(gate.__file__), gate.ROOT / "tools/k10-probe/src/flagship.rs"):
             self.assertIsNone(re.search(r"/Users/|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b", path.read_text()))
+
+    def test_build_identity_binds_artifacts_and_shard_backend(self):
+        work = self.root / "build-id"
+        sysroot = work / "sysroot"
+        (sysroot / "bin").mkdir(parents=True)
+        (sysroot / "bin" / "rustc").write_bytes(b"rustc-v1")
+        libdir = work / "libdir"
+        libdir.mkdir()
+        (libdir / "libstd.rlib").write_bytes(b"std-v1")
+        tools_bin = work / "tools-bin"
+        tools_bin.mkdir()
+        for tool in ("clang", "cc", "ld"):
+            p = tools_bin / tool
+            p.write_bytes(f"{tool}-v1".encode())
+            p.chmod(0o755)
+        sdk = work / "sdk"
+        (sdk / "System/Library/CoreServices").mkdir(parents=True)
+        (sdk / "SDKSettings.json").write_text('{"Version":"15.0"}')
+        (sdk / "System/Library/CoreServices/SystemVersion.plist").write_text("15.0")
+        binary = work / "fn64-discover"
+        binary.write_bytes(b"discover-v1")
+        artifact = work / "libk10.rlib"
+        artifact.write_bytes(b"k10-artifact-v1")
+        link_dir = work / "native-links"
+        link_dir.mkdir()
+        linked_lib = link_dir / "libhelper.a"
+        linked_lib.write_bytes(b"helper-v1")
+        host_jsonl = work / "host.jsonl"
+        host_jsonl.write_text("\n".join([
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "fn64-k10-probe 0.1.0",
+                "features": ["default"],
+                "profile": {"opt_level": "3"},
+                "filenames": [str(artifact)],
+            }),
+            json.dumps({
+                "reason": "build-script-executed",
+                "linked_paths": [f"native={link_dir}"],
+            }),
+        ]) + "\n")
+
+        def fake_query(cmd, **kwargs):
+            if cmd == ("rustc", "--print", "sysroot"):
+                return str(sysroot) + "\n"
+            if cmd == ("rustc", "--print", "target-libdir"):
+                return str(libdir) + "\n"
+            if cmd == ("rustc", "-vV"):
+                return "rustc 1.100.0\n"
+            if cmd[:2] == ("xcrun", "--find"):
+                return str(tools_bin / cmd[2]) + "\n"
+            if cmd == ("xcrun", "--show-sdk-path"):
+                return str(sdk) + "\n"
+            raise AssertionError(f"unexpected query: {cmd}")
+
+        base_env = {"PATH": str(tools_bin)}
+        with (patch.dict(os.environ, base_env, clear=True),
+              patch.object(subprocess, "check_output", side_effect=fake_query)):
+            id1 = gate.build_identity(binary, host_jsonl)
+            self.assertTrue(gate.hex_id(id1, 64))
+            self.assertEqual(gate.build_identity(binary, host_jsonl), id1)
+
+            # Mutating one compiler artifact MUST change the digest.
+            artifact.write_bytes(b"k10-artifact-v2-mutated")
+            id_art = gate.build_identity(binary, host_jsonl)
+            self.assertNotEqual(id_art, id1)
+            artifact.write_bytes(b"k10-artifact-v1")
+            self.assertEqual(gate.build_identity(binary, host_jsonl), id1)
+
+            # Mutating one linked native archive MUST change the digest.
+            linked_lib.write_bytes(b"helper-v2-mutated")
+            self.assertNotEqual(gate.build_identity(binary, host_jsonl), id1)
+            linked_lib.write_bytes(b"helper-v1")
+
+        # Changing FN64_SHARD_BACKEND MUST change the digest.
+        with (patch.dict(os.environ, {**base_env, "FN64_SHARD_BACKEND": "c"}, clear=True),
+              patch.object(subprocess, "check_output", side_effect=fake_query)):
+            id_c = gate.build_identity(binary, host_jsonl)
+        with (patch.dict(os.environ, {**base_env, "FN64_SHARD_BACKEND": "rust"}, clear=True),
+              patch.object(subprocess, "check_output", side_effect=fake_query)):
+            id_rust = gate.build_identity(binary, host_jsonl)
+        self.assertEqual(len({id1, id_c, id_rust}), 3)
+
+        # PGO flags disable driver cache reuse.
+        with (patch.dict(os.environ, {**base_env, "RUSTFLAGS": "-Cprofile-use=/tmp/pgo"}, clear=True),
+              patch.object(subprocess, "check_output", side_effect=fake_query)):
+            self.assertIsNone(gate.build_identity(binary, host_jsonl))
+
+    def test_pack_must_change_4x_picture_and_cannot_be_waived(self):
+        orig_simulate = self.simulate
+
+        def same_hd_pack(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and len(cmd) == 7:
+                rep = json.loads(cmd[5].read_text())
+                rep["pack_overrides"] = 5
+                rep["hd_picture_hashes"] = list(self.record["hd_picture_hashes"])
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", same_hd_pack):
+            self.assertEqual(self.invoke(), 1)
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-regression", "123", "tracked"),
+                1,
+            )
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "123", "tracked"),
+                1,
+            )
+        self.assertFalse(self.policy.read()["waivers"])
+        self.assertFalse(self.policy.read().get("hd_picture_changes"))
+
+    def test_allow_hd_picture_change_grants_only_4x_hd_pictures(self):
+        # Unsigned run refuses --allow-hd-picture-change.
+        self.assertEqual(self.invoke("--allow-hd-picture-change", "1478", "widescreen"), 2)
+
+        orig_simulate = self.simulate
+
+        def hd_upgrade_sim(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship":
+                rep = json.loads(cmd[5].read_text())
+                if len(cmd) == 7:
+                    rep["hd_picture_hashes"] = ["e" * 64] * 5
+                elif gate.digest(cmd[2]) == self.rom:
+                    rep["hd_picture_hashes"] = ["d" * 64] * 5
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        args = ("--receipt", str(self.receipt), "--allow-hd-picture-change")
+        with patch.object(self, "simulate", hd_upgrade_sim):
+            # Without the grant, 4x HD picture change fails.
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+            # --allow-regression cannot waive 4x HD picture changes.
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-regression", "1478", "widescreen"),
+                1,
+            )
+            # Invalid card numbers or blank reasons fail with exit 2.
+            self.assertEqual(self.invoke(*args, "0", "widescreen"), 2)
+            self.assertEqual(self.invoke(*args, "1478", "   "), 2)
+            # Valid grant admits ONLY the observed 4x HD picture changes.
+            self.assertEqual(self.invoke(*args, "#1478", "widescreen skyboxes"), 0)
+            card = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(card, self.head, "run", self.policy))
+            self.assertEqual(len(card["hd_picture_changes"]), 1)
+            self.assertEqual(card["hd_picture_changes"][0]["card"], "1478")
+            self.assertEqual(card["waivers"], [])
+            # Tampered MAC must fail validation.
+            self.assertFalse(train.valid_flagship(dict(card, mac="0" * 64), self.head, "run", self.policy))
+            # Restack carries the grant; expiry revokes it.
+            source = self.head
+            self.head = "f" * 40
+            self.record.update(engine_sha=self.head)
+            self.policy.restack(source, self.head)
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 0)
+            restacked = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(restacked, self.head, "run", self.policy))
+            with patch.object(time, "time", return_value=card["hd_picture_changes"][0]["expires"]):
+                self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+                self.assertFalse(train.valid_flagship(restacked, self.head, "run", self.policy))
+
+            # Expanding to an ungranted scene under the same card MUST fail.
+            self.head = source
+            self.record.update(engine_sha=self.head)
+            with patch.dict(self.record, hd_picture_hashes=["9" * 64] * 5):
+                self.assertEqual(self.invoke(*args, "1478", "widescreen skyboxes"), 1)
+
+            # NEVER waives 1x picture mismatch, native drop, missing HD, crash, or unwaived metrics.
+            for bad in (
+                dict(pictures=["c" * 64] * 5),
+                dict(native_instructions=0),
+                dict(play_native_share=0.1),
+                dict(hd_picture_hashes=[None] * 5),
+                dict(ws_fields=2),
+            ):
+                with self.subTest(bad=bad), patch.dict(self.record, bad):
+                    self.assertEqual(self.invoke(*args, "1479", "cannot waive"), 1)
+            for self.status in ("hang", -6, 1):
+                self.assertEqual(self.invoke(*args, "1479", "cannot waive"), 1)
+            self.status = 0
+            self.assertNotIn("1479", self.policy.read().get("hd_picture_changes", {}))
+
+            # Combined --allow-hd-picture-change + --allow-regression admits both classes when both authorized.
+            with patch.dict(self.record, ws_fields=2):
+                self.assertEqual(
+                    self.invoke(
+                        "--receipt", str(self.receipt),
+                        "--allow-hd-picture-change", "1478", "widescreen skyboxes",
+                        "--allow-regression", "1480", "tracked ws metric",
+                    ),
+                    0,
+                )
+                both = json.loads(self.receipt.read_bytes())
+                self.assertTrue(train.valid_flagship(both, self.head, "run", self.policy))
+
+    def test_pre_push_flagship_check_blocks_expired_waiver_before_push(self):
+        # Removing Train.land()'s final pre-push flagship guard would let this push
+        # advance origin/main after the waiver expires between gated() and push().
+        work = self.root / "pre-push-repo"
+        bare = self.root / "pre-push-origin.git"
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", *args], cwd=cwd, env=git_env, text=True).strip()
+
+        git(self.root, "init", "-q", "--bare", "-b", "main", str(bare))
+        git(self.root, "clone", "-q", str(bare), str(work))
+        (work / "README.md").write_text("base\n")
+        git(work, "add", ".")
+        git(work, "commit", "-qm", "base")
+        git(work, "push", "-q", "origin", "main")
+        base_main = git(work, "rev-parse", "origin/main")
+
+        code = work / "crates/fn64-audio/src/lib.rs"
+        code.parent.mkdir(parents=True)
+        code.write_text("pub fn x() {}\n")
+        git(work, "add", "crates")
+        git(work, "commit", "-qm", "engine change")
+        head = git(work, "rev-parse", "HEAD")
+        tree = git(work, "rev-parse", "HEAD^{tree}")
+
+        t = train.Train(work, gate="true")
+        state = self.policy.read()
+        self.policy = t.flagship_policy()
+        self.policy.pin(state["panel_sha256"], state["baseline_sha256"])
+        self.head = head
+        self.record.update(engine_sha=head, ws_fields=2)
+        self.assertEqual(
+            self.invoke("--receipt", str(self.receipt), "--allow-regression", "999", "expiring waiver"),
+            0,
+        )
+        card = json.loads(self.receipt.read_bytes())
+        expires = card["waivers"][0]["expires"]
+        log_file = self.root / "gate.log"
+        log_file.write_text("ok\n")
+        meta = dict(head=head, steps=1, run_id="run", log=str(log_file), holder="test", flagship=card)
+        t.record_receipt(tree, meta)
+        key = t.enqueue("test", head, os.getpid())
+        entries, ejected = t.claim(key)
+        self.assertEqual(len(entries), 1)
+
+        # Advance time to waiver expiry immediately after gated() succeeds, right before push().
+        now = [expires - 10]
+        orig_gated = t.gated
+
+        def expire_after_gate(tip, receipts=True):
+            ok = orig_gated(tip, receipts=receipts)
+            now[0] = expires
+            return ok
+
+        with (patch.object(train.time, "time", side_effect=lambda: now[0]),
+              patch.object(t, "gated", side_effect=expire_after_gate),
+              patch.object(t, "push", wraps=t.push) as push_spy):
+            with self.assertRaisesRegex(RuntimeError, "missing or expired flagship evidence at push"):
+                t.land(entries, ejected)
+            push_spy.assert_not_called()
+        self.assertEqual(git(work, "rev-parse", "refs/remotes/origin/main"), base_main)
+        self.assertEqual(git(bare, "rev-parse", "refs/heads/main"), base_main)
+
+    def test_write_baseline_advance_requires_origin_main_and_audits(self):
+        t, head, _tree, _meta = self.engine_fixture()
+        # Start from a fresh policy/baseline directory bound to the real git repo in self.root.
+        fresh = self.root / "fresh-panel"
+        fresh.mkdir()
+        (fresh / "private-input").write_bytes(b"fixture")
+        (fresh / "pads").write_text(json.dumps([[1, 0, 0]] * 5))
+        s = dict(rom="private-input", script="pads", pins=[1, 2, 3, 4, 5])
+        scenes = {self.rom: dict(s, pack="private-input")}
+        for i in range(5):
+            path = fresh / f"fixture-{i}"
+            path.write_text(str(i))
+            scenes[gate.digest(path)] = dict(s, rom=path.name)
+        self.panel = fresh / "panel.json"
+        self.panel.write_text(json.dumps(dict(schema="fn64.flagship.v1", scenes=scenes)))
+        policy_dir = fresh / "policy-state"
+        policy_dir.mkdir()
+        self.policy = train.FlagshipPolicy(policy_dir, self.root, t.receipt_key())
+        self.enterContext(patch.object(gate, "CANONICAL", self.panel))
+
+        # 1. Initial bootstrap on an unmerged branch commit fails without --bootstrap.
+        self.assertEqual(self.invoke("--write-baseline"), 2)
+        self.assertFalse((fresh / "baseline.json").exists())
+        # Initial bootstrap succeeds with --bootstrap when absent and logs an audit entry.
+        self.assertEqual(self.invoke("--write-baseline", "--bootstrap"), 0)
+        self.assertTrue((fresh / "baseline.json").is_file())
+        first_sha = gate.digest(fresh / "baseline.json")
+
+        # 2. Once pinned: bare --write-baseline, --bootstrap, and --advance off origin/main ALL fail.
+        self.assertEqual(self.invoke("--write-baseline"), 2)
+        self.assertEqual(self.invoke("--write-baseline", "--bootstrap"), 2)
+        self.assertEqual(self.invoke("--write-baseline", "--advance", "unmerged branch"), 2)
+        self.assertEqual(self.invoke("--write-baseline", "--advance", "   "), 2)
+        # Even archiving baseline.json cannot bypass origin/main reachability once policy is pinned.
+        saved_baseline = (fresh / "baseline.json").read_bytes()
+        (fresh / "baseline.json").unlink()
+        self.assertEqual(self.invoke("--write-baseline", "--bootstrap"), 2)
+        self.assertEqual(self.invoke("--write-baseline", "--advance", "still unmerged"), 2)
+        (fresh / "baseline.json").write_bytes(saved_baseline)
+
+        # 3. Advance origin/main to include HEAD; dirty checkout still fails (exit 3).
+        subprocess.check_call(["git", "update-ref", train.MAIN_REF, head], cwd=self.root)
+        with (patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID="run"),
+              patch.object(sys, "platform", "darwin"),
+              patch.object(subprocess, "check_output", side_effect=[head, b" M dirty.rs\n"]),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(
+                gate.main(["--panel", str(self.panel), "--write-baseline", "--advance", "dirty"]),
+                3,
+            )
+
+        # 4. Clean commit reachable from origin/main advances baseline, archives prior copy, and audits.
+        self.record.update(hd_picture_hashes=["f" * 64] * 5)
+        self.assertEqual(self.invoke("--write-baseline", "--advance", "advance for #1478"), 0)
+        new_sha = gate.digest(fresh / "baseline.json")
+        self.assertNotEqual(new_sha, first_sha)
+        archives = list((fresh / "baseline-archive").glob("baseline-*.json"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(gate.digest(archives[0]), first_sha)
+        updates = [json.loads(line) for line in (fresh / "baseline-updates.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual([u["action"] for u in updates], ["bootstrap", "advance"])
+        self.assertEqual(updates[1]["previous_baseline_sha256"], first_sha)
+        self.assertEqual(updates[1]["baseline_sha256"], new_sha)
+        self.assertEqual(updates[1]["archived_baseline"], archives[0].name)
+        self.assertEqual(updates[1]["reason"], "advance for #1478")
+        self.assertTrue(updates[1]["on_origin_main"])
+        policy_audit = [json.loads(line) for line in self.policy.audit_path.read_text().splitlines() if line.strip()]
+        self.assertEqual([r["action"] for r in policy_audit], ["bootstrap", "advance"])
+        self.assertTrue(all(self.policy.authentic(r) for r in policy_audit))
 
 
 if __name__ == "__main__":

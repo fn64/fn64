@@ -291,6 +291,27 @@ def real_failing_jobs(jobs):
     return real, tracked
 
 
+def _scheduled_failure_push_workflows(red_rec):
+    """When a failed scheduled-main.yml run failed exclusively in jobs covered by push
+    workflows (`ci / ...` or `portable / ...`), return the set of those push workflow
+    filenames; otherwise return None so sanitizers, startup failures, timeouts, unknown
+    jobs, or unreadable job lists are never superseded by push CI."""
+    if not isinstance(red_rec, dict) or red_rec.get("conclusion") != "failure":
+        return None
+    if red_rec.get("jobs_err") or not red_rec.get("failing_jobs"):
+        return None
+    needed = set()
+    for job in red_rec["failing_jobs"]:
+        name = str(job.get("name") or "")
+        if name.startswith("ci / "):
+            needed.add("ci.yml")
+        elif name.startswith("portable / "):
+            needed.add("portable-tests.yml")
+        else:
+            return None
+    return needed or None
+
+
 def evaluate_main_ci(
     *,
     repo=None,
@@ -298,6 +319,7 @@ def evaluate_main_ci(
     branch=CI_DEFAULT_BRANCH,
     limit=CI_RUN_LIMIT,
     allow_red_ci=False,
+    main_head=None,
     runner=None,
     timeout=CI_GH_TIMEOUT_S,
     retries=CI_GH_RETRIES,
@@ -399,13 +421,17 @@ def evaluate_main_ci(
     # green scheduled-main.yml run supersedes older push-triggered runs of those two workflows.
     green_scheduled = None
     scheduled_verdict = None
+    scheduled_sel_info = None
     if CI_SCHEDULED_WORKFLOW in fetched:
         sched_sel, sched_in_prog = fetched[CI_SCHEDULED_WORKFLOW]
+        scheduled_sel_info = (sched_sel, sched_in_prog)
         if sched_sel is not None:
             scheduled_verdict = judge_workflow(CI_SCHEDULED_WORKFLOW, sched_sel, sched_in_prog)
             if scheduled_verdict[0] and sched_sel.get("createdAt"):
                 green_scheduled = (_run_sort_key(sched_sel), str(sched_sel.get("headSha") or ""))
 
+    push_verdicts = {}
+    deferred_sched_red = None
     for wf in wf_list:
         if wf not in fetched:
             continue
@@ -421,7 +447,7 @@ def evaluate_main_ci(
                 if is_ok:
                     ok_parts.append(ok_note)
                 else:
-                    red_runs.append(red_rec)
+                    deferred_sched_red = (selected, in_progress, red_rec)
             continue
 
         if wf in CI_PUSH_WORKFLOWS and green_scheduled is not None:
@@ -436,10 +462,51 @@ def evaluate_main_ci(
             continue
 
         is_ok, ok_note, red_rec = judge_workflow(wf, selected, in_progress)
+        if wf in CI_PUSH_WORKFLOWS:
+            push_verdicts[wf] = (selected, is_ok)
         if is_ok:
             ok_parts.append(ok_note)
         else:
             red_runs.append(red_rec)
+
+    # Symmetric check: an older-SHA scheduled-main.yml failure whose failed jobs were ONLY
+    # push-covered `ci / ...` or `portable / ...` jobs (never sanitizers, timeouts, startup
+    # failures, or failures on current origin/main HEAD) is superseded when every checked push
+    # workflow is already GREEN on a strictly newer run for a different commit.
+    if deferred_sched_red is not None:
+        sched_sel, sched_in_prog, sched_red_rec = deferred_sched_red
+        sched_sha = str(sched_sel.get("headSha") or "")
+        needed_push = _scheduled_failure_push_workflows(sched_red_rec)
+        required_push = ((CI_PUSH_WORKFLOWS & set(wf_list)) | needed_push) if needed_push else set()
+        superseded = (
+            bool(needed_push)
+            and bool(sched_sha)
+            and bool(sched_sel.get("createdAt"))
+            and not (main_head and sched_sha == main_head)
+            and not query_errors
+            and bool(required_push)
+            and all(
+                pwf in push_verdicts
+                and push_verdicts[pwf][1] is True
+                and bool(push_verdicts[pwf][0].get("createdAt"))
+                and bool(push_verdicts[pwf][0].get("headSha"))
+                and str(push_verdicts[pwf][0].get("headSha") or "") != sched_sha
+                and _run_sort_key(push_verdicts[pwf][0]) > _run_sort_key(sched_sel)
+                for pwf in required_push
+            )
+        )
+        if superseded:
+            in_prog_note = f" [{sched_in_prog} in progress]" if sched_in_prog else ""
+            by = ", ".join(
+                f"{pwf} @ {str(push_verdicts[pwf][0].get('headSha') or '')[:8]}"
+                for pwf in sorted(required_push)
+            )
+            ok_parts.insert(
+                0,
+                f"{CI_SCHEDULED_WORKFLOW}: older failure @ {sched_sha[:8]} superseded by newer green push CI ({by}){in_prog_note}",
+            )
+        else:
+            red_runs.insert(0, sched_red_rec)
 
     if red_runs:
         lines = []
@@ -827,6 +894,7 @@ def flagship_paths(paths):
 
 WEEK = 7 * 86400
 WAIVABLE = re.compile(r"scene [1-6](?: \+ pack)? (?:hd_fields|ws_fields|HD/SD switches|instructions/field)")
+HD_PICTURE_CHANGE = re.compile(r"scene [1-6](?: \+ pack)? HD picture mismatch")
 
 
 def card_number(value):
@@ -840,6 +908,7 @@ class FlagshipPolicy:
 
     def __init__(self, directory, cwd, key):
         self.path = directory / ".flagship.json"
+        self.audit_path = directory / ".flagship-audit.jsonl"
         self.cwd = cwd
         self.key = key
 
@@ -848,6 +917,16 @@ class FlagshipPolicy:
 
     def authentic(self, doc):
         return hmac.compare_digest(str(doc.get("mac", "")), Train.receipt_mac(self.key, doc))
+
+    def is_pinned(self):
+        return self.path.exists() or self.path.with_suffix(".initialized").exists()
+
+    def commit_on_origin_main(self, head):
+        return (
+            isinstance(head, str)
+            and re.fullmatch(r"[a-f0-9]{40}", head) is not None
+            and git("merge-base", "--is-ancestor", head, MAIN_REF, cwd=self.cwd, check=False).returncode == 0
+        )
 
     def read(self):
         state = json.loads(self.path.read_bytes())
@@ -861,36 +940,83 @@ class FlagshipPolicy:
         # the first issuance before deciding whether their card already exists.
         with self.path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            created_init = False
             if initialize and not self.path.exists():
-                self.path.with_suffix(".initialized").touch(exist_ok=False)
+                if self.path.with_suffix(".initialized").exists():
+                    raise FileExistsError(self.path.with_suffix(".initialized"))
                 state = dict(schema="flagship-policy-v1", waivers={}, restacks=[])
+                created_init = True
             else:
                 state = self.read()
             yield state
             signed = self.sign(state)
             if signed != state:
+                if created_init:
+                    self.path.with_suffix(".initialized").touch(exist_ok=False)
                 tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(signed))
                 os.replace(tmp, self.path)
 
-    def pin(self, panel, baseline):
+    def _append_audit(self, entry):
+        signed = self.sign(entry)
+        fd = os.open(self.audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(json.dumps(signed, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def pin(self, panel, baseline, *, head=None, allow_bootstrap=False, reason=None):
+        audit_entry = None
         with self.edit(initialize=True) as state:
+            was_pinned = "panel_sha256" in state and "baseline_sha256" in state
+            prev_panel = state.get("panel_sha256")
+            prev_baseline = state.get("baseline_sha256")
+            prev_head = state.get("baseline_head")
+            if was_pinned:
+                if not self.commit_on_origin_main(head):
+                    raise ValueError("re-pinning an existing baseline requires a commit reachable from origin/main")
+                action = "advance"
+            else:
+                if head is not None and not allow_bootstrap and not self.commit_on_origin_main(head):
+                    raise ValueError("initial baseline pin requires a commit reachable from origin/main (or --bootstrap when absent)")
+                action = "bootstrap"
             state.update(panel_sha256=panel, baseline_sha256=baseline)
+            if head is not None:
+                state["baseline_head"] = head
+            audit_entry = {
+                "schema": "flagship-policy-audit-v1",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "action": action,
+                "head": head,
+                "previous_head": prev_head,
+                "previous_panel_sha256": prev_panel,
+                "panel_sha256": panel,
+                "previous_baseline_sha256": prev_baseline,
+                "baseline_sha256": baseline,
+                "reason": reason,
+            }
+        self._append_audit(audit_entry)
 
     @staticmethod
     def matches(state, panel, baseline):
         return state["panel_sha256"] == panel and state["baseline_sha256"] == baseline
 
-    def active(self, state, head):
+    def _active_grants(self, state, head, bucket, restack_key):
         now = time.time()
-        for w in state["waivers"].values():
-            if not (w["issued"] <= now < w["expires"] == w["issued"] + WEEK
-                    and self.matches(state, w["panel_sha256"], w["baseline_sha256"])):
+        for g in (state.get(bucket) or {}).values():
+            if not (g["issued"] <= now < g["expires"] == g["issued"] + WEEK
+                    and self.matches(state, g["panel_sha256"], g["baseline_sha256"])):
                 continue
-            roots = [w["head"]] + [tip for card, tip in state["restacks"] if card == w["card"]]
+            roots = [g["head"]] + [tip for card, tip in (state.get(restack_key) or []) if card == g["card"]]
             if head in roots or any(git("merge-base", "--is-ancestor", root, head, cwd=self.cwd,
                                        check=False).returncode == 0 for root in roots):
-                yield w
+                yield g
+
+    def active(self, state, head):
+        yield from self._active_grants(state, head, "waivers", "restacks")
+
+    def active_hd_picture_changes(self, state, head):
+        yield from self._active_grants(state, head, "hd_picture_changes", "hd_picture_restacks")
 
     def restack(self, source, tip):
         with self.edit() as state:
@@ -898,12 +1024,26 @@ class FlagshipPolicy:
                 pair = [w["card"], tip]
                 if pair not in state["restacks"]:
                     state["restacks"].append(pair)
+            for g in self.active_hd_picture_changes(state, source):
+                pair = [g["card"], tip]
+                restacks = state.setdefault("hd_picture_restacks", [])
+                if pair not in restacks:
+                    restacks.append(pair)
 
     @staticmethod
     def covers(grants, limits):
         return bool(limits) and all(WAIVABLE.fullmatch(name) and type(delta) is int and delta > 0
                                     and any(w["limits"].get(name, 0) >= delta for w in grants)
                                     for name, delta in limits.items())
+
+    @staticmethod
+    def covers_hd_picture_changes(grants, scenes):
+        return bool(scenes) and all(
+            isinstance(name, str)
+            and HD_PICTURE_CHANGE.fullmatch(name) is not None
+            and any(name in (g.get("scenes") or ()) for g in grants)
+            for name in scenes
+        )
 
     @staticmethod
     def check_request(request):
@@ -927,6 +1067,27 @@ class FlagshipPolicy:
             grants = [w for w in self.active(state, head) if w["limits"].keys() & limits.keys()]
             return grants if self.covers(grants, limits) else []
 
+    def authorize_hd_picture_change(self, head, scenes, request):
+        ordered = sorted(set(scenes))
+        if not ordered or not all(isinstance(name, str) and HD_PICTURE_CHANGE.fullmatch(name) for name in ordered):
+            return []
+        with self.edit() as state:
+            if request:
+                number, reason = self.check_request(request)
+                now = int(time.time())
+                bucket = state.setdefault("hd_picture_changes", {})
+                g = bucket.setdefault(number, dict(
+                    card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
+                    scenes=ordered, kind="hd_picture_change",
+                    panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
+                if g["reason"] != reason or g not in self.active_hd_picture_changes(state, head):
+                    raise ValueError("expired or conflicting HD picture change grant")
+            grants = [
+                g for g in self.active_hd_picture_changes(state, head)
+                if set(g.get("scenes") or ()) & set(ordered)
+            ]
+            return grants if self.covers_hd_picture_changes(grants, ordered) else []
+
 
 def valid_flagship(card, head, run_id, policy=None):
     if (not policy or not isinstance(card, dict) or not policy.authentic(card)
@@ -941,11 +1102,33 @@ def valid_flagship(card, head, run_id, policy=None):
         state = policy.read()
         if not policy.matches(state, card["panel_sha256"], card["baseline_sha256"]):
             return False
-        if not card["failures"]:
-            return not card.get("waivers") and not card.get("limits")
-        grants = list(policy.active(state, head))
-        return (isinstance(card["waivers"], list) and all(w in grants for w in card["waivers"])
-                and set(card["limits"]) == set(card["failures"]) and policy.covers(card["waivers"], card["limits"]))
+        failures = card["failures"]
+        if not all(isinstance(f, str) for f in failures) or len(set(failures)) != len(failures):
+            return False
+        hd_grants = card.get("hd_picture_changes")
+        if hd_grants is not None and not isinstance(hd_grants, list):
+            return False
+        if not failures:
+            return not card.get("waivers") and not card.get("limits") and not hd_grants
+        hd_failures = [f for f in failures if HD_PICTURE_CHANGE.fullmatch(f)]
+        metric_failures = [f for f in failures if not HD_PICTURE_CHANGE.fullmatch(f)]
+        if metric_failures:
+            grants = list(policy.active(state, head))
+            if not (isinstance(card.get("waivers"), list) and isinstance(card.get("limits"), dict)
+                    and all(w in grants for w in card["waivers"])
+                    and set(card["limits"]) == set(metric_failures)
+                    and policy.covers(card["waivers"], card["limits"])):
+                return False
+        elif card.get("waivers") or card.get("limits"):
+            return False
+        if hd_failures:
+            active_hd = list(policy.active_hd_picture_changes(state, head))
+            if not (isinstance(hd_grants, list) and all(g in active_hd for g in hd_grants)
+                    and policy.covers_hd_picture_changes(hd_grants, hd_failures)):
+                return False
+        elif hd_grants:
+            return False
+        return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -3025,6 +3208,48 @@ def self_test_part(part, tmp):
         assert not t.full_receipt(tree), "a full-scope receipt listing skipped lanes was accepted"
         (t.receipts / tree).write_text(good)
 
+        # FlagshipPolicy: audited baseline re-pinning requires origin/main reachability, and
+        # --allow-hd-picture-change grants cover ONLY 4x HD picture mismatches (never 1x/native/tampered).
+        fp_dir = tmp / "fp-policy"
+        fp_dir.mkdir()
+        fp = FlagshipPolicy(fp_dir, main, t.receipt_key())
+        main_tip = git("rev-parse", MAIN_REF, cwd=main)
+        unmerged = lane("fp-unmerged", "x\n")
+        unmerged_sha = git("rev-parse", "HEAD", cwd=unmerged)
+        p_sha, b1_sha, b2_sha, c_sha = "1" * 64, "2" * 64, "3" * 64, "4" * 64
+        try:
+            fp.pin(p_sha, b1_sha, head=unmerged_sha)
+            raise AssertionError("initial pin off origin/main succeeded without bootstrap")
+        except ValueError:
+            pass
+        fp.pin(p_sha, b1_sha, head=main_tip, reason="initial")
+        try:
+            fp.pin(p_sha, b2_sha, head=unmerged_sha, allow_bootstrap=True, reason="bad")
+            raise AssertionError("re-pinning off origin/main succeeded")
+        except ValueError:
+            pass
+        fp.pin(p_sha, b2_sha, head=main_tip, reason="advance")
+        audit_rows = [json.loads(line) for line in fp.audit_path.read_text().splitlines() if line.strip()]
+        assert [r["action"] for r in audit_rows] == ["bootstrap", "advance"], audit_rows
+        assert all(fp.authentic(r) for r in audit_rows), "unsigned flagship policy audit row"
+
+        hd_scene = ["scene 2 HD picture mismatch"]
+        assert fp.authorize_hd_picture_change(unmerged_sha, ["scene 2 picture mismatch"], ["1478", "bad"]) == []
+        hd_grants = fp.authorize_hd_picture_change(unmerged_sha, hd_scene, ["1478", "widescreen skybox"])
+        assert len(hd_grants) == 1 and hd_grants[0]["kind"] == "hd_picture_change", hd_grants
+        hd_card = fp.sign(dict(
+            engine_sha=unmerged_sha, panel_sha256=p_sha, card_sha256=c_sha, baseline_sha256=b2_sha,
+            run_id="hd-run", failures=hd_scene, exit=0, scenes=6, packs=1, waivers=[], limits={},
+            hd_picture_changes=hd_grants,
+        ))
+        assert valid_flagship(hd_card, unmerged_sha, "hd-run", fp), "valid HD picture change receipt rejected"
+        bad_1x_card = fp.sign(dict(hd_card, failures=["scene 2 picture mismatch"]))
+        assert not valid_flagship(bad_1x_card, unmerged_sha, "hd-run", fp), "1x picture mismatch accepted by HD grant"
+        tampered_hd = dict(hd_card, mac="0" * 64)
+        assert not valid_flagship(tampered_hd, unmerged_sha, "hd-run", fp), "tampered HD receipt accepted"
+        with patch.object(time, "time", return_value=hd_grants[0]["expires"]):
+            assert not valid_flagship(hd_card, unmerged_sha, "hd-run", fp), "expired HD receipt accepted"
+
     if part == "signals":
         # Leftovers in the train worktree: an untracked file that a later lane adds as a
         # tracked path, a stale rebase-merge dir, then a train worktree with no .git file.
@@ -3934,6 +4159,8 @@ def main(argv):
     cc.add_argument("--branch", default=CI_DEFAULT_BRANCH)
     cc.add_argument("--workflow", action="append", dest="workflows",
                     help="workflow file/name/id to check (repeatable; defaults to scheduled-main.yml, ci.yml, portable-tests.yml)")
+    cc.add_argument("--main-head", default=None,
+                    help="optional 40-hex origin/main HEAD SHA (defaults to refs/remotes/origin/main when in a git checkout)")
     cc.add_argument("--allow-red-ci", action="store_true",
                     help="allow landing despite red main CI (strictly for CI-recovery commits; always logged)")
     hr = sub.add_parser("has-receipt")
@@ -3975,11 +4202,17 @@ def main(argv):
             workflows = tuple(w.strip() for w in os.environ["FN64_CI_WORKFLOWS"].split(",") if w.strip())
         else:
             workflows = CI_DEFAULT_WORKFLOWS
+        main_head = ns.main_head
+        if main_head is None:
+            r_head = git("rev-parse", "--verify", "-q", f"{MAIN_REF}^{{commit}}", cwd=os.getcwd(), check=False)
+            if r_head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", r_head.stdout.strip()):
+                main_head = r_head.stdout.strip()
         rc, msg = evaluate_main_ci(
             repo=ns.repo,
             workflows=workflows,
             branch=ns.branch,
             allow_red_ci=bool(ns.allow_red_ci or env_allow),
+            main_head=main_head,
         )
         print(msg, file=sys.stderr)
         return rc

@@ -319,10 +319,25 @@ def window(q: dict, day: datetime) -> tuple[datetime, datetime]:
 
 # --- alerts -----------------------------------------------------------------------
 
-def raise_alert(night: Path | None, what: str) -> None:
-    """Loud: FAILED marker, alerts.jsonl line, macOS notification, stderr."""
-    rec = {"at": utc_now().isoformat(timespec="seconds"), "night": night.name if night else None, "alert": what}
+def raise_alert(night: Path | None, what: str, *, alert_key: str | None = None) -> bool:
+    """Loud: FAILED marker, alerts.jsonl line, macOS notification, stderr.
+
+    When `alert_key` is provided and already present in `ALERTS`, skip duplicate
+    emission and return False so replayed runs never double-alert."""
     private_dir(HOME)
+    if alert_key is not None and ALERTS.is_file():
+        for line in ALERTS.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                existing = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(existing, dict) and existing.get("alert_key") == alert_key:
+                return False
+    rec = {"at": utc_now().isoformat(timespec="seconds"), "night": night.name if night else None, "alert": what}
+    if alert_key is not None:
+        rec["alert_key"] = alert_key
     append_jsonl(ALERTS, rec)
     if night is not None:
         (night / "FAILED").write_text(what + "\n")
@@ -331,6 +346,7 @@ def raise_alert(night: Path | None, what: str) -> None:
         text = what.replace("\\", "/").replace('"', "'")[:200]
         subprocess.run(["osascript", "-e", f'display notification "{text}" with title "fn64 nightly FAILED" sound name "Basso"'],
                        capture_output=True)
+    return True
 
 
 # --- the night --------------------------------------------------------------------
@@ -981,6 +997,34 @@ class Night:
             raise NightlyError(f"{job['id']}: ledger record failed ({p.returncode}): {out.strip()[-400:]}")
         js["run_id"] = int(m.group(1))
         self.save()
+        if not job.get("diff_against"):
+            self._alert_recorded_regressions(job, js["run_id"])
+
+    def _alert_recorded_regressions(self, job: dict, run_id: int) -> int:
+        """Emit one idempotent alert per regression logged for `run_id` when results are stored
+        (never inside `write_report`, which reruns on demand)."""
+        ldir = Path(self.ledger_dir) if self.ledger_dir else (self.night_module("store").DEFAULT_DIR)
+        reg_path = ldir / "regressions.jsonl"
+        if not reg_path.is_file():
+            return 0
+        emitted = 0
+        for line in reg_path.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or rec.get("run_id") != run_id:
+                continue
+            rom = str(rec.get("rom") or "")
+            rule = str(rec.get("rule") or "regression")
+            detail = str(rec.get("regression") or rule)
+            key = f"regression:{run_id}:{rom[:12]}:{rule}"
+            what = f"{self.dir.name} {job['id']} run #{run_id} {rom[:12]} {rule}: {detail}"
+            if raise_alert(None, what, alert_key=key):
+                emitted += 1
+        return emitted
 
     def ledger_args(self, summary: bool = True) -> list[str]:
         """Global ledger options. `summary=False` reads without writing the

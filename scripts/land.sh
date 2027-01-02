@@ -10,7 +10,7 @@
 # enqueueing, land.sh refuses standing landings when the latest completed authoritative main CI
 # workflow is red (--allow-red-ci / FN64_ALLOW_RED_CI=1 overrides strictly for CI-recovery commits).
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"] [--allow-red-ci] [--allow-regression CARD REASON]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"] [--allow-red-ci] [--allow-regression CARD REASON] [--allow-hd-picture-change CARD REASON]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --full  gate every crate, not just the changed ones and their reverse dependencies
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
@@ -51,7 +51,10 @@ while [[ $# -gt 0 ]]; do
     --allow-red-ci) allow_red_ci=1; shift ;;
     --allow-regression)
       [[ $# -ge 3 ]] || { echo "expected --allow-regression CARD REASON" >&2; exit 2; }
-      flagship_args=(--allow-regression "$2" "$3"); shift 3 ;;
+      flagship_args+=(--allow-regression "$2" "$3"); shift 3 ;;
+    --allow-hd-picture-change)
+      [[ $# -ge 3 ]] || { echo "expected --allow-hd-picture-change CARD REASON" >&2; exit 2; }
+      flagship_args+=(--allow-hd-picture-change "$2" "$3"); shift 3 ;;
     --allow-revert) [[ $# -ge 2 && -n "$2" ]] || { echo "land: --allow-revert needs a reason" >&2; exit 2; }
       revert_reason=(--reason "$2"); shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;

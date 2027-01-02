@@ -7,7 +7,7 @@
 # check added to CI runs here without editing this file. Order: python lints
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
-# Usage: scripts/local-gate.sh [--fast] [--full] [--exhaustive] [--base REF] [--holder NAME] [--stale-ok] [--allow-regression CARD REASON]
+# Usage: scripts/local-gate.sh [--fast] [--full] [--exhaustive] [--base REF] [--holder NAME] [--stale-ok] [--allow-regression CARD REASON] [--allow-hd-picture-change CARD REASON]
 #   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
 #          runs in its own process group, see scripts/pipeline-gate-run.py
 #   --full  gate the full workspace (`clippy --workspace --all-targets`, `nextest --workspace`,
@@ -41,7 +41,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --allow-regression)
       [[ $# -ge 3 ]] || { echo "expected --allow-regression CARD REASON" >&2; exit 2; }
-      flagship_args=(--allow-regression "$2" "$3"); shift 3 ;;
+      flagship_args+=(--allow-regression "$2" "$3"); shift 3 ;;
+    --allow-hd-picture-change)
+      [[ $# -ge 3 ]] || { echo "expected --allow-hd-picture-change CARD REASON" >&2; exit 2; }
+      flagship_args+=(--allow-hd-picture-change "$2" "$3"); shift 3 ;;
     --fast) fast=1; shift ;;
     --full) force_full=1; shift ;;
     --exhaustive) exhaustive=1; force_full=1; exhaustive_reason="--exhaustive"; shift ;;

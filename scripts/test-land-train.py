@@ -426,6 +426,139 @@ class MainCIGateUnitTests(unittest.TestCase):
         self.assertIn(newer_fail_url, msg2)
         self.assertIn("cargo nextest (workspace)", msg2)
 
+    def test_older_sha_scheduled_push_only_failure_superseded_by_newer_green_push_ci(self):
+        """An older-SHA scheduled-main.yml failure whose failed jobs were ONLY ci / ... or
+        portable / ... jobs is superseded once push ci.yml + portable-tests.yml are GREEN on
+        a strictly newer commit, without weakening current-HEAD, sanitizer, or red-push blocks."""
+        old_sha = "aaaaaaaa" * 5
+        new_sha = "bbbbbbbb" * 5
+
+        # 1. Older-SHA scheduled failure in `portable / ...` + newer green push CI + Portable -> PASS.
+        runner_ok, _ = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(3000, "Scheduled main CI", conclusion="failure",
+                             head_sha=old_sha, created_at="2027-01-01T09:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(3010, "CI", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(3011, "Portable tests", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+            },
+            {
+                3000: [
+                    make_job("portable / portable render-wgpu 4/4 (ubuntu-latest)", "failure"),
+                    make_job("portable / portable tests (all)", "failure"),
+                    make_job("portable / known-failing (tracked) abi 1/1 (ubuntu-latest)", "failure"),
+                ],
+            },
+        )
+        rc, msg = lt.evaluate_main_ci(main_head=new_sha, runner=runner_ok, retry_delay=0)
+        self.assertEqual(rc, lt.CI_EXIT_OK, msg)
+        self.assertIn("older failure @ aaaaaaaa superseded by newer green push CI", msg)
+
+        # 2. Scheduled failure ON current origin/main HEAD MUST STILL REFUSE even with newer green push runs.
+        rc_head, msg_head = lt.evaluate_main_ci(main_head=old_sha, runner=runner_ok, retry_delay=0)
+        self.assertEqual(rc_head, lt.CI_EXIT_RED, msg_head)
+        self.assertIn("refusing to land because main CI is RED", msg_head)
+
+        # 3. Older-SHA scheduled failure in `sanitizers` MUST STILL REFUSE (push CI does not run sanitizers).
+        runner_san, _ = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(3001, "Scheduled main CI", conclusion="failure",
+                             head_sha=old_sha, created_at="2027-01-01T09:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(3010, "CI", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(3011, "Portable tests", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+            },
+            {
+                3001: [
+                    make_job("portable / portable render-wgpu 4/4 (ubuntu-latest)", "failure"),
+                    make_job("sanitizers (Miri / TSan / ASan)", "failure"),
+                ],
+            },
+        )
+        rc_san, msg_san = lt.evaluate_main_ci(main_head=new_sha, runner=runner_san, retry_delay=0)
+        self.assertEqual(rc_san, lt.CI_EXIT_RED, msg_san)
+        self.assertIn("sanitizers (Miri / TSan / ASan)", msg_san)
+
+        # 4. Older-SHA scheduled failure with a RED push workflow MUST STILL REFUSE.
+        runner_red_push, _ = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(3002, "Scheduled main CI", conclusion="failure",
+                             head_sha=old_sha, created_at="2027-01-01T09:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(3010, "CI", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(3012, "Portable tests", conclusion="failure",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+            },
+            {
+                3002: [make_job("portable / portable render-wgpu 4/4 (ubuntu-latest)", "failure")],
+                3012: [make_job("portable shell-ui 1/2 (ubuntu-latest)", "failure")],
+            },
+        )
+        rc_rp, msg_rp = lt.evaluate_main_ci(main_head=new_sha, runner=runner_red_push, retry_delay=0)
+        self.assertEqual(rc_rp, lt.CI_EXIT_RED, msg_rp)
+        self.assertIn("portable shell-ui 1/2", msg_rp)
+
+        # 5. Older-SHA scheduled failure with `timed_out`, `report failures`, or missing newer push MUST REFUSE.
+        runner_timeout, _ = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(3003, "Scheduled main CI", conclusion="timed_out",
+                             head_sha=old_sha, created_at="2027-01-01T09:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(3010, "CI", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(3011, "Portable tests", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+            },
+            {3003: [make_job("ci / cargo nextest (workspace)", "timed_out")]},
+        )
+        rc_to, _ = lt.evaluate_main_ci(main_head=new_sha, runner=runner_timeout, retry_delay=0)
+        self.assertEqual(rc_to, lt.CI_EXIT_RED)
+
+        runner_report, _ = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(3004, "Scheduled main CI", conclusion="failure",
+                             head_sha=old_sha, created_at="2027-01-01T09:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(3010, "CI", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(3011, "Portable tests", conclusion="success",
+                             head_sha=new_sha, created_at="2027-01-01T10:30:00Z"),
+                ],
+            },
+            {3004: [make_job("report failures", "failure")]},
+        )
+        rc_rep, _ = lt.evaluate_main_ci(main_head=new_sha, runner=runner_report, retry_delay=0)
+        self.assertEqual(rc_rep, lt.CI_EXIT_RED)
+
     def test_env_override_validation(self):
         for val in ("", "0", "false", "FALSE", "no", "off"):
             self.assertFalse(lt.allow_red_ci_from_env({"FN64_ALLOW_RED_CI": val}))

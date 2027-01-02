@@ -1,24 +1,26 @@
 # CI: what runs where
 
 fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
-`ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, and on
-Windows in the local Studio VM and a manual x64 packaging workflow (see below).
-fn64 lands from local branches (`scripts/land.sh`); GitHub CI provides the Linux signal on `main`
-and gates standing landings via `scripts/land-train.py check-ci` (which refuses when the latest
-completed authoritative main CI run is red, with `--allow-red-ci` / `FN64_ALLOW_RED_CI=1` strictly
-for CI-recovery commits). Read the full summary with `scripts/ci-main-status.sh`.
+`ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, on
+hosted Windows for the targeted NTFS storage job in `portable-tests.yml`, and on Windows in
+the local Studio VM and a manual x64 packaging workflow (see below).
+fn64 lands from local branches (`scripts/land.sh`); GitHub CI provides the Linux and Windows
+NTFS storage signal on `main` and gates standing landings via `scripts/land-train.py check-ci`
+(which refuses when the latest completed authoritative main CI run is red, with
+`--allow-red-ci` / `FN64_ALLOW_RED_CI=1` strictly for CI-recovery commits). Read the full
+summary with `scripts/ci-main-status.sh`.
 
 ## Workflows
 
 | Workflow | Runs on | What it proves |
 |---|---|---|
-| `ci.yml` `cargo nextest (workspace)` | Linux | default features, whole workspace |
-| `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
+| `ci.yml` `cargo nextest (workspace)` | Linux (5 workspace shards + `standalone nextest`) | default features, whole workspace (`scripts/ci-feature-lanes.py workspace --shard`), standalone tool tests (`tools/stage-d`, `tools/motion-metal`), `hardware-suite.py` (Studio), and `flagship-card.py` (Studio) |
+| `ci.yml` `clippy`, `doc-drift lint`, `policy and script tests`, `corpus and gate fixtures` | Linux | workspace + feature clippy, standalone tool checks, doc drift, policy/lint checks, lane coverage lint, and script/corpus fixture suites |
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio (paused on GitHub while no `fn64-studio` runner is registered; opted in via `workflow_call` input `run_macos: true`) | macOS-bound code only (see the macOS audit); steps stay defined in `ci.yml` because `scripts/pipeline-ci-steps.py` extracts them for Studio's `local-gate.sh` and `main-watch.py` |
 | `release-windows.yml` | Windows x64, manual dispatch only | native write tracking, picker and replay tests, release link and audited unsigned preview zip |
 | `release-preview.yml` | macOS arm64, Windows x64, Linux x64, manual dispatch only | builds, audits and attaches unsigned 3-platform preview archives and `SHA256SUMS.txt` to a GitHub Release (draft prerelease by default) |
-| `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
-| `scheduled-main.yml` | same as the two rows above | `ci.yml`, `portable-tests.yml`, and Linux `sanitizers` (`scripts/check-sanitizers.py`: Miri, TSan, ASan) on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
+| `portable-tests.yml` | Linux + `windows-latest` (`Windows NTFS storage`) | every portable crate x feature configuration on Linux (with `render-wgpu` sharded 5 ways, `shell-ui` sharded 2 ways, `feature-build` sharded 3 ways, 45-minute timeout), plus the required `Windows NTFS storage` job on `windows-latest` (30-minute timeout) |
+| `scheduled-main.yml` | same as the two rows above | `ci.yml`, `portable-tests.yml` (including `Windows NTFS storage`), and Linux `sanitizers` (`scripts/check-sanitizers.py`: Miri, TSan, ASan) on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
 
@@ -35,17 +37,22 @@ nextest and macOS jobs. `scheduled-main.yml` calls `ci.yml` and `portable-tests.
 `--list`, and live `miri`, `tsan`, and `asan` suites on nightly with `rust-src` and `miri`) on main's HEAD
 at minute 17 of every third hour. Its concurrency group
 (`scheduled-main`, and `ci-schedule-...` inside the called workflows) is separate from the push groups and
-never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push, plus
-the scheduled sanitizer job, with no Windows builds on GitHub. The `report` job waits on `[ci, portable, sanitizers]`
+never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push
+(including the targeted `Windows NTFS storage` job in `portable-tests.yml`), plus the scheduled sanitizer
+job, while the broad Windows portable matrix remains paused. The `report` job waits on `[ci, portable, sanitizers]`
 and runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
 contain `known-failing` opens the issue "Scheduled CI failed on main", or comments on the open one. A clean
 run never closes it. `scripts/ci-main-status.sh` lists the workflow with the others, with the tracked lanes apart.
 `desktop-platforms` is skipped on GitHub unless a `workflow_call` caller passes `run_macos: true` (while no
 `fn64-studio` self-hosted runner is registered; Studio already runs those steps locally on every landing via
 `local-gate.sh` and `main-watch.py`). Before gating or enqueueing, `scripts/land.sh` runs
-`scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml` (a newer green
-`scheduled-main.yml` run supersedes older push-triggered runs); standing landings fail closed on red CI or `gh`
-query errors, and CI-recovery commits override explicitly with `--allow-red-ci` or `FN64_ALLOW_RED_CI=1`.
+`scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml`: a newer green
+`scheduled-main.yml` run supersedes older push-triggered runs, and symmetrically an older-SHA `scheduled-main.yml`
+failure whose failed jobs were exclusively push-covered `ci / ...` or `portable / ...` jobs (never `sanitizers`,
+timeouts, startup failures, unreadable job lists, or failures on current `origin/main` HEAD) is superseded once
+both push `ci.yml` and `portable-tests.yml` are green on a strictly newer commit. Standing landings still fail
+closed on genuine red CI or `gh` query errors, and CI-recovery commits override explicitly with `--allow-red-ci`
+or `FN64_ALLOW_RED_CI=1`.
 
 ## Generic behavior only (per-ROM lint)
 
@@ -178,9 +185,14 @@ crate-referenced changes), `scripts/pipeline-affected.py` resolves `mode: "non-r
 
 ## Windows CI
 
-Automatic Windows checks remain paused as of 2026-12-14. The only hosted
-Windows build is [the manual desktop workflow](../.github/workflows/release-windows.yml).
-It never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
+The broad Windows portable matrix remains paused as of 2026-12-14 (`paused_oses` in
+`.github/ci/feature-lanes.json`). On every push, PR, and `scheduled-main.yml` run,
+`.github/workflows/portable-tests.yml` runs a required targeted **`Windows NTFS storage`**
+(`windows-storage`) job on `windows-latest` (`timeout-minutes: 30`) that executes
+`fn64-save-format`, `fn64-render-wgpu` `texture_pack::*`, and `fn64-shell` `cli::*config*`
+on real NTFS and gates `portable tests (all)`. Full Windows x64 preview testing and
+packaging run via [the manual desktop workflow](../.github/workflows/release-windows.yml),
+which never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
 for the audit boundary and physical PC checks. It does not change the portable matrix.
 
 Every dispatch runs the tests, links the release executable, audits the zip
@@ -259,10 +271,12 @@ receipt that lists skipped lanes. A replay of a saved plan (`FN64_GATE_PLAN`) ru
 lane, and the lint refuses `skip` on a `fast` lane (the train's gate would land without it) and
 lane names other than lower-case letters, digits and dashes.
 
-Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WARP on Windows),
-`render-rest`, `rt64-characterization`, `cpu-runtime` (every feature configuration), `abi`,
-`harness`, `discover`, `shell-ui`, `build` (`cargo build --workspace --all-targets`) and
-`feature-build` (`cargo hack check --each-feature --all-targets`).
+Lanes: `render-wgpu` (5 shards with 3 dedicated isolated tests, `host-gpu-tests` under Lavapipe on
+Linux and WARP on Windows), `render-rest`, `rt64-characterization`, `cpu-runtime` (every feature
+configuration), `abi`, `harness`, `discover`, `shell-ui` (2 shards: shard 1 runs `field-costs` and
+`motion-qualification`; shard 2 runs `fn64-ui`, `runtime-rom`, and `wasm-extensions`), `build`
+(`cargo build --workspace --all-targets`), and `feature-build` (3 shards,
+`cargo hack check --each-feature --all-targets`).
 
 The nextest `ci` profile has no retries. On Linux the heavy host replay, widescreen,
 motion and depth tests share one nextest slot per shard. Each Lavapipe process
@@ -275,8 +289,8 @@ Headless field and motion tests on CPU adapters use the renderer's bounded
 Nextest stops a hung test after five minutes. On Linux, four multi-device replay
 and depth comparisons and the 600-field motion isolation test have a 15-minute
 limit in `.config/nextest.toml`. The runner kills a command after 25 minutes.
-The required `shell-ui` job allows 60 minutes for all its feature sets combined,
-including motion qualification. Other portable jobs allow 45 minutes.
+All `portable` and `known-failing` matrix jobs (including sharded `render-wgpu` and
+`shell-ui` shards) use a uniform 45-minute timeout; `windows-storage` uses 30 minutes.
 
 ### Known failures are tracked, not hidden
 
@@ -721,12 +735,17 @@ both the checkout and its Cargo `target` directory, even when `target` is
 a symlink.
 
 ```sh
-python scripts/build-pgo-release.py --self-test
-python scripts/build-pgo-release.py --dry-run
-python scripts/build-pgo-release.py --output-dir ../desktop-pgo
-python scripts/build-pgo-release.py --ordinary --output-dir ../desktop-release
-python scripts/build-pgo-release.py --benchmark BASE_EXE CANDIDATE_EXE --output-dir ../desktop-abba
+python3 scripts/build-pgo-release.py --self-test
+python3 scripts/test-pgo-release.py
+python3 scripts/build-pgo-release.py --dry-run
+python3 scripts/build-pgo-release.py --output-dir ../desktop-pgo
+python3 scripts/build-pgo-release.py --ordinary --output-dir ../desktop-release
+python3 scripts/build-pgo-release.py --benchmark BASE_EXE CANDIDATE_EXE --output-dir ../desktop-abba
 ```
+
+`ci.yml`'s `policy and script tests` job runs `scripts/test-pgo-release.py` on every push;
+run `python3 scripts/build-pgo-release.py --self-test` locally to exercise the desktop wrapper's
+own path/receipt checks end to end.
 
 The [PGO receipt workflow](PGO-WORKFLOW.md) builds the unlinked `fn64`
 binary with `--locked` and an explicit host target. Both builds inherit
@@ -911,20 +930,29 @@ at least one 4× picture relative to stock. The input fingerprint binds the
 ordered ROM identities, script and pack bytes and pin positions.
 Changing the selection or stimuli requires a new reviewed baseline.
 
-For initial setup on a clean, known-good revision, run
-`scripts/pipeline-slot.sh -- python3 scripts/flagship-card.py --write-baseline`.
-This creates `baseline.json` next to the panel and refuses to replace it.
-At the production path it also pins the panel and baseline digests in the
-HMAC-signed `fn64-gate-receipts/.flagship.json` under the common Git directory.
-All worktrees share these pins and the append-only waiver ledger in that file.
-Keep this state, its initialization marker and the receipt key together.
-A missing or damaged initialized ledger blocks signing and reinitialization.
-Inspect each contact sheet to confirm the scene. To advance the baseline
-after a passing landing, archive the previous one outside the checkout first.
-Run the same command without `--write-baseline` to compare. Each private
-`run-*` directory holds the build log, per-scene reports, contact sheets and
-`card.json`. Scene seconds include native linking. Pack seconds include the
-first pass. Scenes overlap in wall time.
+For initial setup on a clean, known-good revision on `origin/main`, run
+`scripts/pipeline-slot.sh -- python3 scripts/flagship-card.py --write-baseline`
+(pass `--bootstrap` only for initial setup off `origin/main` when no baseline or
+policy pin exists yet; `--bootstrap` is refused once pinned). This creates
+`baseline.json` next to the panel and refuses bare replacement. At the production
+path it also pins the panel and baseline digests in the HMAC-signed
+`fn64-gate-receipts/.flagship.json` under the common Git directory, and appends
+structured audit records to `baseline-updates.jsonl` (next to the panel) and
+HMAC-signed `fn64-gate-receipts/.flagship-audit.jsonl`. All worktrees share these
+pins and the append-only waiver/grant ledger in `.flagship.json`. Keep this state,
+its initialization marker and the receipt key together. A missing or damaged
+initialized ledger blocks signing and reinitialization. Inspect each contact sheet
+to confirm the scene. To advance an existing baseline after a passing landing, run
+`scripts/pipeline-slot.sh -- python3 scripts/flagship-card.py --write-baseline --advance "reason"`
+from a clean commit already reachable from `origin/main`: it archives the previous
+`baseline.json` under `baseline-archive/`, atomically replaces `baseline.json`,
+updates the signed policy pin under lock, and appends audit entries to both
+`baseline-updates.jsonl` and `.flagship-audit.jsonl`. Driver cache reuse binds the
+build environment (including `FN64_SHARD_BACKEND`) and linked artifacts in
+`build_identity()`. Run the same command without `--write-baseline` to compare.
+Each private `run-*` directory holds the build log, per-scene reports, contact
+sheets and `card.json`. Scene seconds include native linking. Pack seconds include
+the first pass. Scenes overlap in wall time.
 
 Only exit 0 passes. Exit 1 marks a regression, 2 a setup problem and 3
 invalid evidence such as a dirty or mismatched engine stamp. A crash,
@@ -936,18 +964,75 @@ is 102% of the baseline for the same window. These are regression checks.
 A scene with no existing widescreen coverage can still pass.
 
 Both `scripts/land.sh` and `scripts/local-gate.sh` accept
-`--allow-regression CARD "reason"`. The card must be a positive decimal
-number. A leading hash or zeros do not change its identity. The first
-waived run fixes the reason, original commit, affected scenes and metrics,
-and a seven-day expiry. Coverage extends to descendants and train replays
-of that commit. The maximum loss is the observed field or switch count
-or, for host cost, the observed percentage increase rounded up to the
-next whole percent. Crashes, hangs, picture changes at either resolution,
-native regressions, new refusals, missing pack effects, invalid evidence
-and setup errors always fail.
+`--allow-regression CARD "reason"` and `--allow-hd-picture-change CARD "reason"`.
+The card must be a positive decimal number. A leading hash or zeros do not change
+its identity. For `--allow-regression`, the first waived run fixes the reason,
+original commit, affected scenes and metrics, and a seven-day expiry. Coverage
+extends to descendants and train replays of that commit. The maximum loss is the
+observed field or switch count or, for host cost, the observed percentage increase
+rounded up to the next whole percent. For intentional 4× visual upgrades (such as
+widescreen skybox/viewport fixes that preserve 1× bit identity),
+`--allow-hd-picture-change CARD "reason"` records a separate signed seven-day
+grant strictly scoped to the observed 4× `HD picture mismatch` scenes only. It
+never waives 1× picture changes, missing pack effects, missing HD pictures,
+native regressions, new refusals, crashes, hangs, invalid evidence, setup errors,
+or metric regressions (which still require `--allow-regression`). Advancing the
+baseline on `origin/main` automatically retires grants tied to the prior baseline.
 
 The train checks the actual landing tip against main even when its tree
 has an old receipt. It checks the signed card and expiry before pushing.
 In-scope patch receipts and unsigned train markers cannot stand in for
 a measured tip. Main-watch uses the same ledger on replays and rechecks an
-unchanged green head when its earliest waiver expires.
+unchanged green head when its earliest waiver or HD picture change grant expires.
+
+## Nightly 20-game alerting card
+
+`scripts/nightly-20-card.py` evaluates a private real-app panel manifest
+(`fn64.app-play-scenes.v1` or `fn64.flagship.v1`) either live via
+`scripts/check-app-play.py` (`--bin`) or from saved `check-app-play.py` summary /
+report files (`--summary` or `--reports-dir`), keeping all private state outside
+git under `--state-dir` (or `FN64_NIGHTLY_20_STATE_DIR`, defaulting under
+`$XDG_STATE_HOME` / `~/.local/state`).
+
+* **Append-only history (`history.jsonl`):** records per-game Play outcome,
+  `play_native_share` / `non_idle_native_share`, HD % (of presented fields,
+  excluding blank screens), Widescreen %, `audio_active_underrun_slots` (with
+  idle AI silence excluded), and `emulation_ms` / `emulation_cpu_ms` p50/p95.
+* **Loud alerting ("unknown is never a pass"):** compares each game against the
+  known-good `baseline.json` (written via `--write-baseline` on a clean verified
+  run, archiving prior copies to `baseline-archive/` with `baseline-updates.jsonl`
+  audit entries). Exits `1` and emits a structured `fn64.nightly-20-alert.v1` JSON
+  plus concise markdown summary on any drop (play failure, 1×/4× pin mismatch,
+  native share drop, HD/widescreen % drop, HD/SD switch increase, new refusal
+  reason, `> 0` active audio underruns, emulation ms regression) or on any stale
+  (`> --max-age-hours`), missing, incomplete, or corrupt report/baseline.
+* **Idempotent alert persistence (`alerts.jsonl`):** alerts are keyed by
+  `(run_id, engine_sha, scene_id, kind)` so replaying saved failing results still
+  exits `1` and returns the full alert JSON without appending duplicate lines to
+  `alerts.jsonl`. `tools/corpus-ledger/nightly.py` applies the same idempotent
+  alerting when storing runs that log regressions (never inside `report` reruns).
+* **Freshness check & tests:** run
+  `python3 scripts/nightly-20-card.py --check-freshness --state-dir <DIR>` to
+  verify the latest nightly run is recent, complete, and green, and
+  `python3 scripts/test-nightly-20-card.py` (or `python3 scripts/nightly-20-card.py --self-test`)
+  to run the planted-regression test suite across every metric and failure mode.
+
+## Quiet 4-pass emulation-thread profiler
+
+`scripts/hotspots.py` collects four quiet macOS `sample` passes of a running
+`fn64` process (`--pid`) or cached authenticated flagship scene (`--game PREFIX --base REV`),
+or summarizes four saved pass files (`--samples P1 P2 P3 P4`).
+
+* **Quiet-host guard:** verifies load average `< --max-load` (default `4.0`) and
+  zero competing compilers/linkers/test runners before and after every pass.
+* **Structured breakdown & repeatability:** attributes exclusive emulation-thread
+  wall samples to nearest named engine callers across Guest CPU (in-C vs
+  C-exits/dispatch vs dynamic), RSP, 1× RDP draw vs wait, 4× GPU (host
+  preparation & presentation wait/readback), and Audio, reporting 4-pass median
+  and min..max spread alongside top exclusive emulation-thread functions.
+* **Outputs & self-test:** emits Markdown tables (`--format markdown`, default),
+  structured `fn64.hotspots.v1` JSON (`--format json`, `--json-out`), or plain
+  text (`--format text`), and saves raw passes, `samples.json`, and `report.md`
+  in a private directory outside git. CPU thread samples cannot measure Metal GPU
+  device execution time or individual native-exit durations. Run
+  `python3 scripts/hotspots.py --self-test` for the deterministic test suite.

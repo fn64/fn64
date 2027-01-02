@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""Nightly 20-game real-app scorecard, append-only history, and regression alerting.
+
+Evaluates a private panel manifest (`fn64.app-play-scenes.v1` or `fn64.flagship.v1`)
+either by driving the release `fn64` app through `scripts/check-app-play.py` or by
+ingesting saved `check-app-play.py` summary / per-scene `fn64.app-play-report.v1`
+JSON reports.
+
+Records per-game Play, Native share, HD %, Widescreen %, Active Audio underruns,
+and Emulation ms/field p50/p95 into append-only history (`history.jsonl`) under a
+configurable private state directory, compares against the last known-good
+baseline, and emits a structured alert JSON + concise summary on ANY drop OR on
+any stale, missing, incomplete, or corrupt run ("unknown is never a pass").
+
+Usage:
+  python3 scripts/nightly-20-card.py --self-test
+  python3 scripts/nightly-20-card.py --scenes panel.json --bin target/release/fn64 --state-dir DIR
+  python3 scripts/nightly-20-card.py --scenes panel.json --summary summary.json --state-dir DIR
+  python3 scripts/nightly-20-card.py --scenes panel.json --reports-dir reports/ --state-dir DIR
+  python3 scripts/nightly-20-card.py --check-freshness --state-dir DIR [--max-age-hours 36]
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+from typing import Any, Mapping, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+HISTORY_SCHEMA_V1 = "fn64.nightly-20-history.v1"
+BASELINE_SCHEMA_V1 = "fn64.nightly-20-baseline.v1"
+ALERT_SCHEMA_V1 = "fn64.nightly-20-alert.v1"
+BASELINE_AUDIT_SCHEMA_V1 = "fn64.nightly-20-baseline-audit.v1"
+
+DEFAULT_STATE_DIR = (
+    Path(os.getenv("FN64_NIGHTLY_20_STATE_DIR") or (Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "pm/fn64-corpus-audit/nightly-20"))
+)
+
+
+def _load_check_app_play():
+    path = Path(__file__).with_name("check-app-play.py")
+    spec = importlib.util.spec_from_file_location("fn64_check_app_play", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CAP = _load_check_app_play()
+
+
+def utc_now(override_iso: str | None = None) -> datetime:
+    if override_iso is not None:
+        return parse_utc_timestamp(override_iso)
+    return datetime.now(timezone.utc)
+
+
+def format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc_timestamp(raw: Any) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"invalid UTC timestamp: {raw!r}")
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp must include timezone: {raw!r}")
+    return dt.astimezone(timezone.utc)
+
+
+def _private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    _private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
+    _private_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return obj
+
+
+def _strict_json_loads(text: str) -> Any:
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique_object_pairs, parse_constant=reject_constant)
+
+
+def _is_finite(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value))
+
+
+@dataclasses.dataclass(frozen=True)
+class AlertThresholds:
+    max_native_share_drop: float = 0.01
+    max_hd_pct_drop: float = 1.0
+    max_ws_pct_drop: float = 1.0
+    max_hd_sd_switch_increase: int = 0
+    max_active_audio_underruns: int = 0
+    max_emulation_regression_pct: float = 10.0
+    emulation_abs_floor_ms: float = 0.15
+    max_age_hours: float = 36.0
+
+
+def _alert_key(run_id: str, engine_sha: str | None, scene_id: str, kind: str) -> str:
+    body = json.dumps([run_id, engine_sha or "", scene_id, kind], separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:24]
+
+
+def make_alert(
+    *,
+    run_id: str,
+    recorded_at: str,
+    engine_sha: str | None,
+    scene_id: str,
+    kind: str,
+    severity: str,
+    summary: str,
+    measured: Any = None,
+    baseline: Any = None,
+    limit: Any = None,
+) -> dict[str, Any]:
+    return {
+        "alert_key": _alert_key(run_id, engine_sha, scene_id, kind),
+        "run_id": run_id,
+        "recorded_at": recorded_at,
+        "engine_sha": engine_sha,
+        "scene_id": scene_id,
+        "kind": kind,
+        "severity": severity,
+        "summary": summary,
+        "measured": measured,
+        "baseline": baseline,
+        "limit": limit,
+    }
+
+
+def extract_game_metrics(report: Mapping[str, Any]) -> dict[str, Any]:
+    submitted = int(report["submitted_presents"])
+    hd_fields = int(report["hd_fields"])
+    ws_fields = int(report["ws_fields"])
+    # Exclude blank screens by dividing HD/widescreen fields by presented fields.
+    hd_pct = round(100.0 * hd_fields / submitted, 2) if submitted > 0 else 0.0
+    ws_pct = round(100.0 * ws_fields / submitted, 2) if submitted > 0 else 0.0
+    emu = report["emulation_ms"]
+    cpu = report["emulation_cpu_ms"]
+    wall = report["wall_ms"]
+    return {
+        "play_ok": True,
+        "outcome": report["outcome"],
+        "engine_sha": report["engine_sha"],
+        "platform": report["platform"],
+        "gpu_backend": report["gpu_backend"],
+        "engine_mode": report["engine_mode"],
+        "execution_lane": report["execution_lane"],
+        "rom_sha256": report["rom_sha256"],
+        "play_script_sha256": report["play_script_sha256"],
+        "scale": int(report["scale"]),
+        "msaa": report["msaa"],
+        "widescreen": report["widescreen"],
+        "texture_pack_active": bool(report["texture_pack_active"]),
+        "texture_pack_overrides": int(report["texture_pack_overrides"]),
+        "target_fields": int(report["target_fields"]),
+        "play_start_field": int(report["play_start_field"]),
+        "play_end_field": int(report["play_end_field"]),
+        "fields_run": int(report["fields_run"]),
+        "submitted_presents": submitted,
+        "unique_presents": int(report["unique_presents"]),
+        "window_visible_all_seconds": bool(report["window_visible_all_seconds"]),
+        "native_instructions": int(report["native_instructions"]),
+        "play_native_instructions": int(report["play_native_instructions"]),
+        "play_native_share": round(float(report["play_native_share"]), 6),
+        "non_idle_native_share": round(float(report["non_idle_native_share"]), 6),
+        "hd_fields": hd_fields,
+        "hd_pct": hd_pct,
+        "hd_sd_switches": int(report["hd_sd_switches"]),
+        "ws_fields": ws_fields,
+        "ws_pct": ws_pct,
+        "refusal_reasons": dict(sorted(report["refusal_reasons"].items())),
+        "audio_enabled": bool(report["audio_enabled"]),
+        "audio_callbacks": int(report["audio_callbacks"]),
+        "audio_active_underrun_slots": int(report["audio_active_underrun_slots"]),
+        "audio_underrun_slots": int(report["audio_underrun_slots"]),
+        "audio_idle_silence_ms": round(float(report["audio_idle_silence_ms"]), 3),
+        "emulation_ms_p50": round(float(emu["p50"]), 3),
+        "emulation_ms_p95": round(float(emu["p95"]), 3),
+        "emulation_cpu_ms_p50": round(float(cpu["p50"]), 3),
+        "emulation_cpu_ms_p95": round(float(cpu["p95"]), 3),
+        "wall_ms_p95": round(float(wall["p95"]), 3),
+        "wall_ms_worst_second_fps": round(float(wall["worst_second_fps"]), 2),
+        "pin_hashes": dict(sorted(report["pin_hashes"].items())),
+        "hd_pin_hashes": dict(sorted(report["hd_pin_hashes"].items())),
+        "validation_errors": [],
+    }
+
+
+def load_baseline(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"missing baseline: {path}")
+    data = _strict_json_loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != BASELINE_SCHEMA_V1:
+        raise ValueError(f"invalid baseline schema (expected {BASELINE_SCHEMA_V1!r})")
+    games = data.get("games")
+    if not isinstance(games, dict) or not games:
+        raise ValueError("baseline missing non-empty `games` map")
+    return data
+
+
+def write_baseline(
+    state_dir: Path,
+    baseline_path: Path,
+    *,
+    engine_sha: str | None,
+    recorded_at: str,
+    run_id: str,
+    games: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    if not games:
+        raise ValueError("cannot write empty nightly-20 baseline")
+    archived_name = None
+    prev_sha = None
+    if baseline_path.is_file():
+        old_bytes = baseline_path.read_bytes()
+        prev_sha = hashlib.sha256(old_bytes).hexdigest()
+        archive_dir = _private_dir(state_dir / "baseline-archive")
+        stamp = recorded_at.replace(":", "").replace("-", "")
+        archived_name = f"baseline-{stamp}-{prev_sha[:12]}.json"
+        dest = archive_dir / archived_name
+        seq = 1
+        while dest.exists():
+            dest = archive_dir / f"baseline-{stamp}-{prev_sha[:12]}-{seq}.json"
+            seq += 1
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(old_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    payload = {
+        "schema": BASELINE_SCHEMA_V1,
+        "recorded_at": recorded_at,
+        "run_id": run_id,
+        "engine_sha": engine_sha,
+        "game_count": len(games),
+        "games": {sid: dict(metrics) for sid, metrics in sorted(games.items())},
+    }
+    _atomic_write_json(baseline_path, payload)
+    new_sha = hashlib.sha256(baseline_path.read_bytes()).hexdigest()
+    _append_jsonl(
+        state_dir / "baseline-updates.jsonl",
+        {
+            "schema": BASELINE_AUDIT_SCHEMA_V1,
+            "at": recorded_at,
+            "run_id": run_id,
+            "engine_sha": engine_sha,
+            "game_count": len(games),
+            "previous_baseline_sha256": prev_sha,
+            "baseline_sha256": new_sha,
+            "archived_baseline": archived_name,
+        },
+    )
+    return payload
+
+
+def _load_existing_alert_keys(alerts_log: Path) -> set[str]:
+    keys: set[str] = set()
+    if not alerts_log.is_file():
+        return keys
+    for line in alerts_log.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("alert_key"), str):
+            keys.add(rec["alert_key"])
+    return keys
+
+
+def persist_alerts(state_dir: Path, alerts: Sequence[Mapping[str, Any]]) -> int:
+    """Append each unseen alert (keyed by alert_key) to alerts.jsonl exactly once."""
+    alerts_log = state_dir / "alerts.jsonl"
+    seen = _load_existing_alert_keys(alerts_log)
+    emitted = 0
+    for item in alerts:
+        key = str(item["alert_key"])
+        if key in seen:
+            continue
+        _append_jsonl(alerts_log, item)
+        seen.add(key)
+        emitted += 1
+    return emitted
+
+
+def _compare_game_metrics(
+    *,
+    run_id: str,
+    recorded_at: str,
+    engine_sha: str | None,
+    scene_id: str,
+    actual: Mapping[str, Any],
+    base: Mapping[str, Any],
+    thresholds: AlertThresholds,
+) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+
+    def add(kind: str, severity: str, summary: str, measured: Any, baseline: Any, limit: Any) -> None:
+        alerts.append(
+            make_alert(
+                run_id=run_id,
+                recorded_at=recorded_at,
+                engine_sha=engine_sha,
+                scene_id=scene_id,
+                kind=kind,
+                severity=severity,
+                summary=summary,
+                measured=measured,
+                baseline=baseline,
+                limit=limit,
+            )
+        )
+
+    # 0. Identity / configuration consistency against baseline.
+    for key in (
+        "rom_sha256",
+        "play_script_sha256",
+        "platform",
+        "gpu_backend",
+        "engine_mode",
+        "scale",
+        "msaa",
+        "widescreen",
+        "texture_pack_active",
+        "play_start_field",
+        "play_end_field",
+        "fields_run",
+    ):
+        if key not in base or type(actual.get(key)) is not type(base.get(key)) or actual.get(key) != base.get(key):
+            add(
+                "baseline_mismatch",
+                "critical",
+                f"{scene_id}: baseline mismatch on {key} (got {actual.get(key)!r}, baseline {base.get(key)!r})",
+                actual.get(key),
+                base.get(key),
+                "exact match",
+            )
+            return alerts
+
+    # 1. Deterministic 1x and 4x pin hashes.
+    base_pins = base.get("pin_hashes") or {}
+    actual_pins = actual.get("pin_hashes") or {}
+    for field_key, expected in sorted(base_pins.items()):
+        if expected is not None and actual_pins.get(field_key) != expected:
+            add(
+                "pin_hash_mismatch",
+                "critical",
+                f"{scene_id}: 1x pin hash mismatch at field {field_key}",
+                actual_pins.get(field_key),
+                expected,
+                "exact match",
+            )
+            break
+
+    base_hd_pins = base.get("hd_pin_hashes") or {}
+    actual_hd_pins = actual.get("hd_pin_hashes") or {}
+    for field_key, expected in sorted(base_hd_pins.items()):
+        if expected is not None and actual_hd_pins.get(field_key) != expected:
+            add(
+                "hd_pin_hash_mismatch",
+                "high",
+                f"{scene_id}: 4x HD pin hash mismatch at field {field_key}",
+                actual_hd_pins.get(field_key),
+                expected,
+                "exact match",
+            )
+            break
+
+    # 2. Native share drops.
+    for share_key in ("play_native_share", "non_idle_native_share"):
+        a_val = float(actual[share_key])
+        b_val = float(base[share_key])
+        if a_val + thresholds.max_native_share_drop < b_val:
+            add(
+                "native_share_drop",
+                "high",
+                f"{scene_id}: {share_key} dropped {b_val:.4f} -> {a_val:.4f} "
+                f"(drop {b_val - a_val:.4f} > {thresholds.max_native_share_drop:.4f})",
+                a_val,
+                b_val,
+                round(b_val - thresholds.max_native_share_drop, 6),
+            )
+            break
+
+    # 3. HD % drop, HD/SD switch increase, new refusal reasons.
+    a_hd = float(actual["hd_pct"])
+    b_hd = float(base["hd_pct"])
+    if a_hd + thresholds.max_hd_pct_drop < b_hd:
+        add(
+            "hd_pct_drop",
+            "high",
+            f"{scene_id}: HD % dropped {b_hd:.2f}% -> {a_hd:.2f}% "
+            f"(drop {b_hd - a_hd:.2f}pp > {thresholds.max_hd_pct_drop:.2f}pp)",
+            a_hd,
+            b_hd,
+            round(b_hd - thresholds.max_hd_pct_drop, 2),
+        )
+    a_sw = int(actual["hd_sd_switches"])
+    b_sw = int(base["hd_sd_switches"])
+    if a_sw > b_sw + thresholds.max_hd_sd_switch_increase:
+        add(
+            "hd_sd_switches_increase",
+            "high",
+            f"{scene_id}: hd_sd_switches increased {b_sw} -> {a_sw}",
+            a_sw,
+            b_sw,
+            b_sw + thresholds.max_hd_sd_switch_increase,
+        )
+    base_refusals = set((base.get("refusal_reasons") or {}).keys())
+    actual_refusals = set((actual.get("refusal_reasons") or {}).keys())
+    new_refusals = sorted(actual_refusals - base_refusals)
+    if new_refusals:
+        add(
+            "new_refusal_reason",
+            "high",
+            f"{scene_id}: new 4x refusal reason(s): {', '.join(new_refusals)}",
+            new_refusals,
+            sorted(base_refusals),
+            "no new refusal reasons",
+        )
+
+    # 4. Widescreen % drop.
+    a_ws = float(actual["ws_pct"])
+    b_ws = float(base["ws_pct"])
+    if a_ws + thresholds.max_ws_pct_drop < b_ws:
+        add(
+            "ws_pct_drop",
+            "high",
+            f"{scene_id}: Widescreen % dropped {b_ws:.2f}% -> {a_ws:.2f}% "
+            f"(drop {b_ws - a_ws:.2f}pp > {thresholds.max_ws_pct_drop:.2f}pp)",
+            a_ws,
+            b_ws,
+            round(b_ws - thresholds.max_ws_pct_drop, 2),
+        )
+
+    # 5. Active audio underruns (already also checked unconditionally for > ceiling).
+    a_audio = int(actual["audio_active_underrun_slots"])
+    b_audio = int(base.get("audio_active_underrun_slots", 0))
+    if a_audio > max(thresholds.max_active_audio_underruns, b_audio):
+        add(
+            "active_audio_underrun",
+            "high",
+            f"{scene_id}: active audio underruns {a_audio} > allowed {max(thresholds.max_active_audio_underruns, b_audio)}",
+            a_audio,
+            b_audio,
+            max(thresholds.max_active_audio_underruns, b_audio),
+        )
+
+    # 6. Emulation ms/field p50/p95 (wall & CPU) regressions.
+    for metric_key, alert_kind in (
+        ("emulation_ms_p50", "emulation_ms_p50_regression"),
+        ("emulation_ms_p95", "emulation_ms_p95_regression"),
+        ("emulation_cpu_ms_p50", "emulation_cpu_ms_p50_regression"),
+        ("emulation_cpu_ms_p95", "emulation_cpu_ms_p95_regression"),
+    ):
+        a_ms = float(actual[metric_key])
+        b_ms = float(base[metric_key])
+        if not (_is_finite(a_ms) and _is_finite(b_ms)) or b_ms < 0:
+            add(
+                "corrupt_report",
+                "critical",
+                f"{scene_id}: non-finite timing value for {metric_key}",
+                a_ms,
+                b_ms,
+                "finite >= 0",
+            )
+            continue
+        limit = b_ms * (1.0 + thresholds.max_emulation_regression_pct / 100.0)
+        delta = a_ms - b_ms
+        if (b_ms == 0.0 and a_ms > thresholds.emulation_abs_floor_ms) or (
+            b_ms > 0.0 and a_ms > limit and delta > thresholds.emulation_abs_floor_ms
+        ):
+            pct = (delta / b_ms * 100.0) if b_ms > 0 else 100.0
+            add(
+                alert_kind,
+                "high",
+                f"{scene_id}: {metric_key} regressed {b_ms:.3f}ms -> {a_ms:.3f}ms "
+                f"(+{pct:.1f}%, limit +{thresholds.max_emulation_regression_pct:.1f}%)",
+                a_ms,
+                b_ms,
+                round(limit, 3),
+            )
+
+    return alerts
+
+
+def _load_saved_inputs(
+    scenes: Sequence[Any],
+    *,
+    summary_path: Path | None = None,
+    reports_dir: Path | None = None,
+) -> tuple[dict[str, Any], str | None, datetime | None, list[tuple[str, str, str]]]:
+    """Load saved per-scene reports from either a check-app-play summary or a reports directory.
+
+    Returns `(raw_reports_by_scene_id, run_status, generated_at_dt, load_errors)` where
+    `load_errors` is `[(scene_id, alert_kind, message), ...]`.
+    """
+    raw_reports: dict[str, Any] = {}
+    load_errors: list[tuple[str, str, str]] = []
+    run_status: str | None = None
+    generated_at: datetime | None = None
+
+    if summary_path is not None:
+        if not summary_path.is_file():
+            return {}, "missing", None, [("__panel__", "missing_report", f"missing summary file: {summary_path.name}")]
+        try:
+            summary = _strict_json_loads(summary_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {}, "corrupt", None, [("__panel__", "corrupt_report", f"unreadable summary JSON: {exc}")]
+        if not isinstance(summary, dict) or summary.get("schema") != CAP.SUMMARY_SCHEMA_V1:
+            return {}, "corrupt", None, [
+                ("__panel__", "corrupt_report", f"unexpected summary schema {summary.get('schema') if isinstance(summary, dict) else type(summary).__name__!r}")
+            ]
+        run_status = str(summary.get("status") or "")
+        if "generated_at" in summary:
+            try:
+                generated_at = parse_utc_timestamp(summary["generated_at"])
+            except ValueError as exc:
+                load_errors.append(("__panel__", "corrupt_report", str(exc)))
+        else:
+            generated_at = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
+        if run_status == "disturbed_host":
+            load_errors.append(("__panel__", "disturbed_host", f"summary status is disturbed_host ({summary.get('host_check')})"))
+        entries = summary.get("scenes")
+        if not isinstance(entries, list):
+            load_errors.append(("__panel__", "corrupt_report", "summary `scenes` is not a list"))
+            return raw_reports, run_status, generated_at, load_errors
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                load_errors.append(("__panel__", "corrupt_report", "malformed scene entry in summary"))
+                continue
+            sid = entry["id"]
+            if sid in seen:
+                load_errors.append((sid, "corrupt_report", f"{sid}: duplicate scene entry in summary"))
+                continue
+            seen.add(sid)
+            if entry.get("status") == "timeout":
+                load_errors.append((sid, "play_failure", f"{sid}: scene timed out during replay"))
+            rep = entry.get("report")
+            if rep is not None:
+                raw_reports[sid] = rep
+            elif entry.get("status") != "timeout":
+                load_errors.append((sid, "missing_report", f"{sid}: summary entry missing play report (status={entry.get('status')!r})"))
+        return raw_reports, run_status, generated_at, load_errors
+
+    assert reports_dir is not None
+    if not reports_dir.is_dir():
+        return {}, "missing", None, [("__panel__", "missing_report", f"missing reports directory: {reports_dir.name}")]
+    mtimes: list[float] = []
+    for scene in scenes:
+        rpath = reports_dir / f"{scene.scene_id}.report.json"
+        if not rpath.is_file():
+            continue
+        mtimes.append(rpath.stat().st_mtime)
+        try:
+            raw_reports[scene.scene_id] = _strict_json_loads(rpath.read_text(encoding="utf-8"))
+        except Exception as exc:
+            load_errors.append((scene.scene_id, "corrupt_report", f"{scene.scene_id}: corrupt JSON report: {exc}"))
+    if mtimes:
+        generated_at = datetime.fromtimestamp(min(mtimes), tz=timezone.utc)
+    return raw_reports, "reports_dir", generated_at, load_errors
+
+
+def evaluate_panel(
+    *,
+    scenes: Sequence[Any],
+    state_dir: Path,
+    baseline_path: Path,
+    thresholds: AlertThresholds,
+    raw_reports: Mapping[str, Any] | None = None,
+    summary_path: Path | None = None,
+    reports_dir: Path | None = None,
+    generated_at: datetime | None = None,
+    load_errors: Sequence[tuple[str, str, str]] = (),
+    expected_count: int | None = None,
+    expected_engine_sha: str | None = None,
+    require_clean: bool = True,
+    allow_no_audio: bool = False,
+    write_baseline_mode: bool = False,
+    run_id: str | None = None,
+    now_dt: datetime | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Validate reports, append history, compare against baseline, and persist deduped alerts.
+
+    Returns `(exit_code, result_dict)` where exit_code is `0` on clean pass and `1` on any alert.
+    """
+    now = now_dt or utc_now()
+    recorded_at = format_utc(now)
+    state_dir = _private_dir(state_dir)
+
+    all_load_errors = list(load_errors)
+    if raw_reports is None:
+        raw_reports, _status, loaded_ts, file_errors = _load_saved_inputs(
+            scenes, summary_path=summary_path, reports_dir=reports_dir
+        )
+        all_load_errors.extend(file_errors)
+        if generated_at is None:
+            generated_at = loaded_ts
+
+    # Determine dominant engine_sha from valid reports for run/alert identity.
+    observed_shas = sorted({
+        str(rep.get("engine_sha"))
+        for rep in raw_reports.values()
+        if isinstance(rep, Mapping) and isinstance(rep.get("engine_sha"), str) and rep.get("engine_sha")
+    })
+    engine_sha = expected_engine_sha or (observed_shas[0] if len(observed_shas) == 1 else (observed_shas[0] if observed_shas else None))
+    effective_run_id = run_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{(engine_sha or 'unknown')[:12]}"
+
+    alerts: list[dict[str, Any]] = []
+    games_record: dict[str, dict[str, Any]] = {}
+
+    def push_alert(scene_id: str, kind: str, severity: str, summary: str, measured=None, baseline=None, limit=None) -> None:
+        alerts.append(
+            make_alert(
+                run_id=effective_run_id,
+                recorded_at=recorded_at,
+                engine_sha=engine_sha,
+                scene_id=scene_id,
+                kind=kind,
+                severity=severity,
+                summary=summary,
+                measured=measured,
+                baseline=baseline,
+                limit=limit,
+            )
+        )
+
+    for sid, kind, msg in all_load_errors:
+        push_alert(sid, kind, "critical", msg)
+
+    if expected_count is not None and len(scenes) < expected_count:
+        push_alert(
+            "__panel__",
+            "incomplete_panel",
+            "critical",
+            f"panel defines {len(scenes)} scene(s), fewer than required {expected_count}",
+            len(scenes),
+            expected_count,
+            expected_count,
+        )
+
+    if len(observed_shas) > 1:
+        push_alert(
+            "__panel__",
+            "corrupt_report",
+            "critical",
+            f"mixed engine_sha values across panel reports: {', '.join(s[:12] for s in observed_shas)}",
+            observed_shas,
+            engine_sha,
+            "single engine_sha per run",
+        )
+
+    # Freshness check ("unknown is never a pass": missing or stale timestamp alerts!).
+    stale_hours: float | None = None
+    if generated_at is None:
+        push_alert(
+            "__panel__",
+            "stale_run",
+            "critical",
+            "run timestamp unavailable; cannot verify freshness",
+            None,
+            None,
+            thresholds.max_age_hours,
+        )
+    else:
+        stale_hours = round((now - generated_at).total_seconds() / 3600.0, 3)
+        if stale_hours > thresholds.max_age_hours:
+            push_alert(
+                "__panel__",
+                "stale_run",
+                "critical",
+                f"nightly run is stale ({stale_hours:.2f}h old > limit {thresholds.max_age_hours:.1f}h)",
+                stale_hours,
+                None,
+                thresholds.max_age_hours,
+            )
+
+    cap_thresholds = CAP.Thresholds()
+    present_valid = 0
+    for scene in scenes:
+        sid = scene.scene_id
+        if sid not in raw_reports:
+            # Avoid duplicating an error already emitted as corrupt_report / timeout during load.
+            already_flagged = any(err_sid == sid for err_sid, _, _ in all_load_errors)
+            if not already_flagged:
+                push_alert(sid, "missing_report", "critical", f"{sid}: missing play report")
+            games_record[sid] = {
+                "play_ok": False,
+                "outcome": "missing",
+                "validation_errors": ["missing play report"],
+            }
+            continue
+
+        rep = raw_reports[sid]
+        scene_thresholds = cap_thresholds.with_overrides(scene.thresholds)
+        val_errors = CAP.validate_report(
+            rep,
+            scene,
+            scene_thresholds,
+            require_clean=require_clean,
+            allow_no_audio=allow_no_audio,
+            expected_engine_sha=expected_engine_sha,
+        )
+        if val_errors:
+            games_record[sid] = {
+                "play_ok": False,
+                "outcome": rep.get("outcome") if isinstance(rep, Mapping) else "corrupt",
+                "validation_errors": val_errors,
+            }
+            # Classify alert kind accurately so planted failures map to exact kinds.
+            for msg in val_errors:
+                low = msg.lower()
+                if "audio_enabled" in low or "audio_callbacks" in low or "audio_observation_drops" in low or "unobserved audio" in low:
+                    kind = "audio_failure"
+                elif "disturbed" in low or "occluded" in low or "unfocused" in low or "window_visible" in low:
+                    kind = "disturbed_host"
+                elif "zero native" in low or "native mode reported zero" in low:
+                    kind = "native_share_drop"
+                elif "missing required keys" in low or "malformed" in low or "unexpected report schema" in low or "mismatch" in low or "non-integer" in low or "out of range" in low or "conservation" in low:
+                    kind = "corrupt_report"
+                else:
+                    kind = "play_failure"
+                push_alert(sid, kind, "critical", f"{sid}: {msg}")
+            continue
+
+        metrics = extract_game_metrics(rep)
+        present_valid += 1
+        # Unconditional active audio underrun gate (even without baseline).
+        active_underruns = int(metrics["audio_active_underrun_slots"])
+        if active_underruns > thresholds.max_active_audio_underruns:
+            metrics["play_ok"] = False
+            metrics["validation_errors"] = [
+                f"audio_active_underrun_slots={active_underruns} > {thresholds.max_active_audio_underruns}"
+            ]
+            push_alert(
+                sid,
+                "active_audio_underrun",
+                "high",
+                f"{sid}: active audio underruns {active_underruns} > allowed {thresholds.max_active_audio_underruns}",
+                active_underruns,
+                0,
+                thresholds.max_active_audio_underruns,
+            )
+        games_record[sid] = metrics
+
+    # Compare against baseline (unless bootstrapping/updating baseline).
+    baseline_data: dict[str, Any] | None = None
+    if write_baseline_mode:
+        if not alerts and present_valid == len(scenes):
+            baseline_data = write_baseline(
+                state_dir,
+                baseline_path,
+                engine_sha=engine_sha,
+                recorded_at=recorded_at,
+                run_id=effective_run_id,
+                games=games_record,
+            )
+    else:
+        try:
+            baseline_data = load_baseline(baseline_path)
+        except FileNotFoundError:
+            push_alert(
+                "__panel__",
+                "missing_baseline",
+                "critical",
+                "missing known-good baseline (run with --write-baseline on a clean verified run first)",
+                None,
+                None,
+                "present baseline",
+            )
+        except Exception as exc:
+            push_alert(
+                "__panel__",
+                "corrupt_report",
+                "critical",
+                f"corrupt baseline JSON: {exc}",
+            )
+
+    if baseline_data is not None and not write_baseline_mode:
+        base_games = baseline_data["games"]
+        for scene in scenes:
+            sid = scene.scene_id
+            actual = games_record.get(sid)
+            if not actual or not actual.get("play_ok") and actual.get("outcome") in ("missing", "corrupt"):
+                continue
+            if "emulation_ms_p50" not in actual:
+                continue
+            base_entry = base_games.get(sid)
+            if base_entry is None:
+                push_alert(
+                    sid,
+                    "missing_baseline",
+                    "critical",
+                    f"{sid}: absent from known-good baseline",
+                )
+                continue
+            comp_alerts = _compare_game_metrics(
+                run_id=effective_run_id,
+                recorded_at=recorded_at,
+                engine_sha=engine_sha,
+                scene_id=sid,
+                actual=actual,
+                base=base_entry,
+                thresholds=thresholds,
+            )
+            # Deduplicate active_audio_underrun already emitted unconditionally above.
+            existing_keys = {a["alert_key"] for a in alerts}
+            for item in comp_alerts:
+                if item["alert_key"] not in existing_keys:
+                    alerts.append(item)
+                    existing_keys.add(item["alert_key"])
+
+    # Append-only history record (always recorded so gaps/failures stay visible).
+    history_entry = {
+        "schema": HISTORY_SCHEMA_V1,
+        "run_id": effective_run_id,
+        "recorded_at": recorded_at,
+        "generated_at": format_utc(generated_at) if generated_at is not None else None,
+        "stale_hours": stale_hours,
+        "engine_sha": engine_sha,
+        "panel_scenes_expected": expected_count if expected_count is not None else len(scenes),
+        "panel_scenes_present": present_valid,
+        "status": "pass" if not alerts else "alert",
+        "alert_count": len(alerts),
+        "games": games_record,
+    }
+    _append_jsonl(state_dir / "history.jsonl", history_entry)
+
+    emitted_new = persist_alerts(state_dir, alerts) if alerts else 0
+    result = {
+        "schema": ALERT_SCHEMA_V1,
+        "run_id": effective_run_id,
+        "recorded_at": recorded_at,
+        "generated_at": history_entry["generated_at"],
+        "stale_hours": stale_hours,
+        "engine_sha": engine_sha,
+        "status": history_entry["status"],
+        "panel_scenes_expected": history_entry["panel_scenes_expected"],
+        "panel_scenes_present": present_valid,
+        "alert_count": len(alerts),
+        "emitted_new_alerts": emitted_new,
+        "alerts": alerts,
+        "games": games_record,
+    }
+    run_dir = _private_dir(state_dir / "runs" / effective_run_id)
+    _atomic_write_json(run_dir / "alert.json", result)
+    return (0 if not alerts else 1), result
+
+
+def check_freshness(
+    *,
+    state_dir: Path,
+    max_age_hours: float = 36.0,
+    expected_count: int | None = None,
+    now_dt: datetime | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Verify the latest history entry is present, fresh, complete, and passing."""
+    now = now_dt or utc_now()
+    recorded_at = format_utc(now)
+    state_dir = _private_dir(state_dir)
+    history_path = state_dir / "history.jsonl"
+    alerts: list[dict[str, Any]] = []
+    latest: dict[str, Any] | None = None
+
+    if not history_path.is_file():
+        alerts.append(
+            make_alert(
+                run_id=f"freshness-{now.strftime('%Y%m%d')}",
+                recorded_at=recorded_at,
+                engine_sha=None,
+                scene_id="__panel__",
+                kind="missing_report",
+                severity="critical",
+                summary="nightly-20 history.jsonl is missing; no completed nightly run recorded",
+            )
+        )
+    else:
+        lines = [line for line in history_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not lines:
+            alerts.append(
+                make_alert(
+                    run_id=f"freshness-{now.strftime('%Y%m%d')}",
+                    recorded_at=recorded_at,
+                    engine_sha=None,
+                    scene_id="__panel__",
+                    kind="missing_report",
+                    severity="critical",
+                    summary="nightly-20 history.jsonl is empty",
+                )
+            )
+        else:
+            try:
+                parsed = _strict_json_loads(lines[-1])
+                if not isinstance(parsed, dict) or parsed.get("schema") != HISTORY_SCHEMA_V1:
+                    raise ValueError("unexpected history schema")
+                latest = parsed
+            except Exception as exc:
+                alerts.append(
+                    make_alert(
+                        run_id=f"freshness-{now.strftime('%Y%m%d')}",
+                        recorded_at=recorded_at,
+                        engine_sha=None,
+                        scene_id="__panel__",
+                        kind="corrupt_report",
+                        severity="critical",
+                        summary=f"corrupt latest history entry: {exc}",
+                    )
+                )
+
+    stale_hours: float | None = None
+    if latest is not None:
+        rid = str(latest.get("run_id") or f"freshness-{now.strftime('%Y%m%d')}")
+        sha = latest.get("engine_sha")
+        ts_raw = latest.get("generated_at") or latest.get("recorded_at")
+        try:
+            ts = parse_utc_timestamp(ts_raw)
+            stale_hours = round((now - ts).total_seconds() / 3600.0, 3)
+            if stale_hours > max_age_hours:
+                alerts.append(
+                    make_alert(
+                        run_id=rid,
+                        recorded_at=recorded_at,
+                        engine_sha=sha,
+                        scene_id="__panel__",
+                        kind="stale_run",
+                        severity="critical",
+                        summary=f"latest nightly-20 run {rid} is stale ({stale_hours:.2f}h > {max_age_hours:.1f}h)",
+                        measured=stale_hours,
+                        limit=max_age_hours,
+                    )
+                )
+        except ValueError as exc:
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="stale_run",
+                    severity="critical",
+                    summary=f"latest nightly-20 run {rid} has invalid timestamp: {exc}",
+                )
+            )
+        expected = expected_count if expected_count is not None else int(latest.get("panel_scenes_expected") or 0)
+        present = int(latest.get("panel_scenes_present") or 0)
+        if expected <= 0 or present < expected:
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="incomplete_panel",
+                    severity="critical",
+                    summary=f"latest nightly-20 run {rid} incomplete ({present}/{expected} valid scenes)",
+                    measured=present,
+                    baseline=expected,
+                    limit=expected,
+                )
+            )
+        if latest.get("status") != "pass":
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="play_failure",
+                    severity="critical",
+                    summary=f"latest nightly-20 run {rid} did not pass (status={latest.get('status')!r}, alerts={latest.get('alert_count')})",
+                    measured=latest.get("status"),
+                    baseline="pass",
+                )
+            )
+
+    emitted_new = persist_alerts(state_dir, alerts) if alerts else 0
+    result = {
+        "schema": ALERT_SCHEMA_V1,
+        "run_id": latest["run_id"] if latest else f"freshness-{now.strftime('%Y%m%d')}",
+        "recorded_at": recorded_at,
+        "generated_at": latest.get("generated_at") if latest else None,
+        "stale_hours": stale_hours,
+        "engine_sha": latest.get("engine_sha") if latest else None,
+        "status": "pass" if not alerts else "alert",
+        "panel_scenes_expected": latest.get("panel_scenes_expected", 0) if latest else (expected_count or 0),
+        "panel_scenes_present": latest.get("panel_scenes_present", 0) if latest else 0,
+        "alert_count": len(alerts),
+        "emitted_new_alerts": emitted_new,
+        "alerts": alerts,
+        "games": latest.get("games", {}) if latest else {},
+    }
+    return (0 if not alerts else 1), result
+
+
+def format_summary_markdown(result: Mapping[str, Any]) -> str:
+    sha = str(result.get("engine_sha") or "unknown")[:12]
+    lines = [
+        f"### Nightly 20-Game Card: {str(result['status']).upper()} (`{result['run_id']}` @ `{sha}`)",
+        "",
+        f"- Valid scenes: {result['panel_scenes_present']}/{result['panel_scenes_expected']}",
+        f"- Alerts: {result['alert_count']} (new persisted: {result['emitted_new_alerts']})",
+    ]
+    if result.get("stale_hours") is not None:
+        lines.append(f"- Run age: {result['stale_hours']:.2f}h")
+    games = result.get("games") or {}
+    if games:
+        lines.extend([
+            "",
+            "| Scene | Play | Native % | HD % | Wide % | Active Audio Underruns | Emu p50 / p95 (ms) |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for sid, g in sorted(games.items()):
+            if "emulation_ms_p50" not in g:
+                lines.append(f"| `{sid}` | FAIL ({g.get('outcome', 'invalid')}) | - | - | - | - | - |")
+            else:
+                play = "PASS" if g.get("play_ok") else "FAIL"
+                lines.append(
+                    f"| `{sid}` | {play} | {100.0 * float(g['play_native_share']):.1f}% | "
+                    f"{float(g['hd_pct']):.1f}% | {float(g['ws_pct']):.1f}% | "
+                    f"{int(g['audio_active_underrun_slots'])} | "
+                    f"{float(g['emulation_ms_p50']):.2f} / {float(g['emulation_ms_p95']):.2f} |"
+                )
+    if result.get("alerts"):
+        lines.extend(["", "#### Alerts", ""])
+        for a in result["alerts"]:
+            lines.append(f"- `[{a['severity'].upper()}]` `{a['scene_id']}` `{a['kind']}`: {a['summary']}")
+    return "\n".join(lines)
+
+
+def run_self_test() -> int:
+    import unittest
+
+    test_path = Path(__file__).with_name("test-nightly-20-card.py")
+    spec = importlib.util.spec_from_file_location("fn64_test_nightly_20_card", test_path)
+    if spec is None or spec.loader is None:
+        print(f"nightly-20: missing test module {test_path}", file=sys.stderr)
+        return 2
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--self-test", action="store_true", help="run planted-regression self-test suite")
+    p.add_argument("--check-freshness", action="store_true", help="verify latest history entry is fresh, complete, and passing")
+    p.add_argument("--scenes", type=Path, help="private scene manifest (`fn64.app-play-scenes.v1` or `fn64.flagship.v1`)")
+    p.add_argument("--bin", type=Path, help="release fn64 binary for live execution")
+    p.add_argument("--summary", type=Path, help="evaluate an existing check-app-play summary JSON")
+    p.add_argument("--reports-dir", type=Path, help="evaluate a directory of <scene_id>.report.json files")
+    p.add_argument("--rom-dir", type=Path, help="optional fallback directory for relative ROM paths")
+    p.add_argument("--script-dir", type=Path, help="optional fallback directory for relative play-script paths")
+    p.add_argument("--profile-dir", type=Path, help="optional fn64 --profile-dir for live execution")
+    p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="private state directory for history, baseline, and alerts")
+    p.add_argument("--baseline", type=Path, help="path to baseline JSON (default: <state-dir>/baseline.json)")
+    p.add_argument("--write-baseline", action="store_true", help="pin or update known-good baseline when all scenes pass")
+    p.add_argument("--alert-out", type=Path, help="optional path to write structured alert JSON")
+    p.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p.add_argument("--expected-count", type=int, help="minimum expected scene count in the panel (e.g. 20)")
+    p.add_argument("--expected-engine-sha", type=str, help="exact 40-hex engine commit SHA required on reports")
+    p.add_argument("--run-id", type=str, help="explicit run identifier (useful for idempotent replay)")
+    p.add_argument("--now-utc", type=str, help="explicit UTC ISO-8601 timestamp for deterministic freshness checks")
+    p.add_argument("--max-age-hours", type=float, default=AlertThresholds.max_age_hours)
+    p.add_argument("--max-native-drop", type=float, default=AlertThresholds.max_native_share_drop)
+    p.add_argument("--max-hd-drop-pct", type=float, default=AlertThresholds.max_hd_pct_drop)
+    p.add_argument("--max-ws-drop-pct", type=float, default=AlertThresholds.max_ws_pct_drop)
+    p.add_argument("--max-emulation-regression-pct", type=float, default=AlertThresholds.max_emulation_regression_pct)
+    p.add_argument("--emulation-abs-floor-ms", type=float, default=AlertThresholds.emulation_abs_floor_ms)
+    p.add_argument("--max-active-audio-underruns", type=int, default=AlertThresholds.max_active_audio_underruns)
+    p.add_argument("--allow-dirty", action="store_true", help="diagnostic only: allow dirty/unstamped builds")
+    p.add_argument("--allow-no-audio", action="store_true", help="diagnostic only: allow audio_enabled=false")
+    p.add_argument("--allow-busy-host", action="store_true", help="diagnostic only: bypass quiet-host load check")
+    p.add_argument("--timeout-secs", type=float, default=300.0)
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+
+    now_dt = utc_now(args.now_utc)
+    state_dir = args.state_dir.expanduser()
+    baseline_path = args.baseline.expanduser() if args.baseline else (state_dir / "baseline.json")
+
+    if args.check_freshness:
+        rc, result = check_freshness(
+            state_dir=state_dir,
+            max_age_hours=args.max_age_hours,
+            expected_count=args.expected_count,
+            now_dt=now_dt,
+        )
+    else:
+        if args.scenes is None:
+            print("nightly-20: --scenes PATH is required (or pass --check-freshness / --self-test)", file=sys.stderr)
+            return 2
+        sources = sum(x is not None for x in (args.bin, args.summary, args.reports_dir))
+        if sources != 1:
+            print("nightly-20: specify exactly one of --bin, --summary, or --reports-dir", file=sys.stderr)
+            return 2
+        scenes = CAP.load_scenes(args.scenes, rom_dir=args.rom_dir, script_dir=args.script_dir)
+        thresholds = AlertThresholds(
+            max_native_share_drop=args.max_native_drop,
+            max_hd_pct_drop=args.max_hd_drop_pct,
+            max_ws_pct_drop=args.max_ws_drop_pct,
+            max_active_audio_underruns=args.max_active_audio_underruns,
+            max_emulation_regression_pct=args.max_emulation_regression_pct,
+            emulation_abs_floor_ms=args.emulation_abs_floor_ms,
+            max_age_hours=args.max_age_hours,
+        )
+        if args.bin is not None:
+            app_bin = args.bin.resolve()
+            if not app_bin.is_file():
+                print(f"nightly-20: app binary not found at {app_bin}", file=sys.stderr)
+                return 2
+            run_id = args.run_id or now_dt.strftime("%Y%m%dT%H%M%SZ")
+            reports_out = _private_dir(state_dir / "runs" / run_id / "reports")
+            _ok, summary = CAP.run_suite(
+                [str(app_bin)],
+                scenes,
+                CAP.Thresholds(),
+                baseline_data=None,
+                reports_dir=reports_out,
+                profile_dir=args.profile_dir,
+                require_clean=not args.allow_dirty,
+                expected_engine_sha=args.expected_engine_sha,
+                allow_busy_host=args.allow_busy_host,
+                allow_no_audio=args.allow_no_audio,
+                timeout_secs=args.timeout_secs,
+            )
+            raw_reports = summary.pop("_raw_reports", {})
+            live_errors: list[tuple[str, str, str]] = []
+            if summary.get("status") == "disturbed_host":
+                live_errors.append(("__panel__", "disturbed_host", f"disturbed host: {summary.get('host_check')}"))
+            for entry in summary.get("scenes", []):
+                if entry.get("status") == "timeout":
+                    live_errors.append((entry["id"], "play_failure", f"{entry['id']}: scene timed out"))
+            rc, result = evaluate_panel(
+                scenes=scenes,
+                state_dir=state_dir,
+                baseline_path=baseline_path,
+                thresholds=thresholds,
+                raw_reports=raw_reports,
+                generated_at=now_dt,
+                load_errors=live_errors,
+                expected_count=args.expected_count,
+                expected_engine_sha=args.expected_engine_sha,
+                require_clean=not args.allow_dirty,
+                allow_no_audio=args.allow_no_audio,
+                write_baseline_mode=args.write_baseline,
+                run_id=run_id,
+                now_dt=now_dt,
+            )
+        else:
+            rc, result = evaluate_panel(
+                scenes=scenes,
+                state_dir=state_dir,
+                baseline_path=baseline_path,
+                thresholds=thresholds,
+                summary_path=args.summary,
+                reports_dir=args.reports_dir,
+                expected_count=args.expected_count,
+                expected_engine_sha=args.expected_engine_sha,
+                require_clean=not args.allow_dirty,
+                allow_no_audio=args.allow_no_audio,
+                write_baseline_mode=args.write_baseline,
+                run_id=args.run_id,
+                now_dt=now_dt,
+            )
+
+    if args.alert_out is not None:
+        _atomic_write_json(args.alert_out, result)
+    if args.format == "json":
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(format_summary_markdown(result))
+    if rc != 0:
+        for alert in result["alerts"]:
+            print(f"NIGHTLY-20 ALERT [{alert['kind']}] {alert['scene_id']}: {alert['summary']}", file=sys.stderr)
+    return rc
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        print(f"nightly-20: setup failed ({type(err).__name__}: {err})", file=sys.stderr)
+        sys.exit(2)

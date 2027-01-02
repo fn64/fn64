@@ -1164,6 +1164,16 @@ class NightlyTests(NightlyCase):
         logged = [json.loads(line) for line in (self.ldir / "regressions.jsonl").read_text().splitlines()]
         self.assertEqual([(r["rom"], r["regression"], r["rule"]) for r in logged],
                          [(ROMS[0], "perf 10.00 -> 11.00 ms/VI (+10.0%)", "perf-ms-per-vi")])
+        # Storing results raises exactly one alert per regression; rerunning report or
+        # re-alerting the same run never emits duplicate alerts.
+        alerts_before = [json.loads(line) for line in nightly.ALERTS.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(alerts_before), 1, alerts_before)
+        self.assertIn("perf-ms-per-vi", alerts_before[0]["alert"])
+        self.assertIn(ROMS[0][:12], alerts_before[0]["alert"])
+        nightly.write_report(night)
+        night._alert_recorded_regressions(night.jobs()[0], night.job_state("perf-aot")["run_id"])
+        alerts_after = [json.loads(line) for line in nightly.ALERTS.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(alerts_after), 1, alerts_after)
         report = (night.dir / "report.md").read_text()
         self.assertIn(f"| 2 | {ROMS[0][:12]} | 10.00 | 11.00 | +10.0% REGRESSION | 11.00 / 11.00 | yes | write_tracking 60.0% |", report)
         self.assertIn(f"| 4 | {ROMS[2][:12]} | 20.00 | 20.00 | +0.0% |", report)

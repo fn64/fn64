@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Comprehensive planted-regression and edge-case tests for scripts/nightly-20-card.py."""
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = Path(__file__).with_name("nightly-20-card.py")
+CAP_SCRIPT = Path(__file__).with_name("check-app-play.py")
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+N20 = load_module("fn64_nightly_20_card_test_mod", SCRIPT)
+CAP = load_module("fn64_check_app_play_test_mod", CAP_SCRIPT)
+
+
+class Nightly20CardTests(unittest.TestCase):
+    PANEL_SIZE = 20
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fn64-nightly-20-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state_dir = self.root / "state"
+        self.reports_dir = self.root / "reports"
+        self.reports_dir.mkdir()
+        self.engine_sha = "a" * 40
+        self.now = datetime(2027, 1, 2, 6, 0, 0, tzinfo=timezone.utc)
+
+        # Build a 20-game synthetic panel with zero commercial assets or literal ROM hashes.
+        self.scene_entries = []
+        self.scene_meta: dict[str, tuple[str, str]] = {}
+        script_path = self.root / "play.json"
+        script_path.write_text(json.dumps([[0, 0, 0]] * 300), encoding="utf-8")
+        script_sha = CAP.compute_file_sha256(script_path)
+
+        for idx in range(1, self.PANEL_SIZE + 1):
+            sid = f"panel_game_{idx:02d}"
+            rom_path = self.root / f"{sid}.bin"
+            rom_path.write_bytes(b"\x80\x37\x12\x40" + f"fixture-{idx:02d}".encode().ljust(60, b"\x00"))
+            rom_sha = CAP.compute_normalized_rom_sha256(rom_path)
+            self.scene_meta[sid] = (rom_sha, script_sha)
+            self.scene_entries.append({
+                "id": sid,
+                "rom": rom_path.name,
+                "play_script": script_path.name,
+                "fields": 300,
+                "play_window_start": 60,
+                "pin_fields": [60, 180],
+                "engine_mode": "native",
+                "scale": 4,
+                "widescreen": "16:9",
+                "expected_gpu_backend": "metal",
+            })
+
+        self.scenes_path = self.root / "panel-20.json"
+        self.scenes_path.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": self.scene_entries}, indent=2),
+            encoding="utf-8",
+        )
+        self.scenes = CAP.load_scenes(self.scenes_path)
+        self.baseline_path = self.state_dir / "baseline.json"
+        self.thresholds = N20.AlertThresholds()
+
+    def make_report(self, sid: str, **overrides) -> dict:
+        rom_sha, script_sha = self.scene_meta[sid]
+        rep = CAP._synthetic_report(
+            rom_sha256=rom_sha,
+            script_sha256=script_sha,
+            engine_sha=self.engine_sha,
+        )
+        rep.update(overrides)
+        return rep
+
+    def write_clean_reports(self, *, overrides_by_scene: dict[str, dict] | None = None, omit: set[str] | None = None, mtime: datetime | None = None) -> Path:
+        out = Path(tempfile.mkdtemp(prefix="reps-", dir=self.root))
+        overrides_by_scene = overrides_by_scene or {}
+        omit = omit or set()
+        ts = (mtime or self.now).timestamp()
+        for entry in self.scene_entries:
+            sid = entry["id"]
+            if sid in omit:
+                continue
+            rep = self.make_report(sid, **overrides_by_scene.get(sid, {}))
+            p = out / f"{sid}.report.json"
+            p.write_text(json.dumps(rep), encoding="utf-8")
+            os.utime(p, (ts, ts))
+        return out
+
+    def write_summary(self, *, generated_at: datetime | None = None, overrides_by_scene: dict[str, dict] | None = None, omit: set[str] | None = None, status: str = "pass", raw_scene_entries: list | None = None) -> Path:
+        overrides_by_scene = overrides_by_scene or {}
+        omit = omit or set()
+        scenes_list = raw_scene_entries if raw_scene_entries is not None else [
+            {
+                "id": entry["id"],
+                "status": "pass",
+                "elapsed_secs": 1.2,
+                "report": self.make_report(entry["id"], **overrides_by_scene.get(entry["id"], {})),
+                "failures": [],
+            }
+            for entry in self.scene_entries
+            if entry["id"] not in omit
+        ]
+        payload = {
+            "schema": CAP.SUMMARY_SCHEMA_V1,
+            "status": status,
+            "generated_at": N20.format_utc(generated_at or self.now),
+            "host_check": "loadavg1=1.20 cpus=16 ratio=0.08",
+            "platform": "darwin",
+            "expected_engine_sha": self.engine_sha,
+            "scenes": scenes_list,
+            "failures": [],
+        }
+        p = Path(tempfile.mkdtemp(prefix="sum-", dir=self.root)) / "summary.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    def bootstrap_baseline(self) -> dict:
+        summary = self.write_summary()
+        rc, res = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            write_baseline_mode=True,
+            run_id="2027-01-01-baseline",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc, 0, res["alerts"])
+        self.assertTrue(self.baseline_path.is_file())
+        return res
+
+    def test_clean_20_game_run_records_append_only_history_and_passes(self):
+        self.bootstrap_baseline()
+        # Idle audio silence with 0 active underruns MUST still pass cleanly.
+        summary = self.write_summary(
+            overrides_by_scene={
+                "panel_game_03": {
+                    "audio_idle_silence_ms": 240.0,
+                    "audio_underrun_slots": 48,
+                    "audio_idle_underrun_slots": 48,
+                    "audio_active_underrun_slots": 0,
+                }
+            }
+        )
+        rc, res = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="2027-01-02-clean",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc, 0, res["alerts"])
+        self.assertEqual(res["status"], "pass")
+        self.assertEqual(res["panel_scenes_present"], 20)
+        self.assertEqual(res["alert_count"], 0)
+        history = [json.loads(line) for line in (self.state_dir / "history.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual(len(history), 2)
+        latest = history[-1]
+        self.assertEqual(len(latest["games"]), 20)
+        g1 = latest["games"]["panel_game_01"]
+        for field in (
+            "play_ok",
+            "play_native_share",
+            "non_idle_native_share",
+            "hd_pct",
+            "ws_pct",
+            "audio_active_underrun_slots",
+            "emulation_ms_p50",
+            "emulation_ms_p95",
+        ):
+            self.assertIn(field, g1)
+        md = N20.format_summary_markdown(res)
+        self.assertIn("Nightly 20-Game Card: PASS", md)
+        self.assertIn("panel_game_20", md)
+
+    def test_planted_regression_in_every_metric_triggers_alert_and_nonzero_exit(self):
+        self.bootstrap_baseline()
+        cases = [
+            ("play_crash_outcome", {"outcome": "crashed"}, "play_failure"),
+            ("play_window_occluded", {"window_visible_all_seconds": False, "occluded_fields": 4}, "disturbed_host"),
+            ("play_window_unfocused", {"unfocused_fields": 2, "focus_loss_transitions": 1}, "disturbed_host"),
+            ("play_1x_pin_mismatch", {"pin_hashes": {"60": "0000222233334444", "180": "5555666677778888"}}, "pin_hash_mismatch"),
+            ("play_4x_hd_pin_mismatch", {"hd_pin_hashes": {"60": "ffff222233334444", "180": "bbbb666677778888"}}, "hd_pin_hash_mismatch"),
+            ("native_share_drop", {
+                "native_instructions": 852_000,
+                "dynamic_instructions": 98_000,
+                "play_native_instructions": 700_000,
+                "play_native_share": round(700_000 / 790_000, 6),
+                "non_idle_native_share": round(852_000 / 950_000, 6),
+            }, "native_share_drop"),
+            ("native_zero_instructions", {
+                "native_instructions": 0,
+                "play_native_instructions": 0,
+                "dynamic_instructions": 950_000,
+                "play_native_share": 0.0,
+                "non_idle_native_share": 0.0,
+            }, "native_share_drop"),
+            ("hd_pct_drop", {"hd_fields": 280}, "hd_pct_drop"),
+            ("hd_sd_switches_increase", {"hd_sd_switches": 3}, "hd_sd_switches_increase"),
+            ("new_refusal_reason", {"refusal_reasons": {"depth_alias": 2}}, "new_refusal_reason"),
+            ("ws_pct_drop", {"ws_fields": 270}, "ws_pct_drop"),
+            ("active_audio_underrun", {
+                "audio_underrun_slots": 2,
+                "audio_active_underrun_slots": 2,
+                "audio_idle_underrun_slots": 0,
+            }, "active_audio_underrun"),
+            ("audio_disabled", {"audio_enabled": False}, "audio_failure"),
+            ("audio_zero_callbacks", {"audio_callbacks": 0}, "audio_failure"),
+            ("audio_observation_drops", {"audio_observation_drops": 1}, "audio_failure"),
+            ("emulation_ms_p50_regression", {
+                "emulation_ms": {"p50": 4.60, "p95": 5.5, "max": 7.0, "mean": 4.7},
+            }, "emulation_ms_p50_regression"),
+            ("emulation_ms_p95_regression", {
+                "emulation_ms": {"p50": 4.0, "p95": 6.40, "max": 7.5, "mean": 4.5},
+            }, "emulation_ms_p95_regression"),
+            ("emulation_cpu_ms_p50_regression", {
+                "emulation_cpu_ms": {"p50": 4.10, "p95": 4.8, "max": 6.0, "mean": 4.2},
+            }, "emulation_cpu_ms_p50_regression"),
+            ("emulation_cpu_ms_p95_regression", {
+                "emulation_cpu_ms": {"p50": 3.5, "p95": 5.60, "max": 6.5, "mean": 4.0},
+            }, "emulation_cpu_ms_p95_regression"),
+        ]
+        for label, mutation, expected_kind in cases:
+            with self.subTest(case=label):
+                summary = self.write_summary(overrides_by_scene={"panel_game_07": mutation})
+                rc, res = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=self.baseline_path,
+                    thresholds=self.thresholds,
+                    summary_path=summary,
+                    expected_count=self.PANEL_SIZE,
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"planted-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc, 1, f"{label} unexpectedly passed")
+                kinds = {a["kind"] for a in res["alerts"] if a["scene_id"] == "panel_game_07"}
+                self.assertIn(expected_kind, kinds, f"{label}: got kinds {kinds}, alerts={res['alerts']}")
+
+    def test_stale_missing_incomplete_corrupt_and_missing_baseline_fail_loudly(self):
+        # 1. Missing baseline MUST alert (never silently pass).
+        summary_ok = self.write_summary()
+        rc_nobase, res_nobase = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=summary_ok,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="no-baseline",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_nobase, 1)
+        self.assertIn("missing_baseline", {a["kind"] for a in res_nobase["alerts"]})
+
+        self.bootstrap_baseline()
+
+        # 2. Stale run (> 36h old) MUST trigger stale_run alert.
+        stale_summary = self.write_summary(generated_at=self.now - timedelta(hours=40))
+        rc_stale, res_stale = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=stale_summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="stale-run",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_stale, 1)
+        self.assertIn("stale_run", {a["kind"] for a in res_stale["alerts"]})
+
+        # 3. Missing 1 of 20 scenes MUST trigger missing_report alert.
+        missing_summary = self.write_summary(omit={"panel_game_19"})
+        rc_miss, res_miss = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=missing_summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="missing-19",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_miss, 1)
+        self.assertTrue(
+            any(a["scene_id"] == "panel_game_19" and a["kind"] == "missing_report" for a in res_miss["alerts"]),
+            res_miss["alerts"],
+        )
+
+        # 4. Incomplete panel (e.g. manifest has 19 games while expected_count=20) MUST alert.
+        rc_inc, res_inc = N20.evaluate_panel(
+            scenes=self.scenes[:-1],
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(omit={"panel_game_20"}),
+            expected_count=20,
+            expected_engine_sha=self.engine_sha,
+            run_id="incomplete-panel",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_inc, 1)
+        self.assertIn("incomplete_panel", {a["kind"] for a in res_inc["alerts"]})
+
+        # 5. Corrupt JSON / duplicate keys / NaN report in reports_dir MUST alert.
+        rep_dir = self.write_clean_reports()
+        (rep_dir / "panel_game_04.report.json").write_text("{corrupt json", encoding="utf-8")
+        dup_raw = (rep_dir / "panel_game_05.report.json").read_text(encoding="utf-8")
+        (rep_dir / "panel_game_05.report.json").write_text(
+            dup_raw.replace("{", '{"engine_sha": null, ', 1), encoding="utf-8"
+        )
+        nan_raw = (rep_dir / "panel_game_06.report.json").read_text(encoding="utf-8")
+        (rep_dir / "panel_game_06.report.json").write_text(
+            nan_raw.replace('"audio_idle_silence_ms": 20.0', '"audio_idle_silence_ms": NaN'),
+            encoding="utf-8",
+        )
+        rc_corrupt, res_corrupt = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            reports_dir=rep_dir,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="corrupt-reports",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_corrupt, 1)
+        corrupt_scenes = {a["scene_id"] for a in res_corrupt["alerts"] if a["kind"] == "corrupt_report"}
+        self.assertEqual(corrupt_scenes, {"panel_game_04", "panel_game_05", "panel_game_06"})
+
+        # 6. Disturbed host summary MUST alert.
+        disturbed_summary = self.write_summary(status="disturbed_host", raw_scene_entries=[])
+        rc_dist, res_dist = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=disturbed_summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="disturbed-host",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_dist, 1)
+        self.assertIn("disturbed_host", {a["kind"] for a in res_dist["alerts"]})
+
+    def test_replaying_same_failing_run_deduplicates_alerts_jsonl(self):
+        self.bootstrap_baseline()
+        # Plant 5 distinct regressions across 5 games (mirrors Opus PR 3 replay requirement).
+        summary = self.write_summary(
+            overrides_by_scene={
+                "panel_game_01": {"hd_fields": 260},
+                "panel_game_02": {"ws_fields": 260},
+                "panel_game_03": {"audio_underrun_slots": 1, "audio_active_underrun_slots": 1},
+                "panel_game_04": {"emulation_ms": {"p50": 4.0, "p95": 7.0, "max": 8.0, "mean": 4.5}},
+                "panel_game_05": {
+                    "native_instructions": 802_000,
+                    "dynamic_instructions": 148_000,
+                    "play_native_instructions": 650_000,
+                    "play_native_share": round(650_000 / 790_000, 6),
+                    "non_idle_native_share": round(802_000 / 950_000, 6),
+                },
+            }
+        )
+        rc1, res1 = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="replay-2027-01-01",
+            now_dt=self.now,
+        )
+        rc2, res2 = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=summary,
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="replay-2027-01-01",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc1, 1)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(res1["alert_count"], 5)
+        self.assertEqual(res1["emitted_new_alerts"], 5)
+        self.assertEqual(res2["alert_count"], 5)
+        self.assertEqual(res2["emitted_new_alerts"], 0)
+        persisted = [json.loads(line) for line in (self.state_dir / "alerts.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual(len(persisted), 5)
+
+    def test_check_freshness_catches_missing_stale_and_failed_history(self):
+        # Missing history alerts loudly.
+        empty_state = self.root / "empty-state"
+        rc_empty, res_empty = N20.check_freshness(state_dir=empty_state, expected_count=20, now_dt=self.now)
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("missing_report", {a["kind"] for a in res_empty["alerts"]})
+
+        # Fresh passing baseline run passes check_freshness.
+        self.bootstrap_baseline()
+        rc_ok, res_ok = N20.check_freshness(state_dir=self.state_dir, max_age_hours=36.0, expected_count=20, now_dt=self.now + timedelta(hours=12))
+        self.assertEqual(rc_ok, 0, res_ok["alerts"])
+
+        # Same run 40 hours later fails check_freshness with stale_run.
+        rc_stale, res_stale = N20.check_freshness(state_dir=self.state_dir, max_age_hours=36.0, expected_count=20, now_dt=self.now + timedelta(hours=40))
+        self.assertEqual(rc_stale, 1)
+        self.assertIn("stale_run", {a["kind"] for a in res_stale["alerts"]})
+
+    def test_cli_end_to_end_live_mock_app_and_alert_out(self):
+        # Build a 2-scene manifest and a cross-platform mock release binary to test CLI `--bin`.
+        two_scenes = self.root / "panel-2.json"
+        two_scenes.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": self.scene_entries[:2]}),
+            encoding="utf-8",
+        )
+        payload_dir = self.root / "mock-payloads"
+        payload_dir.mkdir()
+        for entry in self.scene_entries[:2]:
+            sid = entry["id"]
+            (payload_dir / f"{sid}.json").write_text(json.dumps(self.make_report(sid)), encoding="utf-8")
+        mock_bin = self.root / "mock_fn64.py"
+        mock_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "rep = Path(args[args.index('--play-report') + 1])\n"
+            "sid = rep.name.removesuffix('.report.json')\n"
+            f"src = Path({str(payload_dir)!r}) / f'{{sid}}.json'\n"
+            "rep.parent.mkdir(parents=True, exist_ok=True)\n"
+            "rep.write_text(src.read_text(encoding='utf-8'), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        mock_bin.chmod(0o700)
+
+        live_state = self.root / "live-state"
+        alert_json = self.root / "alert-out.json"
+        with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            rc_base = N20.main([
+                "--scenes", str(two_scenes),
+                "--bin", str(mock_bin),
+                "--state-dir", str(live_state),
+                "--write-baseline",
+                "--expected-count", "2",
+                "--expected-engine-sha", self.engine_sha,
+                "--run-id", "live-base",
+            ])
+        self.assertEqual(rc_base, 0)
+
+        # Plant an active audio underrun in scene 2 and verify CLI exits 1 + writes structured alert JSON.
+        bad = self.make_report("panel_game_02", audio_underrun_slots=3, audio_active_underrun_slots=3)
+        (payload_dir / "panel_game_02.json").write_text(json.dumps(bad), encoding="utf-8")
+        with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+            rc_bad = N20.main([
+                "--scenes", str(two_scenes),
+                "--bin", str(mock_bin),
+                "--state-dir", str(live_state),
+                "--expected-count", "2",
+                "--expected-engine-sha", self.engine_sha,
+                "--run-id", "live-bad",
+                "--alert-out", str(alert_json),
+                "--format", "json",
+            ])
+        self.assertEqual(rc_bad, 1)
+        alert_doc = json.loads(alert_json.read_text(encoding="utf-8"))
+        self.assertEqual(alert_doc["schema"], N20.ALERT_SCHEMA_V1)
+        self.assertEqual(alert_doc["status"], "alert")
+        self.assertIn("active_audio_underrun", {a["kind"] for a in alert_doc["alerts"]})
+        self.assertIn("NIGHTLY-20 ALERT", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["alert_count"], alert_doc["alert_count"])
+
+    def test_no_private_literals(self):
+        forbidden = re.compile(
+            "/" + "Users/" + "|" + "C:\\\\" + "Users\\\\" + r"|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b"
+        )
+        for path in (SCRIPT, Path(__file__)):
+            self.assertIsNone(forbidden.search(path.read_text(encoding="utf-8")), str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()
