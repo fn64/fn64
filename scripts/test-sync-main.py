@@ -304,6 +304,18 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
             self.assertIn(f"gate-run --holder lane -- {gate}", log)
             self.assertIn(f"slot -- {gate}", log)
 
+    def test_allow_simulation_picture_change_arg_plumbing(self):
+        # Missing CARD or REASON fails loudly with exit 2 before queuing.
+        for bad in (["--allow-simulation-picture-change"], ["--allow-simulation-picture-change", "1518"]):
+            r = self.gate(*bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("expected --allow-simulation-picture-change CARD REASON", r.stderr)
+            self.assertFalse(self.wrapper_log.exists())
+        # Valid CARD + REASON forwards through gate-run and slot wrappers.
+        r = self.gate("--stale-ok", "--allow-simulation-picture-change", "1518", "AI IRQ timing")
+        log = self.wrapper_log.read_text()
+        self.assertIn("--allow-simulation-picture-change 1518 AI IRQ timing", log)
+
 
 class LandRevertGuard(Repos):
     """land.sh refuses, before any gate, a branch that brings back what a recent main commit
@@ -373,6 +385,25 @@ exit 1
         r = self.land()
         self.assertNotIn("undoes commits main landed", r.stderr)
         self.assertEqual(self.gate_log.read_text(), "gate\n", r.stderr)
+
+    def test_land_forwards_allow_simulation_picture_change_to_local_gate(self):
+        sh(self.work, "git", "checkout", "-q", "HEAD~1", "--", "shared.txt")
+        sh(self.work, "git", "commit", "-q", "--amend", "--no-edit")
+        (self.work / "scripts" / "local-gate.sh").write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FIXTURE_LOG"\nexit 1\n'
+        )
+        (self.work / "scripts" / "local-gate.sh").chmod(0o755)
+        for bad in (["--allow-simulation-picture-change"], ["--allow-simulation-picture-change", "1518"]):
+            r = self.land(*bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("expected --allow-simulation-picture-change CARD REASON", r.stderr)
+            self.assertFalse(self.gate_log.exists())
+        r = self.land("--allow-simulation-picture-change", "1518", "AI IRQ timing")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(
+            self.gate_log.read_text().splitlines(),
+            ["--allow-simulation-picture-change", "1518", "AI IRQ timing"],
+        )
 
 
 if __name__ == "__main__":

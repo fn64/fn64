@@ -971,7 +971,8 @@ is 102% of the baseline for the same window. These are regression checks.
 A scene with no existing widescreen coverage can still pass.
 
 Both `scripts/land.sh` and `scripts/local-gate.sh` accept
-`--allow-regression CARD "reason"` and `--allow-hd-picture-change CARD "reason"`.
+`--allow-regression CARD "reason"`, `--allow-hd-picture-change CARD "reason"`, and
+`--allow-simulation-picture-change CARD "reason"`.
 The card must be a positive decimal number. A leading hash or zeros do not change
 its identity. For `--allow-regression`, the first waived run fixes the reason,
 original commit, affected scenes and metrics, and a seven-day expiry. Coverage
@@ -984,14 +985,28 @@ grant pinning the exact approved 4× `hd_picture_hashes` per changed scene (so a
 descendant or restack producing a different unapproved 4× hash still fails loudly). It
 never waives 1× picture changes, missing pack effects, missing HD pictures,
 native regressions, new refusals, crashes, hangs, invalid evidence, setup errors,
-or metric regressions (which still require `--allow-regression`). Advancing the
-baseline on `origin/main` automatically retires grants tied to the prior baseline.
+or metric regressions (which still require `--allow-regression`). For intentional
+simulation or hardware-timing fixes that change simulated pictures,
+`--allow-simulation-picture-change CARD "reason"` records a separate signed
+seven-day grant in `.flagship.json` pinning the exact approved 1× `picture_hashes`
+and 4× `hd_picture_hashes` per changed scene (stock and pack as applicable), bound
+to the originating commit and seven-day expiry — so any descendant or restack
+producing a different unapproved 1× or 4× hash still fails loudly. Like
+`--allow-hd-picture-change`, it never waives crashes, hangs, zero pictures,
+missing HD pictures, missing pack effects, native/dynamic share regressions, new
+refusals, invalid evidence, setup errors, or unwaived metric regressions (HD/wide
+field drops, HD/SD switch increases, or host-cost regressions still require
+`--allow-regression`). Advancing the baseline on `origin/main` via
+`--write-baseline --advance REASON` automatically retires all grants tied to the
+prior baseline (waivers, HD picture-change grants, and simulation picture-change
+grants).
 
 The train checks the actual landing tip against main even when its tree
 has an old receipt. It checks the signed card and expiry before pushing.
 In-scope patch receipts and unsigned train markers cannot stand in for
 a measured tip. Main-watch uses the same ledger on replays and rechecks an
-unchanged green head when its earliest waiver or HD picture change grant expires.
+unchanged green head when its earliest waiver, HD picture-change grant, or
+simulation picture-change grant expires.
 
 ## Nightly 20-game alerting card
 

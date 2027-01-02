@@ -298,7 +298,8 @@ def severity(kind, current, baseline):
     return None
 
 
-HD_PICTURE_CHANGE = re.compile(r"scene [1-6](?: \+ pack)? HD picture mismatch")
+SIM_PICTURE_CHANGE = re.compile(r"^(scene [1-6](?: \+ pack)?) picture mismatch$")
+HD_PICTURE_CHANGE = re.compile(r"^(scene [1-6](?: \+ pack)?) HD picture mismatch$")
 
 
 def commit_on_origin_main(head):
@@ -363,6 +364,8 @@ def run(args):
         raise ValueError("waivers require a signed run")
     if args.allow_hd_picture_change and not args.receipt:
         raise ValueError("HD picture change grants require a signed run")
+    if args.allow_simulation_picture_change and not args.receipt:
+        raise ValueError("simulation picture change grants require a signed run")
     if args.advance is not None and not args.write_baseline:
         raise ValueError("--advance requires --write-baseline")
     if args.bootstrap and not args.write_baseline:
@@ -374,14 +377,16 @@ def run(args):
         policy.check_request(args.allow_regression)
     if args.allow_hd_picture_change:
         policy.check_request(args.allow_hd_picture_change)
+    if args.allow_simulation_picture_change:
+        policy.check_request(args.allow_simulation_picture_change)
     baseline = root / "baseline.json"
     existing_baseline = baseline.exists()
     already_pinned = bool(policy and policy.is_pinned())
     is_repin = existing_baseline or already_pinned
     advance_reason = None
     if args.write_baseline:
-        if args.receipt or args.allow_regression or args.allow_hd_picture_change:
-            raise ValueError("baseline writes cannot carry receipts, waivers, or HD picture change grants")
+        if args.receipt or args.allow_regression or args.allow_hd_picture_change or args.allow_simulation_picture_change:
+            raise ValueError("baseline writes cannot carry receipts, waivers, or picture change grants")
         if args.advance is not None:
             advance_reason = args.advance.strip()
             if not advance_reason:
@@ -428,6 +433,7 @@ def run(args):
     failures = []
     limits = {}
     hd_hashes = {}
+    scene_sim_hashes = {}
     reports = {}
     with tempfile.TemporaryDirectory(dir=out) as temp:
         scratch = Path(temp)
@@ -450,6 +456,7 @@ def run(args):
                         failures.append(f"{label} missing HD picture")
                     if key.endswith("+pack") and report["hd_picture_hashes"] == result[key.split("+")[0]]["hd_picture_hashes"]:
                         failures.append(f"{label} no visible pack change")
+                    scene_pic_changed = False
                     for kind in regressions(report, previous):
                         failure = f"{label} {kind}"
                         failures.append(failure)
@@ -458,29 +465,65 @@ def run(args):
                             limits[failure] = delta
                         elif kind == "HD picture mismatch" and None not in report["hd_picture_hashes"]:
                             hd_hashes[failure] = list(report["hd_picture_hashes"])
+                            scene_pic_changed = True
+                        elif kind == "picture mismatch":
+                            scene_pic_changed = True
+                    if scene_pic_changed and None not in report["hd_picture_hashes"]:
+                        scene_sim_hashes[label] = {
+                            "picture_hashes": list(report["pictures"]),
+                            "hd_picture_hashes": list(report["hd_picture_hashes"]),
+                        }
     grants = []
     hd_grants = []
-    hd_failures = [f for f in failures if HD_PICTURE_CHANGE.fullmatch(f)]
-    unwaivable = [f for f in failures if f not in limits and not HD_PICTURE_CHANGE.fullmatch(f)]
+    sim_grants = []
+    used_hd_hashes = {}
+    sim_hashes = {}
+    sim_1x_scenes = {m.group(1) for f in failures if (m := SIM_PICTURE_CHANGE.fullmatch(f))}
+    hd_by_scene = {m.group(1): f for f in failures if (m := HD_PICTURE_CHANGE.fullmatch(f))}
+    hd_only_by_scene = {s: f for s, f in hd_by_scene.items() if s not in sim_1x_scenes}
+    unwaivable = [
+        f for f in failures
+        if f not in limits and not HD_PICTURE_CHANGE.fullmatch(f) and not SIM_PICTURE_CHANGE.fullmatch(f)
+    ]
+    hd_target_failures = []
+    sim_target_scenes = set(sim_1x_scenes)
     if failures and args.receipt and not unwaivable:
-        # Only persist a new grant when the complementary failure class is also satisfiable,
-        # so a failing mixed run never records a stray grant.
-        metrics_ok = not limits or bool(args.allow_regression) or bool(policy.authorize(head, limits, None))
-        hd_ok = not hd_failures or (
-            set(hd_hashes) == set(hd_failures)
-            and (bool(args.allow_hd_picture_change) or bool(policy.authorize_hd_picture_change(head, hd_hashes, None)))
-        )
-        if metrics_ok and hd_ok:
-            if limits:
-                grants = policy.authorize(head, limits, args.allow_regression)
-            if hd_failures:
-                hd_grants = policy.authorize_hd_picture_change(head, hd_hashes, args.allow_hd_picture_change)
-    all_authorized = (not unwaivable) and (not limits or bool(grants)) and (not hd_failures or bool(hd_grants))
+        if args.allow_hd_picture_change:
+            hd_target_failures = list(hd_only_by_scene.values())
+        else:
+            for scene, failure in hd_only_by_scene.items():
+                if failure in hd_hashes and policy.authorize_hd_picture_change(head, {failure: hd_hashes[failure]}, None):
+                    hd_target_failures.append(failure)
+                else:
+                    sim_target_scenes.add(scene)
+        used_hd_hashes = {f: hd_hashes[f] for f in hd_target_failures if f in hd_hashes}
+        sim_hashes = {s: scene_sim_hashes[s] for s in sorted(sim_target_scenes) if s in scene_sim_hashes}
+        if set(used_hd_hashes) == set(hd_target_failures) and set(sim_hashes) == sim_target_scenes:
+            grants, hd_grants, sim_grants = policy.authorize_all(
+                head,
+                limits=limits or None,
+                regression_request=args.allow_regression,
+                hd_hashes=used_hd_hashes or None,
+                hd_request=args.allow_hd_picture_change,
+                sim_hashes=sim_hashes or None,
+                sim_request=args.allow_simulation_picture_change,
+            )
+    all_authorized = (
+        bool(args.receipt)
+        and (not unwaivable)
+        and (not limits or bool(grants))
+        and (not hd_target_failures or bool(hd_grants))
+        and (not sim_target_scenes or bool(sim_grants))
+        and (not (sim_1x_scenes or hd_by_scene) or bool(hd_grants) or bool(sim_grants))
+    )
     card = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
                 failures=failures, waivers=grants, limits=limits)
     if hd_grants:
         card["hd_picture_changes"] = hd_grants
-        card["hd_picture_hashes"] = hd_hashes
+        card["hd_picture_hashes"] = used_hd_hashes
+    if sim_grants:
+        card["simulation_picture_changes"] = sim_grants
+        card["simulation_picture_hashes"] = sim_hashes
     path = out / "card.json"
     path.write_text(json.dumps(card, indent=2))
     print(f"flagship: {len(scenes)} scenes in {card['seconds']}s ({out.name})")
@@ -561,7 +604,10 @@ def run(args):
                        packs=packs, waivers=grants, limits=limits)
         if hd_grants:
             receipt["hd_picture_changes"] = hd_grants
-            receipt["hd_picture_hashes"] = hd_hashes
+            receipt["hd_picture_hashes"] = used_hd_hashes
+        if sim_grants:
+            receipt["simulation_picture_changes"] = sim_grants
+            receipt["simulation_picture_hashes"] = sim_hashes
         args.receipt.write_text(json.dumps(policy.sign(receipt)))
     return 0
 
@@ -578,6 +624,8 @@ def main(argv=None):
     p.add_argument("--allow-regression", nargs=2, metavar=("CARD", "REASON"))
     p.add_argument("--allow-hd-picture-change", nargs=2, metavar=("CARD", "REASON"),
                    help="admit intentional 4x HD picture changes only (never waives 1x pictures, pack effect, native, or crashes)")
+    p.add_argument("--allow-simulation-picture-change", nargs=2, metavar=("CARD", "REASON"),
+                   help="admit intentional 1x+4x simulation picture changes with exact pinned hashes (never waives crashes, pack effect, native, refusals, or unwaived metrics)")
     args = p.parse_args(argv)
     if os.getenv("GITHUB_ACTIONS") == "true" and not args.receipt and not args.write_baseline:
         print("::notice::Skipping private flagship scenes on GitHub Actions")

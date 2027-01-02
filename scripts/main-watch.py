@@ -573,7 +573,11 @@ class Watch:
             if receipt.is_file():
                 with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError):
                     flagship = json.loads(receipt.read_bytes())["flagship"]
-                    grants = list(flagship.get("waivers") or []) + list(flagship.get("hd_picture_changes") or [])
+                    grants = (
+                        list(flagship.get("waivers") or [])
+                        + list(flagship.get("hd_picture_changes") or [])
+                        + list(flagship.get("simulation_picture_changes") or [])
+                    )
                     if grants:
                         st["waiver_expiry"] = min(int(w["expires"]) for w in grants)
             st.update(last_checked=head, last_green=head)

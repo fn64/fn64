@@ -340,6 +340,45 @@ class Gate(unittest.TestCase):
                 self.assertEqual(monitor.once(), "red")
                 rerun.assert_called_once_with(head)
 
+    def test_watch_rechecks_unchanged_head_at_simulation_picture_change_expiry(self):
+        t, head, tree, meta = self.engine_fixture()
+        orig_simulate = self.simulate
+
+        def sim_timing_fix(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["pictures"] = ["c" * 64] * 5
+                rep["hd_picture_hashes"] = (["e" * 64] * 5) if len(cmd) == 7 else (["d" * 64] * 5)
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", sim_timing_fix):
+            self.assertEqual(
+                self.invoke(
+                    "--receipt", str(self.receipt),
+                    "--allow-simulation-picture-change", "1518", "AI IRQ timing",
+                ),
+                0,
+            )
+        card = json.loads(self.receipt.read_bytes())
+        t.record_receipt(tree, dict(meta, flagship=card))
+        t.record_receipt(tree, dict(meta, flagship=card, train=True))
+        monitor = watch.Watch(self.root, has_receipt=lambda tip: t.landable(tip, require_exhaustive=True))
+        with (patch.object(monitor, "fetch_main", return_value=head),
+              patch.object(monitor, "run_gate", return_value=(False, [], "test")) as rerun,
+              patch.object(monitor, "diagnose", return_value="red"),
+              patch.object(watch, "log")):
+            self.assertTrue(t.train_receipt(tree, head))
+            self.assertEqual(monitor.once(), "green")
+            self.assertEqual(monitor.state()["waiver_expiry"], card["simulation_picture_changes"][0]["expires"])
+            self.assertEqual(monitor.once(), "unchanged")
+            rerun.assert_not_called()
+            with patch.object(time, "time", return_value=card["simulation_picture_changes"][0]["expires"]):
+                self.assertFalse(t.train_receipt(tree, head))
+                self.assertEqual(monitor.once(), "red")
+                rerun.assert_called_once_with(head)
+
     def test_real_receipt(self):
         t, head, tree, meta = self.engine_fixture()
         with self.assertRaises(SystemExit):
@@ -481,8 +520,13 @@ class Gate(unittest.TestCase):
                 self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "123", "tracked"),
                 1,
             )
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-simulation-picture-change", "123", "tracked"),
+                1,
+            )
         self.assertFalse(self.policy.read()["waivers"])
         self.assertFalse(self.policy.read().get("hd_picture_changes"))
+        self.assertFalse(self.policy.read().get("simulation_picture_changes"))
 
     def test_allow_hd_picture_change_grants_only_4x_hd_pictures(self):
         # Unsigned run refuses --allow-hd-picture-change.
@@ -596,6 +640,207 @@ class Gate(unittest.TestCase):
                 )
                 both = json.loads(self.receipt.read_bytes())
                 self.assertTrue(train.valid_flagship(both, self.head, "run", self.policy))
+
+    def test_allow_simulation_picture_change_grants_pinned_1x_and_4x_pictures(self):
+        # Unsigned run and --write-baseline refuse --allow-simulation-picture-change.
+        self.assertEqual(self.invoke("--allow-simulation-picture-change", "1518", "AI IRQ timing"), 2)
+        self.assertEqual(
+            self.invoke("--write-baseline", "--advance", "bad", "--allow-simulation-picture-change", "1518", "AI IRQ timing"),
+            2,
+        )
+
+        orig_simulate = self.simulate
+        scene2_rom = gate.digest(self.root / "fixture-0")
+
+        def sim_change(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["pictures"] = ["c" * 64] * 5
+                rep["hd_picture_hashes"] = (["e" * 64] * 5) if len(cmd) == 7 else (["d" * 64] * 5)
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        args = ("--receipt", str(self.receipt), "--allow-simulation-picture-change")
+        with patch.object(self, "simulate", sim_change):
+            # Unsigned run with picture mismatch MUST fail (exit 1).
+            self.assertEqual(self.invoke(), 1)
+            # Without the grant, 1x+4x simulation picture change fails.
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+            # --allow-regression and --allow-hd-picture-change MUST STILL reject 1x picture changes.
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-regression", "1518", "AI IRQ timing"),
+                1,
+            )
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "1518", "AI IRQ timing"),
+                1,
+            )
+            self.assertFalse(self.policy.read().get("hd_picture_changes"))
+            # Invalid card numbers or blank reasons fail with exit 2.
+            for bad_card in ("0", "#00", "x", "1-2"):
+                self.assertEqual(self.invoke(*args, bad_card, "AI IRQ timing"), 2)
+            self.assertEqual(self.invoke(*args, "1518", "   "), 2)
+            # Valid grant admits ONLY the exact observed 1x + 4x hashes per changed scene (stock & pack).
+            self.assertEqual(self.invoke(*args, "#1518", "AI IRQ timing"), 0)
+            card = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(card, self.head, "run", self.policy))
+            self.assertEqual(len(card["simulation_picture_changes"]), 1)
+            self.assertEqual(card["simulation_picture_changes"][0]["card"], "1518")
+            self.assertEqual(card["simulation_picture_changes"][0]["kind"], "simulation_picture_change")
+            self.assertEqual(card["waivers"], [])
+            self.assertNotIn("hd_picture_changes", card)
+            expected_hashes = {
+                "scene 1": {
+                    "picture_hashes": ["c" * 64] * 5,
+                    "hd_picture_hashes": ["d" * 64] * 5,
+                },
+                "scene 1 + pack": {
+                    "picture_hashes": ["c" * 64] * 5,
+                    "hd_picture_hashes": ["e" * 64] * 5,
+                },
+            }
+            self.assertEqual(card["simulation_picture_hashes"], expected_hashes)
+            self.assertEqual(card["simulation_picture_changes"][0]["simulation_picture_hashes"], expected_hashes)
+            # Conflicting reason for the same card number is refused (exit 2).
+            self.assertEqual(self.invoke(*args, "1518", "different reason"), 2)
+            # Tampered MAC or mutated 1x/4x hashes in receipt must fail validation.
+            self.assertFalse(train.valid_flagship(dict(card, mac="0" * 64), self.head, "run", self.policy))
+            bad_1x_receipt = self.policy.sign(dict(
+                card,
+                simulation_picture_hashes={
+                    **expected_hashes,
+                    "scene 1": {"picture_hashes": ["9" * 64] * 5, "hd_picture_hashes": ["d" * 64] * 5},
+                },
+            ))
+            self.assertFalse(train.valid_flagship(bad_1x_receipt, self.head, "run", self.policy))
+            bad_4x_receipt = self.policy.sign(dict(
+                card,
+                simulation_picture_hashes={
+                    **expected_hashes,
+                    "scene 1": {"picture_hashes": ["c" * 64] * 5, "hd_picture_hashes": ["7" * 64] * 5},
+                },
+            ))
+            self.assertFalse(train.valid_flagship(bad_4x_receipt, self.head, "run", self.policy))
+            # Restack producing the SAME approved 1x + 4x hashes passes in train/watch; expiry revokes it.
+            source = self.head
+            self.head = "f" * 40
+            self.record.update(engine_sha=self.head)
+            self.policy.restack(source, self.head)
+            for mode in ("train", "watch"):
+                with patch.dict(os.environ, FN64_GATE_CLASS=mode):
+                    self.assertEqual(self.invoke("--receipt", str(self.receipt)), 0)
+                    restacked = json.loads(self.receipt.read_bytes())
+                    self.assertTrue(train.valid_flagship(restacked, self.head, "run", self.policy))
+            with patch.object(time, "time", return_value=card["simulation_picture_changes"][0]["expires"]):
+                self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+                self.assertFalse(train.valid_flagship(restacked, self.head, "run", self.policy))
+
+        # Mutated 1x hash, mutated 4x stock hash, mutated 4x pack hash, or unexpected 4x revert on a
+        # descendant MUST ALL FAIL loudly even within 7 days!
+        for label, stock_1x, stock_4x, pack_1x, pack_4x in (
+            ("drifted_1x_stock", ["9" * 64] * 5, ["d" * 64] * 5, ["c" * 64] * 5, ["e" * 64] * 5),
+            ("drifted_4x_stock", ["c" * 64] * 5, ["7" * 64] * 5, ["c" * 64] * 5, ["e" * 64] * 5),
+            ("drifted_1x_pack", ["c" * 64] * 5, ["d" * 64] * 5, ["9" * 64] * 5, ["e" * 64] * 5),
+            ("drifted_4x_pack", ["c" * 64] * 5, ["d" * 64] * 5, ["c" * 64] * 5, ["7" * 64] * 5),
+            ("reverted_4x_stock", ["c" * 64] * 5, ["a" * 64] * 5, ["c" * 64] * 5, ["e" * 64] * 5),
+        ):
+            def drifted_sim(cmd, s1=stock_1x, s4=stock_4x, p1=pack_1x, p4=pack_4x, **kwargs):
+                res = orig_simulate(cmd, **kwargs)
+                if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                    rep = json.loads(cmd[5].read_text())
+                    rep["pictures"] = list(p1 if len(cmd) == 7 else s1)
+                    rep["hd_picture_hashes"] = list(p4 if len(cmd) == 7 else s4)
+                    cmd[5].write_text(json.dumps(rep))
+                return res
+
+            with self.subTest(drift=label), patch.object(self, "simulate", drifted_sim):
+                self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+                self.assertEqual(self.invoke(*args, "1518", "AI IRQ timing"), 1)
+
+        with patch.object(self, "simulate", sim_change):
+            # Expanding to an ungranted scene under the same card MUST fail.
+            self.head = source
+            self.record.update(engine_sha=self.head)
+            with patch.dict(self.record, pictures=["8" * 64] * 5):
+                self.assertEqual(self.invoke(*args, "1518", "AI IRQ timing"), 1)
+
+            # NEVER waives real failures: native/play share, zero native, missing HD, new refusals,
+            # HD/WS drops, HD/SD switches, unwaived host-cost regressions, crashes, hangs, or 0 pictures!
+            for bad in (
+                dict(native_instructions=0),
+                dict(play_native_instructions=0),
+                dict(non_idle_native_share=0.1),
+                dict(play_native_share=0.1),
+                dict(hd_picture_hashes=[None] * 5),
+                dict(refusal_reasons={"draw": 1}),
+                dict(hd_fields=4),
+                dict(ws_fields=2),
+                dict(hd_sd_switches=1),
+                dict(instructions_per_field=102.01),
+            ):
+                with self.subTest(bad=bad), patch.dict(self.record, bad):
+                    self.assertEqual(self.invoke(*args, "1519", "cannot waive"), 1)
+            with patch.dict(self.record, pictures=[]):
+                self.assertEqual(self.invoke(*args, "1519", "zero pictures"), 3)
+            for self.status in ("hang", -6, 1):
+                self.assertEqual(self.invoke(*args, "1519", "cannot waive"), 1)
+            self.status = 0
+            self.assertNotIn("1519", self.policy.read().get("simulation_picture_changes", {}))
+
+            # Combined --allow-simulation-picture-change + --allow-regression admits both classes.
+            with patch.dict(self.record, instructions_per_field=105):
+                self.assertEqual(
+                    self.invoke(
+                        "--receipt", str(self.receipt),
+                        "--allow-simulation-picture-change", "1518", "AI IRQ timing",
+                        "--allow-regression", "1520", "tracked host cost",
+                    ),
+                    0,
+                )
+                both = json.loads(self.receipt.read_bytes())
+                self.assertTrue(train.valid_flagship(both, self.head, "run", self.policy))
+                self.assertEqual(both["waivers"][0]["card"], "1520")
+                self.assertEqual(both["simulation_picture_changes"][0]["card"], "1518")
+
+        # Mixed run: Scene 1 (1x+4x) AND Scene 2 (4x-only):
+        # (1) On a head without an active simulation grant for Scene 1, --allow-hd-picture-change
+        #     alone fails AND writes ZERO stray hd_picture_changes grants.
+        # (2) When Scene 1 has active simulation grant 1518 and Scene 2 gets an HD grant,
+        #     a stacked tip passes with NO --allow-* flags and carries both grant classes cleanly.
+        def mixed_sim(cmd, **kwargs):
+            res = sim_change(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == scene2_rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["hd_picture_hashes"] = ["6" * 64] * 5
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", mixed_sim):
+            self.head = "9" * 40
+            self.record.update(engine_sha=self.head)
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "1521", "stray"),
+                1,
+            )
+            self.assertNotIn("1521", self.policy.read().get("hd_picture_changes", {}))
+            self.head = source
+            self.record.update(engine_sha=self.head)
+            self.assertEqual(
+                self.invoke(
+                    "--receipt", str(self.receipt),
+                    "--allow-hd-picture-change", "1522", "scene 2 4x",
+                ),
+                0,
+            )
+            stacked = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(stacked, self.head, "run", self.policy))
+            self.assertEqual(stacked["hd_picture_changes"][0]["card"], "1522")
+            self.assertEqual(stacked["simulation_picture_changes"][0]["card"], "1518")
+            # Subsequent run with NO --allow-* flags reuses both active grants cleanly.
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 0)
+            reused = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(reused, self.head, "run", self.policy))
 
     def test_pre_push_flagship_check_blocks_expired_waiver_before_push(self):
         # Removing Train.land()'s final pre-push flagship guard would let this push
@@ -726,11 +971,47 @@ class Gate(unittest.TestCase):
                 3,
             )
 
-        # 4. Clean commit reachable from origin/main advances baseline, archives prior copy, and audits.
+        # 4. Clean commit reachable from origin/main advances baseline, archives prior copy,
+        # retires prior-baseline simulation-picture-change grants, and audits.
+        orig_simulate = self.simulate
+
+        def sim_prior_grant(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rep = json.loads(cmd[5].read_text())
+                rep["pictures"] = ["c" * 64] * 5
+                rep["hd_picture_hashes"] = (["e" * 64] * 5) if len(cmd) == 7 else (["d" * 64] * 5)
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", sim_prior_grant):
+            self.assertEqual(
+                self.invoke(
+                    "--receipt", str(self.receipt),
+                    "--allow-simulation-picture-change", "1518", "AI IRQ timing",
+                ),
+                0,
+            )
+        prior_receipt = json.loads(self.receipt.read_bytes())
+        self.assertTrue(train.valid_flagship(prior_receipt, self.head, "run", self.policy))
+        self.assertEqual(len(list(self.policy.active_simulation_picture_changes(self.policy.read(), self.head))), 1)
+
         self.record.update(hd_picture_hashes=["f" * 64] * 5)
-        self.assertEqual(self.invoke("--write-baseline", "--advance", "advance for #1478"), 0)
+        self.assertEqual(self.invoke("--write-baseline", "--advance", "advance for #1518"), 0)
         new_sha = gate.digest(fresh / "baseline.json")
         self.assertNotEqual(new_sha, first_sha)
+        # Advancing baseline automatically retires prior simulation-picture-change grants.
+        self.assertFalse(train.valid_flagship(prior_receipt, self.head, "run", self.policy))
+        self.assertEqual(list(self.policy.active_simulation_picture_changes(self.policy.read(), self.head)), [])
+        with patch.object(self, "simulate", sim_prior_grant):
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+            self.assertEqual(
+                self.invoke(
+                    "--receipt", str(self.receipt),
+                    "--allow-simulation-picture-change", "1518", "AI IRQ timing",
+                ),
+                2,
+            )
         archives = list((fresh / "baseline-archive").glob("baseline-*.json"))
         self.assertEqual(len(archives), 1)
         self.assertEqual(gate.digest(archives[0]), first_sha)
@@ -739,7 +1020,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(updates[1]["previous_baseline_sha256"], first_sha)
         self.assertEqual(updates[1]["baseline_sha256"], new_sha)
         self.assertEqual(updates[1]["archived_baseline"], archives[0].name)
-        self.assertEqual(updates[1]["reason"], "advance for #1478")
+        self.assertEqual(updates[1]["reason"], "advance for #1518")
         self.assertTrue(updates[1]["on_origin_main"])
         policy_audit = [json.loads(line) for line in self.policy.audit_path.read_text().splitlines() if line.strip()]
         self.assertEqual([r["action"] for r in policy_audit], ["bootstrap", "advance"])
