@@ -61,7 +61,12 @@ NATIVE_EXECUTION_LANES = (
 
 
 def is_finite_number(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(float(value))
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def is_strict_nonneg_int(value: Any) -> bool:

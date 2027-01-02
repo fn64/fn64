@@ -126,7 +126,12 @@ def _strict_json_loads(text: str) -> Any:
 
 
 def _is_finite(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(float(value))
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _is_strict_nonneg_int(value: Any) -> bool:
@@ -1495,7 +1500,7 @@ def check_freshness(
                 base_lane, _ = APM.resolve_effective_cpu_lane(base_entry)
                 if (
                     lane_errs
-                    or entry.get("cpu_lane_consistent") is False
+                    or ("cpu_lane_consistent" in entry and entry["cpu_lane_consistent"] is not True)
                     or ("effective_cpu_lane" in entry and entry["effective_cpu_lane"] != entry_lane)
                 ):
                     detail = "; ".join(lane_errs) if lane_errs else f"effective_cpu_lane={entry.get('effective_cpu_lane')!r} != {entry_lane!r}"

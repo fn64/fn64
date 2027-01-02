@@ -1579,24 +1579,32 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(rc_blb, 1)
         self.assertIn("corrupt_report", {a["kind"] for a in res_blb["alerts"]})
 
-        # Malformed dynamic history entry with play_native_share=None MUST fail check_freshness AND
-        # render default Markdown output cleanly without TypeError!
-        null_share_state = self.root / "null-share-history-state"
-        null_share_state.mkdir()
-        (null_share_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
-        null_line = json.loads((self.state_dir / "history.jsonl").read_text().splitlines()[-1])
-        null_line["games"]["panel_game_01"]["play_native_share"] = None
-        (null_share_state / "history.jsonl").write_text(json.dumps(null_line) + "\n", encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as ns_out, contextlib.redirect_stderr(io.StringIO()):
-            rc_ns = N20.main([
-                "--check-freshness",
-                "--state-dir", str(null_share_state),
-                "--expected-engine-mode", "dynamic",
-                "--now-utc", N20.format_utc(fresh_now),
-            ])
-        self.assertEqual(rc_ns, 1)
-        self.assertIn("Nightly 20-Game Card: ALERT", ns_out.getvalue())
-        self.assertIn("| `panel_game_01` | PASS | `dynamic` | - |", ns_out.getvalue())
+        # Malformed dynamic history entries (play_native_share=None, play_native_share=10**400,
+        # cpu_lane_consistent=None) MUST fail check_freshness with cpu_lane_mismatch AND
+        # render default Markdown output cleanly without TypeError/OverflowError!
+        for bad_hist_lbl, patch_kv, expected_cell in (
+            ("null_share", {"play_native_share": None}, "| `panel_game_01` | PASS | `dynamic` | - |"),
+            ("huge_int_share", {"play_native_share": 10**400}, "| `panel_game_01` | PASS | `dynamic` | - |"),
+            ("null_lane_consistent", {"cpu_lane_consistent": None}, "| `panel_game_01` | PASS | `dynamic` | 0.0% |"),
+        ):
+            with self.subTest(malformed_history=bad_hist_lbl):
+                bad_h_state = self.root / f"malformed-hist-{bad_hist_lbl}"
+                bad_h_state.mkdir()
+                (bad_h_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
+                bad_line = json.loads((self.state_dir / "history.jsonl").read_text().splitlines()[-1])
+                bad_line["games"]["panel_game_01"].update(patch_kv)
+                (bad_h_state / "history.jsonl").write_text(json.dumps(bad_line) + "\n", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as bh_out, contextlib.redirect_stderr(io.StringIO()):
+                    rc_bh = N20.main([
+                        "--check-freshness",
+                        "--state-dir", str(bad_h_state),
+                        "--expected-engine-mode", "dynamic",
+                        "--now-utc", N20.format_utc(fresh_now),
+                    ])
+                self.assertEqual(rc_bh, 1)
+                self.assertIn("Nightly 20-Game Card: ALERT", bh_out.getvalue())
+                self.assertIn(expected_cell, bh_out.getvalue())
+                self.assertIn("cpu_lane_mismatch", bh_out.getvalue())
 
     def test_no_private_literals(self):
         forbidden = re.compile(
