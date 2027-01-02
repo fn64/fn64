@@ -395,12 +395,17 @@ def artifact_path(manifest: Manifest, output: Path, target_dir: Path) -> Path:
 
 
 def check_output_location(output: Path) -> Path:
-    output = output.expanduser().resolve(strict=False)
-    try:
-        output.relative_to(REPO_ROOT)
-    except ValueError:
-        return output
-    raise PgoError(f"PGO output must be outside the fn64 repository: {output}")
+    output = output.expanduser()
+    lexical = Path(os.path.abspath(output))
+    resolved = output.resolve(strict=False)
+    # Studio links target outside the checkout. Protect both spellings and
+    # resolve the original path so a symlink followed by ".." keeps its meaning.
+    target = REPO_ROOT / "target"
+    if (any(path.is_relative_to(root) for path in (lexical, resolved)
+            for root in (REPO_ROOT, REPO_ROOT.resolve()))
+            or (target.exists() and resolved.is_relative_to(target.resolve()))):
+        raise PgoError(f"PGO output must be outside the fn64 repository and its target directory: {output}")
+    return resolved
 
 
 def prepare_new_output(output: Path) -> None:

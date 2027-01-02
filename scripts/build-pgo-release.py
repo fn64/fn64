@@ -24,6 +24,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PGO = SimpleNamespace(**runpy.run_path(str(HERE / "pgo-release.py")))
 WINDOWS = "x86_64-pc-windows-msvc"
+APPLE_SILICON = "aarch64-apple-darwin"
+NO_NATIVE_PGO = ("-fno-profile-generate", "-fno-profile-use")
 GENERATOR = ROOT / "tools/android-poc/src/synthetic_rom.rs"
 TIMEOUT = 3600
 FIELDS = 600  # crates/fn64-shell/src/aot_trial.rs, dynamic lane runs to the ceiling
@@ -33,7 +35,7 @@ OS_ENV = (
     "LANG LC_ALL DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR LD_LIBRARY_PATH"
 ).split()
 BUILD_ENV = (
-    "CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN SDKROOT DEVELOPER_DIR "
+    "CARGO_HOME CARGO_BUILD_JOBS RUSTUP_HOME RUSTUP_TOOLCHAIN SDKROOT DEVELOPER_DIR "
     "MACOSX_DEPLOYMENT_TARGET PKG_CONFIG_PATH INCLUDE LIB LIBPATH "
     "VSINSTALLDIR VCINSTALLDIR VCToolsInstallDir WindowsSdkDir WindowsSDKVersion"
 ).split()
@@ -44,6 +46,8 @@ def arguments(argv):
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="show the native plan without writing files")
     parser.add_argument("--output-dir", type=Path, help="new external directory (default: fresh temporary directory)")
+    parser.add_argument("--allow-dirty", action="store_true", help="allow a dirty checkout for local testing")
+    parser.add_argument("--llvm-profdata", type=Path, help="explicit local override for the pinned llvm-profdata")
     parser.add_argument("--ordinary", action="store_true", help="build once without PGO for comparison")
     parser.add_argument("--benchmark", type=Path, nargs=2, metavar=("BASE", "CANDIDATE"),
                         help="compare two existing executables in three synthetic ABBA blocks")
@@ -63,6 +67,8 @@ def arguments(argv):
         parser.error("--train-cmd requires a separate {artifact} argument")
     if args.ordinary and (args.train_cmd or args.play_script):
         parser.error("--ordinary has no training step")
+    if args.llvm_profdata and (args.ordinary or args.benchmark):
+        parser.error("--llvm-profdata requires a PGO build")
     if args.benchmark and (args.ordinary or args.lto or args.codegen_units or args.train_cmd or args.play_script):
         parser.error("--benchmark takes existing binaries and a fixed workload")
     return args
@@ -70,6 +76,17 @@ def arguments(argv):
 
 def query(*cmd):
     return subprocess.check_output(cmd, cwd=ROOT, encoding="utf-8", timeout=30).strip()
+
+
+def source_receipt(args):
+    dirty = bool(query("git", "status", "--porcelain"))
+    if dirty and not args.allow_dirty:
+        raise PGO.PgoError("refusing dirty checkout (pass --allow-dirty for local testing)")
+    return {
+        "revision": query("git", "rev-parse", "--verify", "HEAD"),
+        "dirty": dirty,
+        "llvm_profdata_override": str(args.llvm_profdata) if args.llvm_profdata else None,
+    }
 
 
 def profdata_path(sysroot, host):
@@ -110,9 +127,12 @@ def build_settings(host, revision, output, args):
                     (os.getenv("RUSTUP_HOME", home / ".rustup"), "/rustup"),
                     (ROOT, "/src"), (output, "/target")]
         flags = [f"--remap-path-prefix={src}={dst}" for src, dst in mappings]
-        env["CFLAGS"] = env["CXXFLAGS"] = shlex.join(
-            f"-ffile-prefix-map={src}={dst}" for src, dst in mappings
-        )
+        native_flags = [f"-ffile-prefix-map={src}={dst}" for src, dst in mappings]
+        if host == APPLE_SILICON and not args.ordinary:
+            # cc 1.2.67 forwards Rust PGO to Apple Clang, whose profile records
+            # have a different layout. cc appends CFLAGS/CXXFLAGS last.
+            native_flags.extend(NO_NATIVE_PGO)
+        env["CFLAGS"] = env["CXXFLAGS"] = shlex.join(native_flags)
         env["CC_SHELL_ESCAPED_FLAGS"] = "1"
     return flags, env
 
@@ -139,8 +159,7 @@ def training(args, output):
                          "--render-scale", "1x", "--rom", str(output / "synthetic.z64")]
 
 
-def manifest_data(args, host, output):
-    revision = query("git", "rev-parse", "--verify", "HEAD")
+def manifest_data(args, host, output, revision):
     flags, env = build_settings(host, revision, output, args)
     route, command = training(args, output)
     files = query("git", "ls-files", "-z", "--", "crates", "vendor", ".cargo/config.toml",
@@ -164,7 +183,10 @@ def manifest_data(args, host, output):
         },
         "training": [{"id": route, "command": command, "cwd": str(ROOT),
                       "environment": {}, "inherit_environment": [k for k in OS_ENV if k in os.environ]}],
-        "identity_files": [{"id": f"file-{i}", "path": str(p)} for i, p in enumerate(paths)],
+        "identity_files": [
+            {"id": "source", "path": str(output / "source-receipt.json")},
+            *({"id": f"file-{i}", "path": str(p)} for i, p in enumerate(paths)),
+        ],
     }
 
 
@@ -253,7 +275,7 @@ def benchmark(args, root):
 
 def build(args):
     host = next(line.split()[1] for line in query("rustc", "-vV").splitlines() if line.startswith("host: "))
-    if host not in (WINDOWS, "aarch64-apple-darwin") and "-linux-" not in host:
+    if host not in (WINDOWS, APPLE_SILICON) and "-linux-" not in host:
         raise PGO.PgoError(f"unsupported native host {host}")
     root = args.output_dir or (Path(tempfile.gettempdir()) / "fn64-pgo-plan" if args.dry_run
                                else Path(tempfile.mkdtemp(prefix="fn64-pgo-")))
@@ -270,20 +292,26 @@ def build(args):
         benchmark(args, root)
         return
     output = root / "build"
-    data = manifest_data(args, host, root)
+    source = source_receipt(args)
+    data = manifest_data(args, host, root, source["revision"])
     route = data["training"][0]["id"]
     print("cargo", *data["build"]["arguments"], flush=True)
     if args.dry_run:
         print("LTO:", args.lto or "workspace", "codegen units:", args.codegen_units or "workspace")
         if not args.ordinary:
+            if host == APPLE_SILICON:
+                print("C/C++ flags:", *NO_NATIVE_PGO)
             print("1. instrumented-target", f"-Cprofile-generate={output / 'raw'}")
             print("2. train", route)
             print("3. llvm-profdata merge + show, profile-use-target",
                   f"-Cprofile-use={output / 'merged.profdata'}", "-Cllvm-args=-pgo-warn-missing-function")
         return
     if not args.ordinary:
-        tool = profdata_path(Path(query("rustc", "--print", "sysroot")), host)
+        tool = args.llvm_profdata or profdata_path(Path(query("rustc", "--print", "sysroot")), host)
+        if args.llvm_profdata:
+            print(f"Using explicit llvm-profdata override: {tool}", flush=True)
     root.mkdir(parents=True, exist_ok=True)
+    PGO.atomic_json(root / "source-receipt.json", source)
     if route == "synthetic" and not args.ordinary:
         synthetic_input(root / "synthetic.z64")
     path = root / "manifest.json"
@@ -327,7 +355,7 @@ def self_test():
             self.addCleanup(clean.stop)
 
         def fixture(self, host):
-            data = manifest_data(self.args, host, self.root)
+            data = manifest_data(self.args, host, self.root, "a" * 40)
             # Limit the mocked build to a single identity file.
             data["identity_files"] = [{"id": "fixture", "path": str(GENERATOR)}]
             path = self.root / (host + ".json")
@@ -337,14 +365,27 @@ def self_test():
         def test_arguments(self):
             for argv in (["--rom", "x"], ["--play-script", "x"], ["--train-cmd"],
                          ["--train-cmd", "fn64"], ["--codegen-units", "0"], ["--lto", "fast"],
+                         ["--ordinary", "--llvm-profdata", "x"], ["--benchmark", "a", "b", "--llvm-profdata", "x"],
                          ["--ordinary", "--train-cmd", "{artifact}"], ["--benchmark", "a", "b", "--ordinary"]):
                 with self.subTest(argv=argv), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     arguments(argv)
             cmd = ["python", "with spaces.py", "{artifact}", "--input"]
             self.assertEqual(training(arguments(["--train-cmd", *cmd]), self.root), ("custom", cmd))
 
+        def test_source_receipt(self):
+            with mock.patch.dict(source_receipt.__globals__, query=mock.Mock(return_value=" M changed")):
+                with self.assertRaisesRegex(PGO.PgoError, "--allow-dirty"):
+                    source_receipt(self.args)
+            args = arguments(["--allow-dirty", "--llvm-profdata", "local-tool"])
+            for status in (" M changed", "?? untracked", ""):
+                with mock.patch.dict(source_receipt.__globals__, query=mock.Mock(side_effect=[status, "a" * 40])):
+                    receipt = source_receipt(args)
+                self.assertEqual(receipt["dirty"], bool(status))
+                self.assertEqual(receipt["llvm_profdata_override"], "local-tool")
+
+        @mock.patch.dict(os.environ, CARGO_BUILD_JOBS="3")
         def test_native_tools_and_flags(self):
-            for host in (WINDOWS, "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
+            for host in (WINDOWS, APPLE_SILICON, "x86_64-unknown-linux-gnu"):
                 suffix = ".exe" if host == WINDOWS else ""
                 tool = self.root / "lib/rustlib" / host / "bin" / ("llvm-profdata" + suffix)
                 with self.assertRaises(PGO.PgoError):
@@ -356,15 +397,23 @@ def self_test():
                 self.assertIn("--locked", manifest.build.arguments)
                 self.assertIn(host, manifest.build.arguments)
                 self.assertEqual("-Ctarget-feature=+crt-static" in manifest.build.rustflags, host == WINDOWS)
+                _, ordinary = build_settings(host, "a" * 40, self.root, arguments(["--ordinary"]))
+                for key in ("CFLAGS", "CXXFLAGS"):
+                    for flag in ("-fno-profile-generate", "-fno-profile-use"):
+                        self.assertEqual(flag in shlex.split(manifest.build.environment.get(key, "")),
+                                         host == APPLE_SILICON)
+                        self.assertNotIn(flag, shlex.split(ordinary.get(key, "")))
                 for stage, flag, warn in (("instrumented-target", "-Cprofile-generate=raw", False),
                                           ("profile-use-target", "-Cprofile-use=merged.profdata", True)):
                     target = self.output / stage
                     env = PGO.build_environment(manifest, target, flag, warn)
+                    self.assertEqual(env["CARGO_BUILD_JOBS"], "3")
                     self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
                     self.assertEqual(PGO.artifact_path(manifest, self.output, target),
                                      target / host / "release" / ("fn64" + suffix))
                     flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
                     self.assertIn(flag, flags)
+                    self.assertNotIn("-Cllvm-args=-disable-vp=true", flags)
                     self.assertEqual("-Cllvm-args=-pgo-warn-missing-function" in flags, warn)
 
         def test_output_isolation(self):
@@ -373,6 +422,25 @@ def self_test():
             PGO.prepare_new_output(self.output)
             with self.assertRaises(PGO.PgoError):
                 PGO.prepare_new_output(self.output)
+
+        def test_symlinked_target(self):
+            repo = self.root / "repo"
+            target = self.root / "external-target"
+            repo.mkdir()
+            target.mkdir()
+            try:
+                (repo / "target").symlink_to(target, target_is_directory=True)
+            except OSError as error:
+                if os.name == "nt" and error.winerror == 1314:
+                    self.skipTest("creating symlinks requires Windows Developer Mode or privilege")
+                raise
+            (repo / "outside").symlink_to(self.root, target_is_directory=True)
+            (self.root / "inside").symlink_to(repo, target_is_directory=True)
+            with mock.patch.dict(PGO.check_output_location.__globals__, REPO_ROOT=repo):
+                for base in (repo / "target", target, repo / "outside", self.root / "inside"):
+                    with self.subTest(base=base), self.assertRaises(PGO.PgoError):
+                        PGO.check_output_location(base / "pgo")
+                self.assertEqual(PGO.check_output_location(self.output), self.output)
 
         def test_missing_raw_profile(self):
             manifest = self.fixture(WINDOWS)
@@ -412,7 +480,9 @@ def main(argv):
         return self_test()
     try:
         if args.output_dir:
-            args.output_dir = args.output_dir.expanduser().resolve()
+            args.output_dir = args.output_dir.expanduser().absolute()
+        if args.llvm_profdata:
+            args.llvm_profdata = args.llvm_profdata.expanduser().resolve(strict=True)
         if args.benchmark:
             args.benchmark = [path.expanduser().resolve(strict=True) for path in args.benchmark]
         if args.rom:

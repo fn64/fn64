@@ -713,10 +713,12 @@ and names the crate. Watch only paths that exist, or the nearest existing direct
 
 ## Opt-in desktop PGO builds
 
-Run [build-pgo-release.py](../scripts/build-pgo-release.py) from the checkout
+Run [build-pgo-release.py](../scripts/build-pgo-release.py) from a clean checkout
 on native Windows x64 MSVC, Apple Silicon or Linux with the desktop build
 dependencies. Install the pinned compiler's tools with
-`rustup component add llvm-tools`. Use a fresh external directory per run.
+`rustup component add llvm-tools`. Use a fresh directory per run, outside
+both the checkout and its Cargo `target` directory, even when `target` is
+a symlink.
 
 ```sh
 python scripts/build-pgo-release.py --self-test
@@ -733,6 +735,30 @@ release ThinLTO and one codegen unit. For a local comparison, add
 invocation. Leave Cargo target and Rust flag variables unset.
 Windows uses the preview's static CRT and clang-cl flags when available.
 With MSVC alone, use a recent toolset supporting deterministic path maps.
+
+On Studio, keep the build slot's `CARGO_BUILD_JOBS` cap and unset its
+`CARGO_TARGET_DIR` so the workflow can isolate each stage.
+
+```sh
+scripts/pipeline-slot.sh -- env -u CARGO_TARGET_DIR python3 scripts/build-pgo-release.py --output-dir ../desktop-pgo
+```
+
+For local testing, `--allow-dirty` permits uncommitted changes. The
+manifest binds `source-receipt.json`, which records the HEAD revision,
+the actual `dirty` state and any explicit `--llvm-profdata PATH` override.
+Without that option, PGO builds require the pinned toolchain's copy.
+The training receipt records the merge tool's path, version and digest.
+Ordinary builds and benchmarks need no profile tool.
+
+On `aarch64-apple-darwin`, the pinned `cc` 1.2.67 forwards Rust's PGO
+flags to native dependencies. Apple Clang 21 emits 64-byte profile
+records alongside the 72-byte records expected by Rust 1.100.0's LLVM
+23.1.5 runtime. At exit, `initializeValueProfRuntimeRecord` read a native
+counter count as a pointer and crashed after field 600. Disabling Rust
+value profiling alone left the incompatible native records in place.
+Both PGO stages append `-fno-profile-generate -fno-profile-use` to
+`CFLAGS` and `CXXFLAGS` on this target. Rust retains edge, block and
+value profiling. Ordinary builds and other targets keep their usual flags.
 
 The default route generates the [synthetic cartridge](../tools/android-poc/src/synthetic_rom.rs)
 outside the checkout and runs 600 headless fields with CPU execution,
