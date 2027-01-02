@@ -769,7 +769,7 @@ class Night:
         return restored_verdicts, restored_timing
 
     def stage_c_roms(self, job: dict) -> list[dict]:
-        """Stage D runs every ROM that rendered gfx in tonight's census
+        """Stage D runs every ROM that rendered gfx or showed a picture in tonight's census
         (`select_from`), the census that just measured this sha."""
         src_job = job.get("select_from")
         if not src_job:
@@ -777,7 +777,7 @@ class Night:
         rows = [json.loads(line) for line in (self.dir / src_job / "census-600f.jsonl").read_text().splitlines() if line.strip()]
         index = {e["sha256"]: e for e in self.index()}
         return [{"sha256": r["sha256"], "path": index[r["sha256"]]["path"], "cart_id": index[r["sha256"]].get("cart_id")}
-                for r in sorted(rows, key=lambda r: r["sha256"]) if (r.get("gfx_tasks") or 0) > 0]
+                for r in sorted(rows, key=lambda r: r["sha256"]) if _stage_c(r)]
 
     def coverage_roms(self, job: dict) -> list[dict]:
         """Every input of the authorized index, for a Stage D job with `coverage`: "all". Tonight's
@@ -1191,6 +1191,14 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
             os.chmod(diag, 0o600)
         row.update(diag_census_status=diag_census_status(diag), diag_census_file=str(diag))
     return row
+
+
+def _stage_c(row: dict) -> bool:
+    """A census row that rendered gfx, or presented a non-uniform image without gfx tasks: a game may
+    draw with the CPU alone. `blank` does not count against a row. It describes only the last frame,
+    which can be a fade, and a ROM that stops showing a picture must not leave Stage D for it."""
+    first = row.get("first_nonuniform_field")
+    return (row.get("gfx_tasks") or 0) > 0 or (first if first is not None else -1) >= 0
 
 
 def coverage_index(index_bytes: bytes, refuse: Callable[[str], NoReturn]) -> dict[str, dict]:
@@ -1628,7 +1636,7 @@ def coverage_section(night: Night, job: dict) -> list[str]:
             f"D0 {summary['d0_survived']}, D1 {summary['d1_input_responsive']}, D2 {summary['d2_sustained_play']} "
             f"of {summary['roms']}; no record: {unmeasured}.",
             "Epoch: " + ", ".join(f"{k} `{v}`" for k, v in receipt["epoch"].items()) + f"; seed {receipt['seed']}.",
-            "The normal Stage D job runs only the ROMs that rendered gfx, so do not compare these totals with its own."]
+            "The normal Stage D job runs only the ROMs that rendered gfx or showed a picture, so do not compare these totals with its own."]
 
 
 def impact_section(night: Night, L, conn) -> list[str]:

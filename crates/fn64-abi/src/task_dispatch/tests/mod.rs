@@ -344,9 +344,14 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// `synthetic_rspboot_cycles_match_the_pipeline_model`.
 pub(super) const SYNTHETIC_RSPBOOT_RSP_CYCLES: u64 = 11;
 
-/// Master cycles from `osSpTaskStartGo` of a synthetic HLE task to its SP
-/// completion: the rspboot plus the one RCP cycle charged for the HLE ucode.
-/// DP completion follows one master cycle later.
+/// Master cycles from `osSpTaskStartGo` of a synthetic HLE graphics task to its
+/// SP completion. DP completion follows one master cycle later.
+pub(super) const SYNTHETIC_HLE_GFX_SP_LATENCY: u64 = fn64_audio::rsp::rsp_cycles_to_master(
+    SYNTHETIC_RSPBOOT_RSP_CYCLES + lifecycle::HLE_GFX_UCODE_RSP_CYCLES,
+);
+
+/// The same for an audio task, or for a graphics task's first chunk: the
+/// rspboot plus one RCP cycle.
 pub(super) const SYNTHETIC_HLE_SP_LATENCY: u64 =
     fn64_audio::rsp::rsp_cycles_to_master(SYNTHETIC_RSPBOOT_RSP_CYCLES + 1);
 

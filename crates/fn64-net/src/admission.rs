@@ -148,7 +148,7 @@ impl AdmissionGate {
     }
 }
 
-/// Checks that need only one offer: the runtime's shape rules, and a v2
+/// Checks that need only one offer: the runtime's shape rules, and a v3
 /// fingerprint that commits to the fields beside it.
 pub(crate) fn validate_offer(peer: PeerId, offer: &HandshakeConfig) -> Result<(), IdentityMismatch> {
     if let Err(reason) = offer.validate_compatibility(offer) {
@@ -168,7 +168,7 @@ pub(crate) fn validate_offer(peer: PeerId, offer: &HandshakeConfig) -> Result<()
     if fingerprint(offer).is_none_or(|fingerprint| !fingerprint.commits_to(offer)) {
         return Err(IdentityMismatch::new(
             IdentityField::Fingerprint,
-            "a v2 fingerprint of the offered identity",
+            "a v3 fingerprint of the offered identity",
             format_args!("{peer} sent {}", hex(&offer.runtime_build)),
         ));
     }
@@ -254,7 +254,9 @@ pub(crate) fn compare(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::fingerprint::{SaveTypeMode, SemanticIdentity, SIMULATION_PROTOCOL_VERSION};
+    use crate::fingerprint::{
+        SaveTypeMode, SemanticIdentity, SimulationChangesTag, SIMULATION_PROTOCOL_VERSION,
+    };
     use fn64_runtime::multiplayer::wire::{
         PortOwnership, SimulationPolicyDigest, NETPLAY_PROTOCOL_VERSION,
     };
@@ -303,7 +305,7 @@ pub(crate) mod tests {
         let agreed = offer(identity());
         let newer_engine = HandshakeConfig {
             runtime_build: *identity()
-                .fingerprint_for(SIMULATION_PROTOCOL_VERSION + 1)
+                .fingerprint_for(SIMULATION_PROTOCOL_VERSION + 1, SimulationChangesTag::of(&[]))
                 .as_bytes(),
             ..agreed
         };
@@ -381,7 +383,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fingerprint_that_is_not_v2_or_hides_its_identity_is_refused() {
+    fn builds_with_equally_many_but_different_simulation_changes_are_refused() {
+        let agreed = offer(identity());
+        let sibling = HandshakeConfig {
+            runtime_build: *identity()
+                .fingerprint_for(
+                    SIMULATION_PROTOCOL_VERSION,
+                    SimulationChangesTag::of(&["1-another-branch"]),
+                )
+                .as_bytes(),
+            ..agreed
+        };
+        let mut gate = AdmissionGate::new(2);
+        gate.offer(PeerId(0), agreed).unwrap();
+        let mismatch = gate.offer(PeerId(1), sibling).unwrap_err();
+        assert_eq!(mismatch.field, IdentityField::Fingerprint);
+        assert_eq!(
+            mismatch.found,
+            format!("peer 2 has {}", hex(&sibling.runtime_build))
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_that_is_not_v3_or_hides_its_identity_is_refused() {
         for runtime_build in [
             [0x66; 32],
             *SemanticIdentity {

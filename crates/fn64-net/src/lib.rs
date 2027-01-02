@@ -18,7 +18,8 @@ pub use fn64_relay_local::AudioWaitFade;
 pub use admission::{Admission, AdmissionGate, IdentityField, IdentityMismatch, PeerId};
 pub use bridge::{BridgeStats, DigestTally, Outbound, TwoPartyBridge};
 pub use fingerprint::{
-    SaveTypeMode, SemanticFingerprint, SemanticIdentity, SIMULATION_PROTOCOL_VERSION,
+    SaveTypeMode, SemanticFingerprint, SemanticIdentity, SimulationChangesTag,
+    SIMULATION_PROTOCOL_VERSION,
 };
 pub use http_get::{
     https_get_bytes, https_get_stream_with_policy, https_get_with_policy, validate_https_url,

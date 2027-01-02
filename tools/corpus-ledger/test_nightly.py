@@ -2094,10 +2094,33 @@ class StageDCoverageTests(NightlyCase):
         self.assertFalse((night.dir / "stage-d-all" / "selection.json").exists())
         return text.removeprefix("stage-d-all: coverage refused: ")
 
+    def test_the_default_selects_every_rom_with_gfx_or_a_picture(self):
+        job = {k: v for k, v in self.COVERAGE.items() if k != "coverage"}
+
+        def selected(**over):
+            roms = list(self.MATRIX)
+            rows = [self.row(roms[0], **over)] + [self.row(rom, gfx_tasks=0, first_nonuniform_field=-1, blank=True)
+                                                  for rom in roms[1:]]
+            return [r["sha256"] for r in self.censused("sel", rows=rows).stage_c_roms(job)] == roms[:1]
+
+        for live in ({"gfx_tasks": 0, "first_nonuniform_field": 0, "blank": False},
+                     {"gfx_tasks": 0, "first_nonuniform_field": 598, "blank": False},
+                     {"gfx_tasks": 9, "first_nonuniform_field": 5, "blank": False},
+                     # The run ended on a fade, or crashed before it showed anything.
+                     {"gfx_tasks": 9, "first_nonuniform_field": 5, "blank": True},
+                     {"gfx_tasks": 9, "first_nonuniform_field": -1, "blank": True},
+                     {"gfx_tasks": 0, "first_nonuniform_field": 5, "blank": True},
+                     {"gfx_tasks": 9, "first_nonuniform_field": None, "blank": False}):
+            self.assertTrue(selected(**live), live)
+        for none in ({"gfx_tasks": 0, "first_nonuniform_field": -1, "blank": True},
+                     {"gfx_tasks": 0, "first_nonuniform_field": None, "blank": False},
+                     {"gfx_tasks": None, "first_nonuniform_field": None, "blank": None}):
+            self.assertFalse(selected(**none), none)
+
     def test_coverage_all_selects_the_whole_matrix_and_the_default_stays_stage_c(self):
         night = self.censused("m1")
         legacy = {k: v for k, v in self.COVERAGE.items() if k != "coverage"}
-        self.assertEqual([r["sha256"][0] for r in night.stage_c_roms(legacy)], ["1", "2"])
+        self.assertEqual([r["sha256"][0] for r in night.stage_c_roms(legacy)], ["1", "2", "3"])
         chosen = night.coverage_roms(self.COVERAGE)
         self.assertEqual(chosen, self.entries)
         receipt_path = night.dir / "stage-d-all" / "coverage.json"
@@ -2280,20 +2303,20 @@ class StageDCoverageTests(NightlyCase):
             self.assertTrue(night.run())
         picked = {jid: json.loads((night.dir / jid / "selection.json").read_text()) for jid in ("stage-d", "stage-d-all")}
         self.assertEqual({jid: (s["pool"], [r["sha256"][0] for r in s["roms"]]) for jid, s in picked.items()},
-                         {"stage-d": ("nightly", ["1", "2"]), "stage-d-all": ("nightly-coverage-all", ["1", "2", "3", "4"])})
+                         {"stage-d": ("nightly", ["1", "2", "3"]), "stage-d-all": ("nightly-coverage-all", ["1", "2", "3", "4"])})
         self.assertEqual(sorted(json.loads((night.dir / "stage-d-all" / "verdicts.json").read_text())), sorted(self.MATRIX))
         self.assertFalse((night.dir / "stage-d" / "coverage.json").exists())
-        # Every input ran afresh, though the ledger already held the normal job's two.
-        self.assertEqual({r: calls.read_text().count(f"rom{r}.z64") for r in "1234"}, {"1": 6, "2": 6, "3": 3, "4": 3})
+        # Every input ran afresh, though the ledger already held the normal job's three.
+        self.assertEqual({r: calls.read_text().count(f"rom{r}.z64") for r in "1234"}, {"1": 6, "2": 6, "3": 6, "4": 3})
         self.assertEqual({k: night.state["jobs"]["stage-d-all"].get(k) for k in ("status", "run_id", "reused")},
                          {"status": "done", "run_id": None, "reused": None})
         db = sqlite3.connect(self.ldir / "ledger.sqlite")
         self.addCleanup(db.close)
         self.assertEqual(db.execute("SELECT r.label, COUNT(x.rom_sha256) FROM runs r JOIN results x USING (run_id) "
-                                    "GROUP BY r.run_id").fetchall(), [("nightly-e1-stage-d", 2)])
-        self.assertEqual(night.state["board_after"]["distinct"]["stage_d_playable"], 2)
+                                    "GROUP BY r.run_id").fetchall(), [("nightly-e1-stage-d", 3)])
+        self.assertEqual(night.state["board_after"]["distinct"]["stage_d_playable"], 3)
         report = (night.dir / "report.md").read_text()
-        self.assertIn("| D2 | 0/4 | 2/4 | +2 |", report)
+        self.assertIn("| D2 | 0/4 | 3/4 | +3 |", report)
         section = report.split("## Stage D coverage: stage-d-all (explicit; not in the counts above or the ledger)\n", 1)[1].split("\n## ")[0]
         self.assertIn("Scope: all 4 inputs of the overridden index, from the complete census-default census", section)
         self.assertIn("D0 4, D1 4, D2 4 of 4; no record: 0.", section)

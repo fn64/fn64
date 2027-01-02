@@ -170,6 +170,27 @@ next lane doesn't argue it again and a capture can settle it later.
   hardware but needs a measured model. To settle it, record on hardware the time
   from a yield request to the SP interrupt for a known display list.
 
+## Microcode time of a high-level graphics task
+
+- **Decision** — A graphics task that the renderer finishes or yields in the
+  call that started it takes its rspboot's cycles plus 2,000 RCP cycles, 32 us
+  (`HLE_GFX_UCODE_RSP_CYCLES` in `lifecycle.rs`). It had been one cycle, so
+  such a task completed 0.47 to 1.12 us after its start.
+- **Evidence** — None from hardware for the value. It is a floor: the smallest
+  round count that stays clear of the 20 us heuristic bound of
+  `rcp.task_turnaround` in `docs/timing-invariants.toml`. The microcode has to
+  load its data and decode the list before its BREAK, so one cycle is wrong.
+- **Alternatives** — A cost per command would be closer. The renderer does not
+  report how many it decoded. `OSTask.data_size` is the guest's own figure for
+  the first list only, and nothing on the console checks it. A wrong one would
+  then move the SP interrupt. The accuracy path runs the real microcode and
+  needs no such choice.
+- **Limits** — A heavy list completes too early. DP completion still follows one
+  master cycle after SP. Audio tasks under a translated microcode still take
+  one cycle, and so does each later chunk of a resumable renderer (above).
+- **Capture** — Record on hardware the time from the SP start to the SP
+  interrupt for an empty display list and for lists of known length.
+
 ## Raw RSP signal publication
 
 - **Decision** — For a raw kick, up to its first polling loop, `RspMachine` records the

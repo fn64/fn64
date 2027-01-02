@@ -7,11 +7,36 @@ use super::{
 use crate::{ContInput, TvType};
 use std::num::NonZeroU16;
 
-/// Bump whenever a change to fn64 moves guest-visible state or timing for the
-/// same ROM, settings and inputs. Builds no longer compare executable bytes,
-/// so this is the only handshake signal that two engines simulate differently;
-/// a missed bump surfaces later as a digest desync.
-pub const SIMULATION_PROTOCOL_VERSION: u16 = 45;
+/// The changes to guest-visible state or timing since
+/// [`SIMULATION_PROTOCOL_BASE`], in byte order: one id per file in
+/// `sim-changes/`. Add a file, `<issue>-<slug>.toml`, whenever a change to fn64
+/// moves either for the same ROM, settings and inputs. Never remove one: a
+/// revert adds its own, or a later change reuses the old number.
+/// Builds no longer compare executable bytes, so this list is the only
+/// handshake signal that two engines simulate differently; a missed entry
+/// surfaces later as a digest desync.
+pub const SIMULATION_CHANGES: &[&str] = include!(concat!(env!("OUT_DIR"), "/sim_changes.rs"));
+
+/// The protocol version when `sim-changes/` began.
+pub const SIMULATION_PROTOCOL_BASE: u16 = 45;
+
+/// Counts [`SIMULATION_CHANGES`]. Two branches with one new entry each have the
+/// same version, so a comparison of builds needs the list as well.
+pub const SIMULATION_PROTOCOL_VERSION: u16 = simulation_protocol_version(SIMULATION_CHANGES.len());
+
+pub const fn simulation_protocol_version(changes: usize) -> u16 {
+    assert!(changes <= (u16::MAX - SIMULATION_PROTOCOL_BASE) as usize);
+    SIMULATION_PROTOCOL_BASE + changes as u16
+}
+
+/// `tools/stage-d/replay_protocol.py`, its tests and
+/// `scripts/compare-aot-fields.py` read the version as text, from the one line
+/// of this shape in this file. They cannot count `sim-changes/` yet.
+#[cfg(test)]
+#[rustfmt::skip]
+mod version_for_python {
+pub const SIMULATION_PROTOCOL_VERSION: u16 = 46;
+}
 
 pub const NETPLAY_WIRE_MAGIC: [u8; 8] = *b"FN64NP01";
 pub const NETPLAY_PROTOCOL_VERSION: u16 = 1;
@@ -541,6 +566,15 @@ pub(super) mod tests {
                 reason: DisconnectReason::Desync,
             },
         ]
+    }
+
+    #[test]
+    fn the_version_python_reads_is_the_version() {
+        assert_eq!(
+            version_for_python::SIMULATION_PROTOCOL_VERSION,
+            SIMULATION_PROTOCOL_VERSION,
+            "set the line in `version_for_python` to the right-hand value"
+        );
     }
 
     #[test]

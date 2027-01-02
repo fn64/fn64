@@ -494,7 +494,8 @@ fn os_sp_task_start_go_posts_sp_and_dp_completion_to_registered_queue() {
         RecvMesgOutcome::WouldBlock
     );
 
-    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
+    assert_hle_gfx_task_stays_busy();
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY);
     let after_sp = crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap();
     assert_ne!(after_sp & fn64_runtime::InterruptSource::Sp.bit(), 0);
     assert_eq!(after_sp & fn64_runtime::InterruptSource::Dp.bit(), 0);
@@ -512,7 +513,7 @@ fn os_sp_task_start_go_posts_sp_and_dp_completion_to_registered_queue() {
         );
     });
 
-    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY + 1);
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY + 1);
     let after_dp = crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap();
     assert_ne!(after_dp & fn64_runtime::InterruptSource::Dp.bit(), 0);
     with_executor(|exec| {
@@ -528,6 +529,32 @@ fn os_sp_task_start_go_posts_sp_and_dp_completion_to_registered_queue() {
             "exactly two completion messages, no more"
         );
     });
+}
+
+/// The 20 us floor of `rcp.task_turnaround` in docs/timing-invariants.toml.
+const TASK_TURNAROUND_MIN_US: u64 = 20;
+const MASTER_CYCLES_PER_US_X4: u64 = 375;
+
+/// Advances a just-started HLE graphics task to its last busy cycle.
+fn assert_hle_gfx_task_stays_busy() {
+    for now in [
+        TASK_TURNAROUND_MIN_US * MASTER_CYCLES_PER_US_X4 / 4,
+        SYNTHETIC_HLE_GFX_SP_LATENCY - 1,
+    ] {
+        crate::advance_virtual_time(now);
+        assert!(
+            with_host(|host| host.device_fabric.snapshot().sp_busy),
+            "the SP finished by master cycle {now}"
+        );
+    }
+}
+
+#[test]
+fn a_high_level_graphics_task_without_rspboot_takes_32_us() {
+    assert_eq!(
+        fn64_audio::rsp::rsp_cycles_to_master(lifecycle::HLE_GFX_UCODE_RSP_CYCLES),
+        32 * MASTER_CYCLES_PER_US_X4 / 4
+    );
 }
 
 #[test]
@@ -574,7 +601,8 @@ fn yielded_render_backend_sets_sig1_and_completes_sp_without_dp() {
         0
     );
 
-    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
+    assert_hle_gfx_task_stays_busy();
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY);
     with_executor(|exec| {
         assert_eq!(
             exec.recv_mesg(99, interrupt_q, false),
@@ -585,7 +613,7 @@ fn yielded_render_backend_sets_sig1_and_completes_sp_without_dp() {
             RecvMesgOutcome::WouldBlock
         );
     });
-    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY + 2);
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY + 2);
     assert_eq!(
         crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap()
             & fn64_runtime::InterruptSource::Dp.bit(),
@@ -688,7 +716,7 @@ fn yielded_render_task_reloads_and_resumes_from_its_saved_buffer() {
         rdram.len(),
     );
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
-    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY);
     unsafe { osSpTaskYielded_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
     assert_eq!(ctx.r2, u64::from(fn64_runtime::OS_TASK_YIELDED));
 
@@ -699,7 +727,7 @@ fn yielded_render_task_reloads_and_resumes_from_its_saved_buffer() {
         0
     );
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
-    crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY + 1);
+    crate::advance_virtual_time(2 * SYNTHETIC_HLE_GFX_SP_LATENCY + 1);
 
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);

@@ -6,7 +6,7 @@ each holding a `diag-census.json` (`fn64-stage-d --diag-census`; its `timing`
 section) and, optionally, the probe's `run.json` for the ROM digest. Prints one verdict line
 per (ROM, invariant) that fails, and with `--jsonl` writes every verdict as a
 row a corpus ledger can ingest. ROMs are named only by a 12-character SHA-256
-prefix.
+prefix of the ROM file as it is on disk, the key the corpus index uses.
 
 Exit status: 0 when nothing fails, 1 when an invariant fails, 2 on bad input.
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ class Second:
     next: "Second | None" = None
     vi_seen: bool = False
     vi_event_seen: bool = False
+    compare_armed: bool = True
 
     def c(self, name: str) -> int:
         return self.counts[name]
@@ -130,7 +132,7 @@ APPLIES = {
     "ai_steady": _ai_steady,
     "pi_bulk": lambda s: s.spans["pi_dma"][0] > 0 and s.pi_bytes >= 1024,
     "rdp_tails": lambda s: s.spans.get("rdp_tail", (0,))[0] > 0,
-    "guest_kernel_compare": lambda s: s.c("cp0_compare_match") > 0 and _guest_kernel(s),
+    "guest_kernel_compare": lambda s: s.compare_armed and s.c("cp0_compare_match") > 0 and _guest_kernel(s),
     "os_events": lambda s: sum(
         s.c(f"deliver_os_event_{x}") + s.c(f"deliver_os_event_{x}_full") for x in _DROP_SOURCES
     ) > 0,
@@ -153,6 +155,7 @@ class Invariant:
     max: float | None
     bands: tuple[tuple[float, float], ...]
     min_fraction: float
+    min_applicable_s: int
     confidence: str
     owner: str
 
@@ -168,7 +171,7 @@ class Invariant:
 
 
 def load_invariants(path: Path = INVARIANTS) -> list[Invariant]:
-    doc = tomllib.loads(path.read_text())
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
     if doc.get("schema") != INVARIANTS_SCHEMA:
         raise ValueError(f"{path}: schema {doc.get('schema')!r}, want {INVARIANTS_SCHEMA}")
     out = []
@@ -205,11 +208,31 @@ def load_invariants(path: Path = INVARIANTS) -> list[Invariant]:
                 max=raw.get("max"),
                 bands=bands,
                 min_fraction=float(raw.get("min_fraction", 1.0)),
+                min_applicable_s=int(raw.get("min_applicable_s", 1)),
                 confidence=raw["confidence"],
                 owner=raw["owner"],
             )
         )
     return out
+
+
+# Count advances every second master cycle, so it meets an unchanged Compare
+# once per 2**33 of them: every 91.6 s.
+_COUNT_WRAP_CYCLES = 2**33
+
+
+def _compare_armed(seconds: list[Second]) -> bool:
+    """False when nothing shows that the guest ever set a timer: no timer
+    interrupt was taken, and the Count==Compare matches are single ones a
+    whole Count wrap apart, which is what Count does on its own."""
+    if any(s.c("guest_interrupt_timer") for s in seconds):
+        return True
+    matches = [s for s in seconds if s.c("cp0_compare_match")]
+    if any(s.c("cp0_compare_match") > 1 for s in matches):
+        return True
+    wrap_s = _COUNT_WRAP_CYCLES / seconds[0].master_hz if seconds else 0
+    # Each match is known to its whole second, so a gap is known to within one.
+    return any(abs(b.index - a.index - wrap_s) >= 1 for a, b in zip(matches, matches[1:]))
 
 
 def load_census(doc: dict) -> list[Second]:
@@ -238,6 +261,9 @@ def load_census(doc: dict) -> list[Second]:
             previous.next = s
         seconds.append(s)
         previous = s
+    armed = _compare_armed(seconds)
+    for s in seconds:
+        s.compare_armed = armed
     return seconds
 
 
@@ -252,7 +278,7 @@ def evaluate(invariants: list[Invariant], seconds: list[Second]) -> list[dict]:
             if value is not None:
                 values.append((s.index, value))
         failing = [(i, v) for i, v in values if not inv.accepts(v)]
-        if not values:
+        if len(values) < inv.min_applicable_s or not values:
             status = "not_applicable"
         else:
             passing = 1 - len(failing) / len(values)
@@ -283,12 +309,23 @@ def _round(v: float) -> float | str:
     return "inf" if math.isinf(v) else round(v, 4)
 
 
+_ROM_KEY = re.compile(r"[0-9a-f]{12}")
+
+
 def rom_id(run_dir: Path) -> str:
+    """The corpus key of the run's ROM: the start of its file's SHA-256. In
+    run.json that is the stamp's `raw_file_key`. `rom_sha256` there is of the
+    big-endian image, so for a .n64 or .v64 file it names no corpus entry."""
+    # stage_d.py files each run under runs/<corpus key>/<role>.
+    at = run_dir.absolute()
+    if at.parent.parent.name == "runs" and _ROM_KEY.fullmatch(at.parent.name):
+        return at.parent.name
     run = run_dir / "run.json"
     if run.exists():
-        sha = json.loads(run.read_text()).get("rom_sha256")
-        if sha:
-            return sha[:12]
+        doc = json.loads(run.read_text(encoding="utf-8"))
+        key = (doc.get("timing_stamp") or {}).get("raw_file_key") or doc.get("rom_sha256")
+        if key:
+            return key[:12]
     return run_dir.name[:12]
 
 

@@ -746,8 +746,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     timings, so they drop out of the A/B CPU ratio.
     Both census arms run with it, since an A/B arm may differ from its base
     only by its `args`, and the queue check refuses a mismatch.
-  - `stage-d`: `stage_d.py run` on every ROM that rendered gfx in the census
-    named by `select_from`.
+  - `stage-d`: `stage_d.py run` on every ROM that rendered gfx, or ever
+    presented a non-uniform image, in the census named by `select_from`. A game
+    that draws with the CPU alone has no gfx tasks.
   - `command`: a lane's own resumable `argv`. It gets
     `FN64_NIGHTLY_SHA`, `FN64_NIGHTLY_SRC`, `FN64_NIGHTLY_DIR`,
     `FN64_NIGHTLY_SLOTS` and `FN64_NIGHTLY_LOAD_CEILING`, plus its own

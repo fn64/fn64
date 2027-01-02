@@ -465,20 +465,31 @@ queued; `--netplay-retry-ms` paces only repeats.
 
 ### Semantic build fingerprint
 
-`fn64-net` computes fingerprint v2, which replaces a SHA-256 of the running
+`fn64-net` computes fingerprint v3, which replaces a SHA-256 of the running
 executable. Separately compiled builds can therefore match. Its 32 bytes are:
 
 | Bytes | Content |
 | --- | --- |
-| 0 | Fingerprint layout, `2` |
+| 0 | Fingerprint layout, `3` |
 | 1–2 | `SIMULATION_PROTOCOL_VERSION`, little-endian |
 | 3 | Save type: none, EEPROM 4k, EEPROM 16k, banked SRAM, FlashRAM (`0`–`4`) |
-| 4–31 | First 28 bytes of a SHA-256 over bytes 0–3, the wire protocol version, simulation-policy digest, television standard, and ROM SHA-256 |
+| 4–11 | Simulation changes tag: first 8 bytes of a SHA-256 over the ids of the build's simulation changes, in byte order |
+| 12–31 | First 20 bytes of a SHA-256 over bytes 0–11, the wire protocol version, simulation-policy digest, television standard, and ROM SHA-256 |
 
 The fingerprint no longer detects that two builds contain different code. A
-change that moves guest-visible state or timing must bump
-`SIMULATION_PROTOCOL_VERSION`. If the bump is missed, the peers connect and the
-per-poll digest stops them at the first difference.
+change that moves guest-visible state or timing must add a file
+`crates/fn64-runtime/sim-changes/<issue>-<slug>.toml` with one line,
+`summary = "..."`. `SIMULATION_PROTOCOL_VERSION` is 45 plus the number of these
+files. Two branches that each add one have the same version, so the tag also
+names the set, and their builds refuse each other. Merging both keeps both files
+without a conflict. If an entry is missed, the peers connect and the per-poll
+digest stops them at the first difference.
+
+The Stage D and AOT comparison scripts still read the version from a line in
+`wire.rs` (`version_for_python`). A change updates that line too, and a
+`fn64-runtime` test fails while it is stale, as it is after two such branches
+merge. Replay stamps and the room list carry the version alone, so they do not
+tell such branches apart; the handshake does.
 
 The shell policy digest v3 uses the clock of the active execution mode, and names the
 RDP retirement policy when it is not `fn64.rdp-retirement.compatibility.v2`. Linked C
@@ -503,8 +514,8 @@ the normalized ROM separately.
 The protocol number shared
 with recording tools lives in `fn64-runtime` and is re-exported by
 `fn64-net`. Adding a compatibility check leaves the number as it is. A change
-to play timing or to a guest-visible result requires a protocol bump and fresh
-scripts. Protocol 5 changed what `DIV` by zero returns (#1139). Protocol 6
+to play timing or to a guest-visible result requires a simulation change entry
+and fresh scripts. Protocol 5 changed what `DIV` by zero returns (#1139). Protocol 6
 changed what the RDP does with a command list that ends inside a command or is
 released from FREEZE (#1026). Protocol 7 made the unassigned COP0 functions no-ops
 instead of reserved-instruction exceptions (#1008). Protocol 8 changed which bits
@@ -662,6 +673,9 @@ save chips (`SramBanked`/`FlashRam`) on inferred `NoBootBankSaveDriver` sessions
 when an overlay-loaded driver first accesses Domain 2. Save-state format rises
 24 -> 25 to record completed ROM-to-RDRAM PI DMA generation and deferred
 save-chip probe eligibility state.
+
+Protocol 46 and later are the files in `crates/fn64-runtime/sim-changes/`, one
+per change. Each says in a line what moved.
 
 ### Bridge
 

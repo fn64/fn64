@@ -4548,9 +4548,10 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
         let pre_ucode_rsp_cycles = hle_entry
             .expect("known HLE task must have an admitted entry")
             .pre_ucode_rsp_cycles();
+        let ucode_rsp_cycles = if is_gfx { HLE_GFX_UCODE_RSP_CYCLES } else { 1 };
         crate::pi::start_live_rcp_task_with_latency(
             rcp_completion_plan(dp_full_sync, "known HLE task"),
-            pre_ucode_rsp_cycles.saturating_add(1),
+            pre_ucode_rsp_cycles.saturating_add(ucode_rsp_cycles),
         )
         .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp: {error}"));
         // LLEAccuracy commits an exact terminal image inside dispatch_lle_task.
@@ -4580,6 +4581,11 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
         );
     })
 }
+
+/// RCP cycles (32 us) a high-level graphics task's microcode takes after its
+/// rspboot, whatever it drew. A floor, not a measured cost: see "Microcode time
+/// of a high-level graphics task" in docs/HARDWARE-AMBIGUITY.md.
+pub(crate) const HLE_GFX_UCODE_RSP_CYCLES: u64 = 2_000;
 
 pub(crate) fn rcp_completion_plan(
     dp_full_sync: fn64_render::DpFullSyncStatus,
