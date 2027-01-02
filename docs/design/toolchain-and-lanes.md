@@ -231,7 +231,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   reference renderer has none and takes no state). Load, Undo and Redo ask it
   before the guest runs on, a hook runs or a history entry gets another number,
   and again once the session has settled. The renderer reads the contents of its
-  part only when the state is applied, because it may still be drawing.
+  part only when the state is applied, because it may still be drawing. A
+  rollback restore first decodes that part without the renderer
+  (`renderer_state_check`), because it replaces a crashed CPU before it applies.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on

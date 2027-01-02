@@ -1222,7 +1222,8 @@ prediction. The caller can submit authority at the same held poll and retry.
 A wrong prediction can crash the guest, which strands its coroutine inside the
 faulting instruction. Capture refuses that state. Restore unwinds the dead
 coroutine, parks a new one on a masked idle loop and installs the checkpoint over it.
-Restore decodes the checkpoint and checks it against the session first. A damaged or foreign
+Restore decodes the whole checkpoint, including the renderer's part, and checks it against the
+session first. The check never asks the renderer, which may still be drawing. A damaged or foreign
 checkpoint is refused with the crashed guest, its input gate and RDRAM untouched. It then joins an
 outstanding RSP batch, and only after that replaces the coroutine. If a later step fails, the
 original crash is latched again.

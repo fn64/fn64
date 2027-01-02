@@ -12,7 +12,7 @@ use fn64_runtime::state_codec::{decode_state, encode_state};
 
 pub(super) const FORMAT: u32 = 1;
 
-struct SavedRenderer {
+pub(super) struct SavedRenderer {
     format: u32,
     registers: RdpRegisters,
     tmem: SavedPhysicalTmem,
@@ -30,6 +30,14 @@ fn refusal(reason: impl Into<String>) -> RenderError {
     RenderError::Backend { backend: "render-wgpu/save-state", reason: reason.into() }
 }
 
+pub(super) fn decode(bytes: &[u8]) -> Result<SavedRenderer, RenderError> {
+    let saved: SavedRenderer = decode_state(bytes).map_err(|error| refusal(error.to_string()))?;
+    if saved.format != FORMAT {
+        return Err(refusal(format!("renderer state format {} is not {FORMAT}", saved.format)));
+    }
+    Ok(saved)
+}
+
 impl WgpuBackend {
     pub(super) fn save_renderer(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {
         self.require_idle_for_save()?;
@@ -44,11 +52,7 @@ impl WgpuBackend {
 
     pub(super) fn load_renderer(&mut self, bytes: &[u8]) -> Result<(), RenderError> {
         self.require_idle_for_save()?;
-        let SavedRenderer { format, registers, tmem, memory } =
-            decode_state(bytes).map_err(|error| refusal(error.to_string()))?;
-        if format != FORMAT {
-            return Err(refusal(format!("renderer state format {format} is not {FORMAT}")));
-        }
+        let SavedRenderer { format: _, registers, tmem, memory } = decode(bytes)?;
         registers.apply(&mut self.rdp_state);
         self.coordinator.mutate_active_physical(|physical| physical.load_state(tmem));
         self.raw_dpc_carry_in_before_last_plan = None;

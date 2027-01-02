@@ -215,6 +215,9 @@ enum ThreadedRenderWorkerCommand {
     Shutdown,
 }
 
+#[cfg(feature = "dynamic-mapped-runtime")]
+type RendererStateCheck = fn(&[u8]) -> Result<(), fn64_render::RenderError>;
+
 pub(crate) struct ThreadedRenderBackend {
     pub(super) previous_rsp_steps: u64,
     ready: Option<SendRenderBackend>,
@@ -231,6 +234,8 @@ pub(crate) struct ThreadedRenderBackend {
     /// Captured once at registration, for a load that comes while it draws.
     #[cfg(feature = "recomp-rs")]
     state_format: Option<u32>,
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    state_check: RendererStateCheck,
 }
 
 impl ThreadedRenderBackend {
@@ -241,6 +246,8 @@ impl ThreadedRenderBackend {
         let concurrent_vi_presenter = backend.concurrent_vi_presenter();
         #[cfg(feature = "recomp-rs")]
         let state_format = backend.renderer_state_format();
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        let state_check = backend.renderer_state_check();
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
         let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
         let completion_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -347,6 +354,8 @@ impl ThreadedRenderBackend {
             concurrent_vi_presenter,
             #[cfg(feature = "recomp-rs")]
             state_format,
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            state_check,
         }
     }
 
@@ -592,6 +601,16 @@ impl RegisteredRenderBackend {
         match self {
             Self::Local(backend) => backend.renderer_state_format(),
             Self::Threaded(backend) => backend.state_format,
+        }
+    }
+
+    /// See [`fn64_render::RawDpcBackend::renderer_state_check`]. Answers while
+    /// the worker owns the backend too.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(crate) fn state_check(&self) -> RendererStateCheck {
+        match self {
+            Self::Local(backend) => backend.renderer_state_check(),
+            Self::Threaded(backend) => backend.state_check,
         }
     }
 

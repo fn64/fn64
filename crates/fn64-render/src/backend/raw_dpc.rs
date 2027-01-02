@@ -473,6 +473,18 @@ pub trait RawDpcBackend {
         None
     }
 
+    /// Decodes a whole encoded state and changes nothing. It takes no renderer,
+    /// so it can refuse a damaged state while the renderer is still drawing.
+    /// [`Self::load_renderer_state`] must accept the contents it accepts.
+    fn renderer_state_check(&self) -> fn(&[u8]) -> Result<(), RenderError> {
+        |_| {
+            Err(RenderError::Backend {
+                backend: "save-state",
+                reason: "this renderer cannot check a saved state".to_string(),
+            })
+        }
+    }
+
     /// Write every GPU-resident target back to `rdram` and encode the renderer
     /// state RDRAM cannot express, for a save state.
     fn save_renderer_state(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {

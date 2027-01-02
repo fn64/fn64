@@ -3904,6 +3904,10 @@ impl RawDpcBackend for WgpuBackend {
         Some(save_state::FORMAT)
     }
 
+    fn renderer_state_check(&self) -> fn(&[u8]) -> Result<(), RenderError> {
+        |state| save_state::decode(state).map(drop)
+    }
+
     fn save_renderer_state(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {
         self.save_renderer(rdram)
     }

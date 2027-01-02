@@ -975,7 +975,7 @@ fn read_parked(copy: Option<&mut [u8]>) -> Result<SessionState, SaveStateError> 
 
 /// Whether `state` can belong to this session. Reads only. The renderer may
 /// still be at work, so this compares the format of its part and leaves the
-/// contents to [`apply`].
+/// contents to [`apply`] or `check_renderer_contents`.
 fn check_state(state: &SessionState, rdram: &[u8]) -> Result<(), SaveStateError> {
     let SessionState { runner, executor, fabric, renderer, .. } = state;
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
@@ -1018,6 +1018,18 @@ fn check_state(state: &SessionState, rdram: &[u8]) -> Result<(), SaveStateError>
         (None, None) => Ok(()),
         (Some(Some(format)), Some(state)) if state.0.starts_with(&format.to_le_bytes()) => Ok(()),
         _ => refuse("the renderer differs"),
+    }
+}
+
+/// Decode the renderer's whole part, for a caller that changes something
+/// before [`apply`] decodes it again. Follows [`check_state`].
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn check_renderer_contents(state: &SessionState) -> Result<(), SaveStateError> {
+    let check = task_dispatch::RENDER_BACKEND
+        .with_borrow(|backend| backend.as_ref().map(|backend| backend.state_check()));
+    match (check, &state.renderer) {
+        (Some(check), Some(renderer)) => Ok(check(&renderer.0)?),
+        _ => Ok(()),
     }
 }
 
@@ -1397,6 +1409,7 @@ pub mod rollback {
             let state = LoadableState(decode_state(&slot.owners[..saved.len])?);
             state.check_session()?;
             check_state(&state.0, &slot.rdram.0)?;
+            check_renderer_contents(&state.0)?;
             // An RSP batch can span the VI where correction stops the pump.
             // Its guest retirement cannot fire until we resume, so join it
             // on the abandoned timeline, while that timeline still has the
@@ -1724,6 +1737,22 @@ pub mod rollback {
                 ));
                 assert_eq!(everything(), crashed);
             }
+
+            // Well-formed owners around a renderer part cut after its format.
+            let mut state: SessionState = decode_state(&good[..len]).unwrap();
+            let gpu = &mut state.renderer.as_mut().unwrap().0;
+            assert!(gpu.len() > 4);
+            gpu.truncate(4);
+            let mut bytes = Vec::new();
+            state.encode(&mut bytes);
+            slot.owners[..bytes.len()].copy_from_slice(&bytes);
+            slot.saved.as_mut().unwrap().len = bytes.len();
+            let scratch = DEFAULT_RDRAM_SIZE as u32 - 0x1000;
+            let idle_loop = read_guest_physical(scratch, 8).unwrap();
+            let refused = machine.restore(&slot);
+            assert!(matches!(refused, Err(SaveStateError::Renderer(_))), "{refused:?}");
+            assert_eq!(read_guest_physical(scratch, 8).unwrap(), idle_loop);
+            assert_eq!(everything(), crashed);
 
             // The refusals cost nothing: the intact checkpoint still rewinds.
             slot.owners = good;
