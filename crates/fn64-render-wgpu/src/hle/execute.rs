@@ -648,7 +648,7 @@ fn build_hle_rdp_batches(
                 let mut delta = RdpStateDelta::default();
                 delta.set_tmem(working_tmem_state.clone());
                 working_state.apply(&delta);
-                if matches!(opcode, 0x30 | 0x32 | 0x34 | 0x35) {
+                if matches!(opcode, 0x30 | 0x32 | 0x33 | 0x34 | 0x35) {
                     if let Some(ws) = ws_joiner.as_mut() {
                         ws.invalidate_tiles_cache();
                     }
@@ -1519,8 +1519,7 @@ pub(crate) fn extract_presentation_passes_readonly(
             }
             // TMEM state & loads: LoadSync (0x26), LoadTlut (0x30), SetTileSize (0x32),
             // LoadBlock (0x33), LoadTile (0x34), SetTile (0x35), SetTextureImage (0x3d)
-            0x26 => {}
-            0x30 | 0x32 | 0x33 | 0x34 | 0x35 | 0x3d => {
+            0x26 | 0x30 | 0x32 | 0x33 | 0x34 | 0x35 | 0x3d => {
                 let Ok(maybe_load) = decode_tmem_command_for_hle(
                     opcode,
                     w0,
@@ -1530,7 +1529,7 @@ pub(crate) fn extract_presentation_passes_readonly(
                 ) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
-                if matches!(opcode, 0x30 | 0x32 | 0x34 | 0x35) || prov_joiner.is_some() {
+                if matches!(opcode, 0x30 | 0x32 | 0x33 | 0x34 | 0x35) || prov_joiner.is_some() {
                     let mut delta = RdpStateDelta::default();
                     delta.set_tmem(working_tmem_state.clone());
                     working_state.apply(&delta);

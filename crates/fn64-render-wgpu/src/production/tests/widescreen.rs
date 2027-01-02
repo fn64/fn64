@@ -2361,3 +2361,157 @@ fn widescreen_packed_rgba16_fill_preserves_even_odd_column_parity() {
         }
     }
 }
+
+/// Regression: `LoadBlock` (`0x33`) commits new `(high_s, high_t)` tile
+/// dimensions onto its target tile slot (`tmem/wire.rs::decode_tmem_command_for_hle`).
+/// Both Direct HLE and Shadow HLE MUST invalidate `WidescreenBatchJoiner`'s
+/// cached tile table on `0x33` so a subsequent draw on that tile observes the
+/// updated `(high_s, high_t)` instead of stale cached dimensions.
+#[test]
+fn load_block_invalidates_widescreen_tile_cache_in_direct_and_shadow_hle() {
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let tex_px = pack_rgba5551(248, 128, 64, true);
+    {
+        let mut view = RdramViewMut::from_storage(&mut rdram);
+        for i in 0..(16u32 * 16) {
+            view.write_u16(RdramAddr::from_offset(TEX_HUD_ADDR + i * 2), tex_px);
+        }
+    }
+
+    let mut dl: Vec<(u32, u32)> = Vec::new();
+    // SetScissor [0..320, 0..240], SetColorImage FB_ADDR, Copy mode
+    push_cmd(&mut dl, 0xed << 24, ((320 * 4) << 12) | (240 * 4));
+    push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, FB_ADDR);
+    push_cmd(&mut dl, (0xef << 24) | (2 << 20), 0);
+
+    // Load texture into tile 0 with SetTileSize (0, 0, 15<<2, 15<<2) -> high_s=60, high_t=60.
+    push_cmd(&mut dl, (0xfd << 24) | (2 << 19) | 15, TEX_HUD_ADDR);
+    push_cmd(&mut dl, (0xf5 << 24) | (2 << 19) | (4 << 9), 0);
+    push_cmd(&mut dl, 0xf2 << 24, ((15 * 4) << 12) | (15 * 4));
+
+    // First TextureRectangle on tile 0 at [16..32, 16..32].
+    push_cmd(
+        &mut dl,
+        (0xe4 << 24) | ((31 * 4) << 12) | (31 * 4),
+        ((16 * 4) << 12) | (16 * 4),
+    );
+    push_cmd(&mut dl, 0xe1 << 24, 0);
+    push_cmd(&mut dl, 0xf1 << 24, (4096 << 16) | 1024);
+
+    // LoadSync (0xe6) -> LoadBlock (0xf3) on the SAME tile 0 with lrs=63, dxt=512:
+    // commits new tile dimensions (high_s = 63, high_t = 512) without SetTileSize!
+    push_cmd(&mut dl, 0xe6 << 24, 0);
+    push_cmd(&mut dl, 0xf3 << 24, (63 << 12) | 512);
+
+    // Second TextureRectangle on tile 0 at [48..64, 16..32].
+    push_cmd(
+        &mut dl,
+        (0xe4 << 24) | ((63 * 4) << 12) | (31 * 4),
+        ((48 * 4) << 12) | (16 * 4),
+    );
+    push_cmd(&mut dl, 0xe1 << 24, 0);
+    push_cmd(&mut dl, 0xf1 << 24, (4096 << 16) | 1024);
+
+    push_cmd(&mut dl, 0xe9 << 24, 0);
+    push_cmd(&mut dl, 0xdf << 24, 0);
+
+    {
+        let mut view = RdramViewMut::from_storage(&mut rdram);
+        for (i, (w0, w1)) in dl.into_iter().enumerate() {
+            let off = DL_ADDR + (i as u32) * 8;
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+        }
+    }
+
+    let lowered = crate::hle::lower_display_list_with_presentation_hooks(
+        KnownGraphicsUcode::F3dEx2,
+        &rdram,
+        &make_task(DL_ADDR),
+        crate::OtherMode::POWER_ON,
+        None,
+        Some(crate::hle::widescreen::HleWidescreenRecorder::new()),
+    )
+    .expect("lowering succeeds");
+
+    let assert_texrect_tile_dims = |label: &str, pass: &crate::hle::widescreen::PendingWidescreenPass| {
+        let dims: Vec<(u32, u32, u32, u32)> = pass
+            .replay_pass
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::hle::widescreen::WidescreenReplayOp::Non3dDraw {
+                    retrieved, tiles, ..
+                } => {
+                    let t0 = tiles.expect("texrect carries tile table").table[0];
+                    Some((
+                        retrieved.tile_binding.high_s,
+                        retrieved.tile_binding.high_t,
+                        t0.high_s,
+                        t0.high_t,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        // Two texrects x 2 triangles = 4 Non3dDraw ops.
+        assert_eq!(dims.len(), 4, "{label}: expected 4 texrect triangle ops");
+        assert_eq!(
+            dims[0],
+            (60, 60, 60, 60),
+            "{label}: first texrect must observe initial SetTileSize (60, 60)"
+        );
+        assert_eq!(
+            dims[1],
+            (60, 60, 60, 60),
+            "{label}: first texrect tri 2 must observe initial SetTileSize (60, 60)"
+        );
+        assert_eq!(
+            dims[2],
+            (63, 512, 63, 512),
+            "{label}: second texrect after LoadBlock MUST observe updated (high_s=63, high_t=512)"
+        );
+        assert_eq!(
+            dims[3],
+            (63, 512, 63, 512),
+            "{label}: second texrect tri 2 after LoadBlock MUST observe updated (high_s=63, high_t=512)"
+        );
+    };
+
+    let rdp_state = crate::RdpState::default();
+    let phys_tmem = crate::tmem::PhysicalTmemState::try_new().expect("PhysicalTmemState::try_new");
+    let extent = crate::TriangleTargetExtent {
+        width: 320,
+        height: 240,
+    };
+
+    // 1. Direct HLE path (`build_hle_rdp_batches` via `execute_lowered_display_list_inner`).
+    let direct = crate::hle::execute::execute_lowered_display_list_inner(
+        &lowered,
+        &rdram,
+        &rdp_state,
+        &phys_tmem,
+        None,
+        extent,
+        None,
+        None,
+        crate::hle::execute::MAX_HLE_STAGED_BYTES,
+    )
+    .expect("direct HLE execution succeeds");
+    let direct_ws = direct
+        .pending_widescreen
+        .expect("direct HLE produces pending widescreen pass");
+    assert_texrect_tile_dims("direct HLE", &direct_ws);
+
+    // 2. Shadow HLE path (`extract_presentation_passes_readonly`).
+    let (_prov, shadow_ws) = crate::hle::execute::extract_presentation_passes_readonly(
+        &lowered,
+        &rdram,
+        &rdp_state,
+        &phys_tmem,
+        extent,
+    )
+    .expect("shadow HLE extraction succeeds");
+    let shadow_ws = shadow_ws.expect("shadow HLE produces pending widescreen pass");
+    assert_texrect_tile_dims("shadow HLE", &shadow_ws);
+}
