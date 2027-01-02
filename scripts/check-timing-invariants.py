@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import tomllib
@@ -318,17 +319,18 @@ def rom_id(run_dir: Path) -> str:
     """The corpus key of the run's ROM: the start of its file's SHA-256. In
     run.json that is the stamp's `raw_file_key`. `rom_sha256` there is of the
     big-endian image, so for a .n64 or .v64 file it names no corpus entry."""
-    # One directory has one key, however the caller spells its path.
-    at = run_dir.resolve()
-    run = at / "run.json"
+    run = run_dir / "run.json"
     doc = json.loads(run.read_text(encoding="utf-8")) if run.exists() else {}
-    stamped = (doc.get("timing_stamp") or {}).get("raw_file_key")
-    # stage_d.py files each run under runs/<corpus key>/<role>.
-    if at.parent.parent.name == "runs" and _ROM_KEY.fullmatch(at.parent.name):
-        if stamped and stamped != at.parent.name:
-            raise ValueError(f"{at}: run.json is stamped for ROM {stamped}")
-        return at.parent.name
-    return (stamped or doc.get("rom_sha256") or at.name)[:12]
+    keys = {(doc.get("timing_stamp") or {}).get("raw_file_key")} - {None}
+    # stage_d.py files each run under runs/<corpus key>/<role>. Either end of a
+    # link may be that place, so the path counts as given and as resolved.
+    resolved = run_dir.resolve()
+    for at in (Path(os.path.abspath(run_dir)), resolved):
+        if at.parent.parent.name == "runs" and _ROM_KEY.fullmatch(at.parent.name):
+            keys.add(at.parent.name)
+    if len(keys) > 1:
+        raise ValueError(f"{run_dir}: one run names several ROMs: {', '.join(sorted(keys))}")
+    return keys.pop() if keys else (doc.get("rom_sha256") or resolved.name)[:12]
 
 
 def census_doc(run_dir: Path) -> dict | None:
@@ -418,6 +420,9 @@ def main() -> int:
         return 0
     if not args.run_dirs:
         parser.error("give at least one run directory")
+    if args.jsonl:
+        # An error below must not leave an earlier run's verdicts to be read as this one's.
+        args.jsonl.unlink(missing_ok=True)
     try:
         invariants = load_invariants(args.invariants)
         rows = [row for d in args.run_dirs for row in check_dir(invariants, d)]

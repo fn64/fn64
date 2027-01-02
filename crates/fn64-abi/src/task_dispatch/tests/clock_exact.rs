@@ -9,6 +9,7 @@ const CHUNKS: u64 = 5;
 struct Chunks {
     count: u64,
     yields: bool,
+    full_sync: fn64_render::DpFullSyncStatus,
 }
 
 impl RenderBackend for Chunks {
@@ -56,7 +57,7 @@ impl RenderBackend for Chunks {
     }
 
     fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
-        fn64_render::DpFullSyncStatus::NotReached
+        self.full_sync
     }
 
     fn present(&mut self, _request: fn64_render::PresentRequest<'_>) -> Result<(), RenderError> {
@@ -82,10 +83,10 @@ fn select_issue_clock() {
 
 /// Start the chunked task at cycle 0.
 fn start_chunks() -> Vec<u8> {
-    start_chunks_of(CHUNKS, false)
+    start_chunks_of(CHUNKS, false, fn64_render::DpFullSyncStatus::NotReached)
 }
 
-fn start_chunks_of(count: u64, yields: bool) -> Vec<u8> {
+fn start_chunks_of(count: u64, yields: bool, full_sync: fn64_render::DpFullSyncStatus) -> Vec<u8> {
     crate::load_rom(Vec::new());
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     let mut rdram = vec![0u8; 0x400];
@@ -94,7 +95,7 @@ fn start_chunks_of(count: u64, yields: bool) -> Vec<u8> {
     ctx.r4 = 0x8000_0000 + HEADER as u64;
     admit_synthetic_hle_task(&mut rdram, HEADER, &mut ctx);
     prepare_renderer_rdram(&mut rdram);
-    set_render_backend(Box::new(Chunks { count, yields }), rdram.len());
+    set_render_backend(Box::new(Chunks { count, yields, full_sync }), rdram.len());
     // SAFETY: `rdram` outlives the task, which `drop_backends` ends.
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
     rdram
@@ -153,7 +154,7 @@ fn s3_a_host_cut_does_not_move_a_chunked_hle_completion() {
         (2_000, false, true),
     ] {
         same_for_every_host(|stride, asks| {
-            let _rdram = start_chunks_of(chunks, yields);
+            let _rdram = start_chunks_of(chunks, yields, fn64_render::DpFullSyncStatus::NotReached);
             let chunks_end = next_hle_chunk_at().map(|first| {
                 assert_eq!(crate::next_device_deadline(), Some(first));
                 // One RCP cycle is two master cycles, rounded up. The first
@@ -233,23 +234,78 @@ fn s3_a_load_waits_for_a_chunked_task_without_adding_time() {
             ..OsTaskHeader::default()
         },
     );
+    assert_eq!(load_on_a_guest_thread(&mut rdram, NEXT, false), Some(halts));
+    drop_backends();
+}
+
+/// Load the task at `header` from a guest thread and perhaps start it. Returns
+/// when the load came back.
+fn load_on_a_guest_thread(rdram: &mut [u8], header: usize, start: bool) -> Option<u64> {
     let ram = rdram.as_mut_ptr() as usize;
     let loaded = Rc::new(Cell::new(None));
     let seen = Rc::clone(&loaded);
     spawn_test_thread(1, 10, move || {
         let mut ctx = ctx_zeroed();
-        ctx.r4 = 0x8000_0000 + NEXT as u64;
+        ctx.r4 = 0x8000_0000 + header as u64;
         // SAFETY: `rdram` outlives the thread, which ends in this test.
-        unsafe { osSpTaskLoad_recomp(ram as *mut u8, &mut ctx) };
-        seen.set(Some(crate::sim_time()));
+        unsafe {
+            osSpTaskLoad_recomp(ram as *mut u8, &mut ctx);
+            seen.set(Some(crate::sim_time()));
+            if start {
+                osSpTaskStartGo_recomp(ram as *mut u8, &mut ctx);
+            }
+        }
     });
     for _ in 0..64 {
         if loaded.get().is_some() || !run_one_step() {
             break;
         }
     }
-    assert_eq!(loaded.get(), Some(halts));
-    drop_backends();
+    loaded.get()
+}
+
+/// The CPU halts a task that the renderer has drawn up to its FullSync, then
+/// loads and starts another. The first DP interrupt still comes, the load waits
+/// for it, and the second task gets its own.
+#[test]
+fn a_graphics_load_waits_for_the_full_sync_of_a_halted_task() {
+    use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
+    for clock in [None, Some(TransferPolicy::Carry)] {
+        for chunks in [1, 2] {
+            set_issue_timing(clock);
+            let mut rdram = start_chunks_of(chunks, false, fn64_render::DpFullSyncStatus::Reached);
+            crate::advance_virtual_time(100);
+            assert!(crate::pi::write_live_device_mmio(
+                SP_STATUS,
+                fn64_runtime::device::SP_SET_HALT
+            ));
+            let dp_pending = || {
+                with_host(|host| {
+                    host.device_fabric
+                        .interrupt_pending(fn64_runtime::InterruptSource::Dp)
+                })
+            };
+            assert!(!dp_pending());
+            let first_dp = SYNTHETIC_HLE_GFX_SP_LATENCY + 1;
+            let loaded = load_on_a_guest_thread(&mut rdram, HEADER, true);
+            assert_eq!(loaded, Some(first_dp), "{chunks} chunks");
+            assert!(dp_pending());
+            with_host(|host| {
+                host.device_fabric
+                    .clear_interrupt(fn64_runtime::InterruptSource::Dp)
+            });
+            let sp = first_dp + SYNTHETIC_HLE_GFX_SP_LATENCY;
+            for (now, busy) in [(first_dp + 1, true), (sp - 1, true), (sp, false)] {
+                crate::advance_virtual_time(now);
+                let seen = with_host(|host| host.device_fabric.snapshot().sp_busy);
+                assert_eq!(seen, busy, "{chunks} chunks at {now}");
+                assert!(!dp_pending());
+            }
+            crate::advance_virtual_time(sp + 1);
+            assert!(dp_pending(), "{chunks} chunks");
+            drop_backends();
+        }
+    }
 }
 
 fn kick(rdram: &mut [u8], program: &[u32]) {

@@ -3972,6 +3972,18 @@ fn wait_for_sp_halt() {
     }
 }
 
+/// Whether a graphics task that the CPU halted still owes its DP FullSync. The
+/// renderer had already drawn it, so the halt leaves that completion scheduled.
+/// A suspended task's own FullSync does not count: resuming it owes no second.
+fn halted_task_owes_full_sync() -> bool {
+    with_host(|host| {
+        let fabric = &host.device_fabric;
+        fabric.preflight_dp_full_sync(fn64_runtime::Cycles::new(1)).is_err()
+            && fabric.pending_dpc_submission().is_none()
+            && fabric.pending_dpc_retirements().next().is_none()
+    }) && HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_none())
+}
+
 /// `osSpTaskLoad(OSSpTask *sptask)` -- performs the public RSP guide's
 /// CPU-side admission algorithm: wait for SP to halt (see
 /// [`wait_for_sp_halt`]), then copy the complete 64-byte
@@ -3986,11 +3998,28 @@ fn wait_for_sp_halt() {
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osSpTaskLoad_recomp", || {
-        wait_for_sp_halt();
         let ctx = unsafe { &*ctx };
         let task_addr = RdramAddr::from_gpr(ctx.r4);
         let o = task_addr.offset() as usize;
-        let header = unsafe { read_os_task_header(rdram, o) };
+        let header = loop {
+            wait_for_sp_halt();
+            // Another thread may run during a wait, so read the task after it.
+            let header = unsafe { read_os_task_header(rdram, o) };
+            if header.task_type != M_GFXTASK || !halted_task_owes_full_sync() {
+                break header;
+            }
+            // The DP has one completion slot. With it taken, the new task could
+            // not schedule its own FullSync. See "Microcode time of a high-level
+            // graphics task" in docs/HARDWARE-AMBIGUITY.md.
+            // host-invariant: the fabric queues an event whenever it takes the DP slot.
+            let until = crate::host::device_deadline().expect("a pending DP FullSync has a deadline");
+            // host-invariant: guest code runs on a coroutine; only a host-side call has none.
+            assert!(
+                crate::charge_guest_poll_wait(until),
+                "osSpTaskLoad_recomp: a halted task's DP FullSync is due with no guest coroutine \
+                 running, so no guest time can pass for it"
+            );
+        };
         let loaded = loaded_rsp_task_from_header(task_addr, header);
         // A newly admitted task must not inherit either half of the preceding
         // task's yield handshake. In particular, stale SIG1 would make the next

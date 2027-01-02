@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -118,8 +120,32 @@ class RomKey(unittest.TestCase):
 
     def test_a_directory_and_a_stamp_that_disagree_are_refused(self):
         path = self.run_dir(f"runs/{self.raw['n64'][:12]}/driven", timing_stamp={"raw_file_key": self.raw["v64"][:12]})
-        with self.assertRaisesRegex(ValueError, "is stamped for ROM"):
+        with self.assertRaisesRegex(ValueError, "one run names several ROMs"):
             checker.check_dir(INVARIANTS, path)
+        # The refusal leaves no earlier verdicts behind for a caller to read.
+        jsonl = self.root / "verdicts.jsonl"
+        jsonl.write_text('{"rom": "stale"}\n')
+        done = subprocess.run([sys.executable, checker.__file__, str(path), "--jsonl", str(jsonl)], capture_output=True, text=True)
+        self.assertEqual((done.returncode, jsonl.exists()), (2, False), done.stderr)
+
+    def test_a_link_does_not_hide_the_corpus_key_at_either_end(self):
+        a, b = self.raw["n64"][:12], self.raw["v64"][:12]
+        archive = self.run_dir("archive/one", rom_sha256=self.normalized)
+        filed = self.run_dir(f"runs/{a}/driven", rom_sha256=self.normalized)
+        (self.root / "runs" / b).mkdir()
+        self.link(self.root / "runs" / b / "driven", archive)
+        self.link(self.root / "latest", filed)
+        self.assertEqual(checker.rom_id(self.root / "runs" / b / "driven"), b)
+        self.assertEqual(checker.rom_id(self.root / "latest"), a)
+        (archive / "run.json").write_text(json.dumps({"timing_stamp": {"raw_file_key": a}}))
+        with self.assertRaisesRegex(ValueError, "one run names several ROMs"):
+            checker.rom_id(self.root / "runs" / b / "driven")
+
+    def link(self, at, to):
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(to)], check=True, capture_output=True)
+        else:
+            at.symlink_to(to, target_is_directory=True)
 
     def test_runs_without_a_stamp_keep_a_key(self):
         old = self.run_dir("old", rom_sha256=self.normalized)

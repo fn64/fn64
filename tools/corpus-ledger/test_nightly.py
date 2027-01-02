@@ -1383,6 +1383,7 @@ class NightlyTests(NightlyCase):
             self._sync_working_ledger_into_src(src3)
             self.assertTrue(n3.run())
         self.assertEqual(n3.state["jobs"]["stage-d"]["reused"], 2)
+        self.assertNotIn("error", json.loads((n3.dir / "stage-d" / "summary.json").read_text())["timing"])
         called = sd_calls.read_text().splitlines()
         self.assertTrue(called and all("rom2.z64" in c for c in called), called)
         verdicts3 = json.loads((n3.dir / "stage-d" / "verdicts.json").read_text())
@@ -1724,6 +1725,11 @@ class NightlyTests(NightlyCase):
                     pads=n_iso.dir / "aot-parity" / ROMS[0][:12] / "pads-600f.json",
                     pads_sha="a" * 64,
                 )
+
+    def test_a_failed_timing_check_stays_in_the_merged_stage_d_summary(self):
+        kept = [{"rom": ROMS[0][:12], "status": "pass", "invariant": "x"}]
+        summary = nightly._stage_d_timing_summary(kept, ROMS[:2], [7], "checker exit 2")
+        self.assertEqual((summary["roms"], summary["missing_census"], summary["error"]), (1, 1, "checker exit 2"))
 
     def test_r2_finding5_stage_d_reuse_rejects_missing_empty_and_malformed_holds(self):
         root = Path(self.tmp.name)

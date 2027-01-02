@@ -180,7 +180,10 @@ next lane doesn't argue it again and a capture can settle it later.
   and a task that runs longer gets nothing added. It had been one cycle, so a
   task without chunks completed 0.47 to 1.12 us after its start. A resumed task
   takes the time again from its own start. A task that the guest asks to yield
-  (SIG0) still yields at the next chunk boundary, however early.
+  (SIG0) still yields at the next chunk boundary, however early. If the CPU
+  halts a task that the renderer has already finished, its FullSync keeps its
+  deadline, and `osSpTaskLoad` of another graphics task waits for it: the DP has
+  one completion slot. A raw kick that reaches FullSync in that time still traps.
 - **Evidence** — None from hardware for the value. It is a floor: the smallest
   round count that stays clear of the 20 us heuristic bound of
   `rcp.task_turnaround` in `docs/timing-invariants.toml`. The microcode has to

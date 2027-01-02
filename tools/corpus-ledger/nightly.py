@@ -621,8 +621,10 @@ class Night:
                 write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
                 write_json(out / "verdicts.json", merged_verdicts)
                 _write_timing_verdicts(out / "timing-verdicts.jsonl", merged_timing_rows)
+                fresh_summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").is_file() else {}
                 timing_summary = _stage_d_timing_summary(
-                    merged_timing_rows, [r["sha256"] for r in roms], reused_run_ids
+                    merged_timing_rows, [r["sha256"] for r in roms], reused_run_ids,
+                    (fresh_summary.get("timing") or {}).get("error")
                 )
                 write_json(out / "summary.json", {
                     **_stage_d_summary(merged_verdicts),
@@ -1399,8 +1401,9 @@ def _write_timing_verdicts(path: Path, rows: list[dict]) -> None:
 
 
 def _stage_d_timing_summary(timing_rows: list[dict], rom_shas: list[str],
-                            reused_run_ids: list[int] | None = None) -> dict:
-    """Recompute canonical Stage D timing summary matching stage_d.py:timing_check."""
+                            reused_run_ids: list[int] | None = None, error: str | None = None) -> dict:
+    """Recompute canonical Stage D timing summary matching stage_d.py:timing_check. `error` is why the
+    ROMs run tonight have no timing rows."""
     rom_ids = sorted({s[:12] for s in rom_shas})
     by_rom: dict[str, list[dict]] = {}
     for row in timing_rows:
@@ -1425,6 +1428,8 @@ def _stage_d_timing_summary(timing_rows: list[dict], rom_shas: list[str],
         out["failing_roms_by_invariant"] = dict(sorted(failing.items()))
     if reused_run_ids:
         out["reused_from_runs"] = sorted(set(reused_run_ids))
+    if error:
+        out["error"] = error
     return out
 
 
