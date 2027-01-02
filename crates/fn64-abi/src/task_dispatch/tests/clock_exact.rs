@@ -308,6 +308,25 @@ fn a_graphics_load_waits_for_the_full_sync_of_a_halted_task() {
     }
 }
 
+/// A task that ran to its end completes its DP one cycle after its SP. A load
+/// in between does not wait, so the next task runs when that DP interrupt comes.
+#[test]
+fn a_graphics_load_between_sp_and_dp_completion_does_not_wait() {
+    select_issue_clock();
+    let mut rdram = start_chunks_of(2, false, fn64_render::DpFullSyncStatus::Reached);
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY);
+    let busy = || {
+        let snapshot = with_host(|host| host.device_fabric.snapshot());
+        (snapshot.sp_busy, snapshot.dp_busy)
+    };
+    assert_eq!(busy(), (false, true));
+    let loaded = load_on_a_guest_thread(&mut rdram, HEADER, true);
+    assert_eq!(loaded, Some(SYNTHETIC_HLE_GFX_SP_LATENCY));
+    crate::advance_virtual_time(SYNTHETIC_HLE_GFX_SP_LATENCY + 1);
+    assert_eq!(busy(), (true, false));
+    drop_backends();
+}
+
 fn kick(rdram: &mut [u8], program: &[u32]) {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     super::dispatch_b::kick_poll_program(rdram, program);

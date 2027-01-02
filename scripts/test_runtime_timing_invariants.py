@@ -126,7 +126,16 @@ class RomKey(unittest.TestCase):
         jsonl = self.root / "verdicts.jsonl"
         jsonl.write_text('{"rom": "stale"}\n')
         done = subprocess.run([sys.executable, checker.__file__, str(path), "--jsonl", str(jsonl)], capture_output=True, text=True)
-        self.assertEqual((done.returncode, jsonl.exists()), (2, False), done.stderr)
+        self.assertEqual((done.returncode, jsonl.read_text()), (2, ""), done.stderr)
+
+    def test_verdicts_are_written_in_place(self):
+        jsonl, other_name = self.root / "verdicts.jsonl", self.root / "linked.jsonl"
+        jsonl.write_text('{"rom": "stale"}\n')
+        os.link(jsonl, other_name)
+        path = self.run_dir(f"runs/{self.raw['n64'][:12]}/driven")
+        subprocess.run([sys.executable, checker.__file__, str(path), "--jsonl", str(jsonl)], check=True, capture_output=True)
+        roms = {json.loads(line)["rom"] for line in other_name.read_text().splitlines()}
+        self.assertEqual(roms, {self.raw["n64"][:12]})
 
     def test_a_link_does_not_hide_the_corpus_key_at_either_end(self):
         a, b = self.raw["n64"][:12], self.raw["v64"][:12]
@@ -137,6 +146,8 @@ class RomKey(unittest.TestCase):
         self.link(self.root / "latest", filed)
         self.assertEqual(checker.rom_id(self.root / "runs" / b / "driven"), b)
         self.assertEqual(checker.rom_id(self.root / "latest"), a)
+        # A file system that ignores case takes this for the same directory.
+        self.assertEqual(checker.rom_id(self.root / "RUNS" / b.upper() / "driven"), b)
         (archive / "run.json").write_text(json.dumps({"timing_stamp": {"raw_file_key": a}}))
         with self.assertRaisesRegex(ValueError, "one run names several ROMs"):
             checker.rom_id(self.root / "runs" / b / "driven")

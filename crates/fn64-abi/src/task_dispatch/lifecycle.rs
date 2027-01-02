@@ -3972,16 +3972,22 @@ fn wait_for_sp_halt() {
     }
 }
 
-/// Whether a graphics task that the CPU halted still owes its DP FullSync. The
-/// renderer had already drawn it, so the halt leaves that completion scheduled.
-/// A suspended task's own FullSync does not count: resuming it owes no second.
-fn halted_task_owes_full_sync() -> bool {
+/// When the DP FullSync of a task that the CPU halted completes. The renderer
+/// had already drawn that task, so the halt leaves the completion scheduled. A
+/// task that ran to its end leaves its own one cycle away, never further. The
+/// accuracy path has no microcode floor and keeps its own timing.
+fn halted_task_full_sync_at() -> Option<u64> {
+    if GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get) != GraphicsTaskExecutionPolicy::HleOptimized {
+        return None;
+    }
     with_host(|host| {
         let fabric = &host.device_fabric;
-        fabric.preflight_dp_full_sync(fn64_runtime::Cycles::new(1)).is_err()
-            && fabric.pending_dpc_submission().is_none()
-            && fabric.pending_dpc_retirements().next().is_none()
-    }) && HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_none())
+        fabric
+            .scheduled_events()
+            .find(|event| event.kind == fn64_runtime::ScheduledDeviceEventKind::Dp)
+            .map(|event| event.at.get())
+            .filter(|&at| at > fabric.now().get() + 1)
+    })
 }
 
 /// `osSpTaskLoad(OSSpTask *sptask)` -- performs the public RSP guide's
@@ -4001,23 +4007,23 @@ pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompCon
         let ctx = unsafe { &*ctx };
         let task_addr = RdramAddr::from_gpr(ctx.r4);
         let o = task_addr.offset() as usize;
+        let mut full_sync_at = 0;
         let header = loop {
             wait_for_sp_halt();
             // Another thread may run during a wait, so read the task after it.
             let header = unsafe { read_os_task_header(rdram, o) };
-            if header.task_type != M_GFXTASK || !halted_task_owes_full_sync() {
+            full_sync_at = halted_task_full_sync_at().unwrap_or(full_sync_at);
+            if header.task_type != M_GFXTASK || crate::sim_time() >= full_sync_at {
                 break header;
             }
             // The DP has one completion slot. With it taken, the new task could
             // not schedule its own FullSync. See "Microcode time of a high-level
             // graphics task" in docs/HARDWARE-AMBIGUITY.md.
-            // host-invariant: the fabric queues an event whenever it takes the DP slot.
-            let until = crate::host::device_deadline().expect("a pending DP FullSync has a deadline");
             // host-invariant: guest code runs on a coroutine; only a host-side call has none.
             assert!(
-                crate::charge_guest_poll_wait(until),
-                "osSpTaskLoad_recomp: a halted task's DP FullSync is due with no guest coroutine \
-                 running, so no guest time can pass for it"
+                crate::charge_guest_poll_wait(full_sync_at),
+                "osSpTaskLoad_recomp: a halted task's DP FullSync is due at {full_sync_at} with no \
+                 guest coroutine running, so no guest time can pass for it"
             );
         };
         let loaded = loaded_rsp_task_from_header(task_addr, header);

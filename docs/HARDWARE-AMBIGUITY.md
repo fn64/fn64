@@ -183,7 +183,9 @@ next lane doesn't argue it again and a capture can settle it later.
   (SIG0) still yields at the next chunk boundary, however early. If the CPU
   halts a task that the renderer has already finished, its FullSync keeps its
   deadline, and `osSpTaskLoad` of another graphics task waits for it: the DP has
-  one completion slot. A raw kick that reaches FullSync in that time still traps.
+  one completion slot. A load in the cycle between the SP and DP completions of
+  a task that ran to its end does not wait, nor does one on the accuracy path.
+  A raw kick that reaches FullSync in that time still traps.
 - **Evidence** — None from hardware for the value. It is a floor: the smallest
   round count that stays clear of the 20 us heuristic bound of
   `rcp.task_turnaround` in `docs/timing-invariants.toml`. The microcode has to

@@ -323,11 +323,13 @@ def rom_id(run_dir: Path) -> str:
     doc = json.loads(run.read_text(encoding="utf-8")) if run.exists() else {}
     keys = {(doc.get("timing_stamp") or {}).get("raw_file_key")} - {None}
     # stage_d.py files each run under runs/<corpus key>/<role>. Either end of a
-    # link may be that place, so the path counts as given and as resolved.
+    # link may be that place, so the path counts as given and as resolved. The
+    # file system may ignore case; corpus keys are always lowercase.
     resolved = run_dir.resolve()
     for at in (Path(os.path.abspath(run_dir)), resolved):
-        if at.parent.parent.name == "runs" and _ROM_KEY.fullmatch(at.parent.name):
-            keys.add(at.parent.name)
+        key = at.parent.name.lower()
+        if at.parent.parent.name.lower() == "runs" and _ROM_KEY.fullmatch(key):
+            keys.add(key)
     if len(keys) > 1:
         raise ValueError(f"{run_dir}: one run names several ROMs: {', '.join(sorted(keys))}")
     return keys.pop() if keys else (doc.get("rom_sha256") or resolved.name)[:12]
@@ -420,9 +422,10 @@ def main() -> int:
         return 0
     if not args.run_dirs:
         parser.error("give at least one run directory")
-    if args.jsonl:
-        # An error below must not leave an earlier run's verdicts to be read as this one's.
-        args.jsonl.unlink(missing_ok=True)
+    if args.jsonl and args.jsonl.is_file():
+        # An error below must not leave an earlier run's verdicts to be read as
+        # this one's. Emptied in place: the path may be a link.
+        args.jsonl.write_text("")
     try:
         invariants = load_invariants(args.invariants)
         rows = [row for d in args.run_dirs for row in check_dir(invariants, d)]
