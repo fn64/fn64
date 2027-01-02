@@ -9,7 +9,7 @@ batching is on by default via `FN64_RAW_DPC_TASK_CPU_COLOR_BATCH`, see
 `docs/RUNTIME-KNOBS.md`), both writing guest RDRAM. At 2× and 4×, the
 host-GPU triangle pipeline draws admitted geometry into an HD presentation
 image and leaves guest RDRAM writes to the exact rasterizers. See the
-[current runtime and presentation model](DESIGN.md#current-runtime-and-presentation-model).
+[current runtime and presentation model](design/runtime-presentation.md#current-runtime-and-presentation-model).
 **`fn64-render-rt64` is the parity oracle.** Its nightly/dispatch CI gate
 executes 38 of 39 corpus cases on Lavapipe and faults inside
 Lavapipe's JIT-compiled rasterizer on the last one, so no Lavapipe parity

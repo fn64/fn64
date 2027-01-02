@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import runpy
 import shlex
@@ -207,6 +208,104 @@ def referenced_by(path: str, crate_dirs: dict[str, str]) -> set[str]:
     return found
 
 
+CROSS_PKG_INCLUDE_RE = re.compile(
+    r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include(?:_str|_bytes)?!\s*\(\s*"([^"]+)"\s*\)',
+    re.MULTILINE,
+)
+
+
+def _owner_crate(path: str, crate_dirs: dict[str, str]) -> str | None:
+    for directory, name in crate_dirs.items():
+        if path.startswith(directory + "/"):
+            return name
+    return None
+
+
+def cross_package_source_consumers(
+    crate_dirs: dict[str, str],
+    root: Path = ROOT,
+) -> dict[str, set[str]]:
+    """Map every workspace source file to the set of OTHER workspace crates that pull it in
+    via `#[path = "..."]`, `include!("...")`, `include_str!("...")`, or `include_bytes!("...")`
+    (transitively across file-to-file includes).
+
+    Raises RuntimeError if git fails so callers fail closed to `full` mode.
+    """
+    existing_dirs = [d + "/" for d in sorted(crate_dirs) if (root / d).is_dir()]
+    if not existing_dirs:
+        return {}
+    probe = subprocess.run(
+        [
+            "git",
+            "grep",
+            "-l",
+            "-E",
+            r"#\[[[:space:]]*path[[:space:]]*=|include(_str|_bytes)?![[:space:]]*\(",
+            "--",
+            *existing_dirs,
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode not in (0, 1):
+        raise RuntimeError(f"git grep failed ({probe.returncode}): {probe.stderr.strip()}")
+    candidates = {p for p in probe.stdout.splitlines() if p.endswith(".rs")}
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", *existing_dirs],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if untracked.returncode != 0:
+        raise RuntimeError(f"git ls-files failed ({untracked.returncode}): {untracked.stderr.strip()}")
+    candidates.update(p for p in untracked.stdout.splitlines() if p.endswith(".rs"))
+
+    included_by: dict[str, set[str]] = {}
+    for src_rel in sorted(candidates):
+        if _owner_crate(src_rel, crate_dirs) is None:
+            continue
+        src_path = root / src_rel
+        if not src_path.is_file():
+            continue
+        # Strip pure `//` comment lines so commented examples never create edges,
+        # while preserving multi-line `#[path = ...]` / `include!(...)` calls.
+        cleaned = "\n".join(
+            "" if line.lstrip().startswith("//") else line
+            for line in src_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+        src_dir = posixpath.dirname(src_rel)
+        for match in CROSS_PKG_INCLUDE_RE.finditer(cleaned):
+            rel = match.group(1) or match.group(2)
+            if not rel:
+                continue
+            target_rel = posixpath.normpath(posixpath.join(src_dir, rel))
+            if target_rel.startswith("..") or target_rel == ".":
+                continue
+            if _owner_crate(target_rel, crate_dirs) is None:
+                continue
+            included_by.setdefault(target_rel, set()).add(src_rel)
+
+    consumers: dict[str, set[str]] = {}
+    for target_rel in included_by:
+        target_owner = _owner_crate(target_rel, crate_dirs)
+        seen_files: set[str] = set()
+        stack = list(included_by[target_rel])
+        crates: set[str] = set()
+        while stack:
+            inc_file = stack.pop()
+            if inc_file in seen_files:
+                continue
+            seen_files.add(inc_file)
+            inc_owner = _owner_crate(inc_file, crate_dirs)
+            if inc_owner and inc_owner != target_owner:
+                crates.add(inc_owner)
+            stack.extend(included_by.get(inc_file, ()))
+        if crates:
+            consumers[target_rel] = crates
+    return consumers
+
+
 def full_only_test_crates(lanes: dict) -> set[str]:
     """Crates tested by a lane that an affected-scope gate skips."""
     out: set[str] = set()
@@ -222,7 +321,8 @@ def full_only_test_crates(lanes: dict) -> set[str]:
 
 def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: dict[str, set[str]],
               refs=referenced_by, full_only: frozenset[str] | set[str] = frozenset(),
-              build_deps: dict[str, set[str]] | None = None) -> dict:
+              build_deps: dict[str, set[str]] | None = None,
+              source_consumers: dict[str, set[str]] | None = None) -> dict:
     try:
         if is_non_rust_diff(files, rules, crate_dirs, refs):
             return {
@@ -236,6 +336,11 @@ def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: d
             }
     except RuntimeError as err:
         return {"mode": "full", "reason": f"reference scan failed (fail-closed): {err}", "crates": [], "changed": len(files)}
+    if source_consumers is None:
+        try:
+            source_consumers = cross_package_source_consumers(crate_dirs)
+        except RuntimeError as err:
+            return {"mode": "full", "reason": f"cross-package source scan failed (fail-closed): {err}", "crates": [], "changed": len(files)}
     seeds: set[str] = set()
     for path in files:
         kind, detail = classify(path, rules, crate_dirs)
@@ -243,6 +348,7 @@ def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: d
             return {"mode": "full", "reason": detail, "crates": [], "changed": len(files)}
         if kind == "crate":
             seeds.add(detail)
+            seeds.update(source_consumers.get(path, ()))
         elif kind == "inert" and not path.endswith(".md"):
             try:
                 seeds.update(refs(path, crate_dirs))
@@ -274,9 +380,14 @@ def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
     crate_dirs, deps = workspace_graph(meta)
     paths = changed_files(base, head)
+    try:
+        consumers = cross_package_source_consumers(crate_dirs)
+    except RuntimeError as err:
+        return {"mode": "full", "reason": f"cross-package source scan failed (fail-closed): {err}", "crates": [], "changed": len(paths)}
     result = make_plan(paths, json.loads(RULES.read_text()), crate_dirs, deps,
                        full_only=full_only_test_crates(json.loads(LANES.read_text())),
-                       build_deps=workspace_graph(meta, include_dev=False)[1])
+                       build_deps=workspace_graph(meta, include_dev=False)[1],
+                       source_consumers=consumers)
     result["flagship"] = runpy.run_path(str(ROOT / "scripts/land-train.py"))["flagship_paths"](paths)
     result["base"] = base
     return result
@@ -511,7 +622,54 @@ def self_test() -> int:
         assert out is None or "--workspace" not in out, f"affected mode left --workspace in: {out}"
         assert rewrite(command, {"mode": "full", "crates": []}, family) == command
     assert any(rewrite(c, real_plan, f) is None for f, c in commands), "no real command was narrowed away"
-    print("self-test ok")
+
+    # Cross-package #[path = "..."] / include!("...") regression sweep:
+    # Scan every tracked .rs file across the real workspace and verify 0 omitted consumers!
+    meta = json.loads(subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout)
+    real_dirs, real_deps = workspace_graph(meta)
+    real_build_deps = workspace_graph(meta, include_dev=False)[1]
+    real_consumers = cross_package_source_consumers(real_dirs)
+    tracked_rs = [p for p in git("ls-files", "*.rs").splitlines() if p]
+    cross_pkg_sites: list[tuple[str, str, str, str]] = []
+    rs_include_re = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include!\s*\(\s*"([^"]+)"\s*\)', re.MULTILINE)
+    for src_rel in tracked_rs:
+        src_owner = _owner_crate(src_rel, real_dirs)
+        if not src_owner:
+            continue
+        cleaned = "\n".join(
+            "" if line.lstrip().startswith("//") else line
+            for line in (ROOT / src_rel).read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+        src_dir = posixpath.dirname(src_rel)
+        for m in rs_include_re.finditer(cleaned):
+            rel = m.group(1) or m.group(2)
+            tgt_rel = posixpath.normpath(posixpath.join(src_dir, rel))
+            if tgt_rel.startswith(".."):
+                continue
+            tgt_owner = _owner_crate(tgt_rel, real_dirs)
+            if tgt_owner and tgt_owner != src_owner:
+                cross_pkg_sites.append((src_rel, src_owner, tgt_rel, tgt_owner))
+    assert len(cross_pkg_sites) >= 23, f"expected >= 23 cross-package sites, found {len(cross_pkg_sites)}"
+    omitted = []
+    for src_rel, src_owner, tgt_rel, tgt_owner in cross_pkg_sites:
+        pl_site = make_plan(
+            [tgt_rel], rules, real_dirs, real_deps,
+            full_only=real_lanes, build_deps=real_build_deps, source_consumers=real_consumers,
+        )
+        if pl_site["mode"] != "full":
+            if tgt_owner not in pl_site["crates"] or src_owner not in pl_site["crates"]:
+                omitted.append((src_rel, src_owner, tgt_rel, tgt_owner, pl_site["crates"]))
+    assert not omitted, f"omitted cross-package consumers: {omitted}"
+    # Verify synthetic cross-package consumer seeding works cleanly too.
+    synth_cross = make_plan(
+        ["crates/d/src/shared.rs"], rules, dirs, deps,
+        lambda path, _dirs: set(), source_consumers={"crates/d/src/shared.rs": {"b"}},
+    )
+    assert synth_cross["seeds"] == ["b", "d"] and synth_cross["crates"] == ["b", "c", "d"], synth_cross
+    print(f"self-test ok ({len(cross_pkg_sites)} cross-package source sites, 0 omitted)")
     return 0
 
 

@@ -23,6 +23,7 @@ import contextlib
 import ctypes
 import dataclasses
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -36,11 +37,26 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+
+def _load_app_play_metrics():
+    path = Path(__file__).with_name("app_play_metrics.py")
+    spec = importlib.util.spec_from_file_location("fn64_app_play_metrics", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+APM = _load_app_play_metrics()
+
 SCENES_SCHEMA_V1 = "fn64.app-play-scenes.v1"
 FLAGSHIP_PANEL_SCHEMA_V1 = "fn64.flagship.v1"
 BASELINE_SCHEMA_V1 = "fn64.app-play-baseline.v1"
 REPORT_SCHEMA_V1 = "fn64.app-play-report.v1"
 SUMMARY_SCHEMA_V1 = "fn64.app-play-check-summary.v1"
+METRICS_SCHEMA_V1 = APM.METRICS_SCHEMA
 
 SCALE_TO_FLAG = {
     1: "1x",
@@ -49,12 +65,7 @@ SCALE_TO_FLAG = {
     8: "8x",
 }
 
-NATIVE_EXECUTION_LANES = (
-    "native-resident",
-    "native-overlays",
-    "linked-rs",
-    "linked-c",
-)
+NATIVE_EXECUTION_LANES = APM.NATIVE_EXECUTION_LANES
 
 SAFE_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEX_RE = re.compile(r"^[0-9a-f]+$")
@@ -220,7 +231,11 @@ class Thresholds:
     max_emulation_slowdown_pct: float = 5.0
     max_emulation_cpu_slowdown_pct: float = 5.0
     emulation_abs_floor_ms: float = 0.15
+    max_emulation_p95_ms: float | None = None
+    min_worst_second_fps: float | None = None
     max_worst_fps_drop: float = 2.0
+    min_submission_coverage: float = 0.90
+    max_submission_coverage_drop: float = 0.05
     max_audio_active_underrun_delta: int = 0
     max_audio_active_underrun_abs: int = 0
     max_hd_share_drop: float = 0.02
@@ -230,6 +245,25 @@ class Thresholds:
     max_non_idle_native_share_drop: float = 0.01
     max_disturbed_wall_ms: float = 150.0
     max_load_ratio: float = 0.75
+
+    def to_metric_thresholds(self) -> Any:
+        return APM.MetricThresholds(
+            max_emulation_slowdown_pct=self.max_emulation_slowdown_pct,
+            max_emulation_cpu_slowdown_pct=self.max_emulation_cpu_slowdown_pct,
+            emulation_abs_floor_ms=self.emulation_abs_floor_ms,
+            max_emulation_p95_ms=self.max_emulation_p95_ms,
+            min_worst_second_fps=self.min_worst_second_fps,
+            max_worst_fps_drop=self.max_worst_fps_drop,
+            min_submission_coverage=self.min_submission_coverage,
+            max_submission_coverage_drop=self.max_submission_coverage_drop,
+            max_hd_share_drop=self.max_hd_share_drop,
+            max_ws_share_drop=self.max_ws_share_drop,
+            max_hd_sd_switch_increase=self.max_hd_sd_switch_increase,
+            max_native_share_drop=self.max_native_share_drop,
+            max_non_idle_native_share_drop=self.max_non_idle_native_share_drop,
+            max_audio_active_underrun_abs=self.max_audio_active_underrun_abs,
+            max_audio_active_underrun_delta=self.max_audio_active_underrun_delta,
+        )
 
     def with_overrides(self, overrides: Mapping[str, Any] | None) -> "Thresholds":
         if not overrides:
@@ -263,6 +297,7 @@ class SceneSpec:
     expected_script_sha256: str | None = None
     allow_audio_disabled: bool = False
     allow_missing_hd_pins: bool = False
+    target_hz: int | None = None
     extra_args: tuple[str, ...] = ()
     thresholds: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
@@ -562,6 +597,14 @@ def load_scenes(
         if expected_script_sha is not None and not _is_hex(expected_script_sha, 64):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `expected_script_sha256`")
 
+        target_hz_raw = item.get("target_hz")
+        if target_hz_raw is not None:
+            target_hz: int | None = APM.resolve_target_hz({"target_hz": target_hz_raw})
+        elif "tv_standard" in item and item["tv_standard"] is not None:
+            target_hz = APM.resolve_target_hz({"tv_standard": item["tv_standard"]})
+        else:
+            target_hz = None
+
         extra_args_raw = item.get("extra_args", [])
         if not isinstance(extra_args_raw, list) or any(not isinstance(a, str) for a in extra_args_raw):
             raise ValueError(f"{path}: scene {scene_id!r} `extra_args` must be a list of strings")
@@ -596,6 +639,7 @@ def load_scenes(
                 expected_script_sha256=expected_script_sha,
                 allow_audio_disabled=bool(item.get("allow_audio_disabled", False)),
                 allow_missing_hd_pins=bool(item.get("allow_missing_hd_pins", False)),
+                target_hz=target_hz,
                 extra_args=tuple(extra_args_raw),
                 thresholds=dict(thresholds_raw),
             )
@@ -1109,19 +1153,28 @@ def compare_against_baseline(
     actual: Mapping[str, Any],
     baseline: Mapping[str, Any] | None,
     thresholds: Thresholds,
+    *,
+    target_hz: int | None = None,
 ) -> list[str]:
-    """Compare one valid play report against its baseline (or absolute audio gates)."""
+    """Compare one valid play report against absolute product gates and optional baseline."""
     failures: list[str] = []
+    metric_thresholds = thresholds.to_metric_thresholds()
+    try:
+        actual_metrics = APM.compute_metrics(actual, target_hz=target_hz, thresholds=metric_thresholds)
+    except (ValueError, KeyError, TypeError) as exc:
+        return [f"invalid report metrics: {exc}"]
 
-    actual_active_audio = int(actual["audio_active_underrun_slots"])
+    abs_findings = APM.evaluate_absolute_gates(actual_metrics, metric_thresholds)
     if baseline is None:
-        if actual_active_audio > thresholds.max_audio_active_underrun_abs:
-            failures.append(
-                f"audio_active_underrun_slots={actual_active_audio} exceeded absolute ceiling "
-                f"{thresholds.max_audio_active_underrun_abs} "
-                f"(audio_underrun_slots={actual['audio_underrun_slots']}, "
-                f"audio_idle_silence_ms={actual['audio_idle_silence_ms']})"
-            )
+        for finding in abs_findings:
+            if finding.kind == "active_audio_underrun":
+                failures.append(
+                    f"{finding.message} "
+                    f"(audio_underrun_slots={actual['audio_underrun_slots']}, "
+                    f"audio_idle_silence_ms={actual['audio_idle_silence_ms']})"
+                )
+            else:
+                failures.append(finding.message)
         return failures
 
     # 0. Strict baseline identity, play-window, and measurement-configuration binding (R2-1, R2-3).
@@ -1178,124 +1231,40 @@ def compare_against_baseline(
                 f"baseline has {host!r}"
             )
 
-    # 1a. Emulation-thread wall-time regression check (`p50`, `p95`, `mean`).
-    actual_emu = actual["emulation_ms"]
-    base_emu = baseline["emulation_ms"]
-    for stat in ("p50", "p95", "mean"):
-        a_val = float(actual_emu[stat])
-        b_val = float(base_emu[stat])
-        if not math.isfinite(b_val) or b_val < 0.0:
-            failures.append(f"malformed baseline emulation_ms.{stat}={b_val!r}")
-            continue
-        if b_val == 0.0:
-            if a_val > thresholds.emulation_abs_floor_ms:
-                failures.append(
-                    f"emulation_ms.{stat} regressed: {a_val:.3f}ms vs baseline 0.000ms"
-                )
-            continue
-        limit = b_val * (1.0 + thresholds.max_emulation_slowdown_pct / 100.0)
-        delta = a_val - b_val
-        if a_val > limit and delta > thresholds.emulation_abs_floor_ms:
-            pct = (delta / b_val) * 100.0
-            failures.append(
-                f"emulation_ms.{stat} regressed: {a_val:.3f}ms vs baseline {b_val:.3f}ms "
-                f"(+{pct:.1f}%, limit +{thresholds.max_emulation_slowdown_pct:.1f}%)"
-            )
-
-    # 1b. Emulation-thread CPU-time regression check (`p50`, `p95`, `mean`) (B3).
-    base_cpu = baseline.get("emulation_cpu_ms")
-    actual_cpu = actual.get("emulation_cpu_ms")
-    if base_cpu is None:
+    if baseline.get("emulation_cpu_ms") is None:
         failures.append("baseline missing emulation_cpu_ms (regenerate baseline)")
-    elif actual_cpu is None:
+    elif actual.get("emulation_cpu_ms") is None:
         failures.append("actual report missing emulation_cpu_ms")
-    else:
-        for stat in ("p50", "p95", "mean"):
-            a_val = float(actual_cpu[stat])
-            b_val = float(base_cpu[stat])
-            if not math.isfinite(b_val) or b_val < 0.0:
-                failures.append(f"malformed baseline emulation_cpu_ms.{stat}={b_val!r}")
-                continue
-            if b_val == 0.0:
-                if a_val > thresholds.emulation_abs_floor_ms:
-                    failures.append(
-                        f"emulation_cpu_ms.{stat} regressed: {a_val:.3f}ms vs baseline 0.000ms"
-                    )
-                continue
-            limit = b_val * (1.0 + thresholds.max_emulation_cpu_slowdown_pct / 100.0)
-            delta = a_val - b_val
-            if a_val > limit and delta > thresholds.emulation_abs_floor_ms:
-                pct = (delta / b_val) * 100.0
+
+    # Enforce absolute product gates alongside baseline comparison (avoid duplicating active audio).
+    for finding in abs_findings:
+        if finding.kind != "active_audio_underrun":
+            failures.append(finding.message)
+
+    try:
+        base_metrics = APM.compute_metrics(baseline, target_hz=target_hz, thresholds=metric_thresholds)
+    except (ValueError, KeyError, TypeError) as exc:
+        failures.append(f"malformed baseline metrics: {exc}")
+        base_metrics = None
+
+    if base_metrics is not None:
+        rel_findings = APM.evaluate_relative_gates(
+            actual_metrics,
+            base_metrics,
+            metric_thresholds,
+            check_mean=True,
+        )
+        for finding in rel_findings:
+            if finding.kind == "active_audio_underrun":
                 failures.append(
-                    f"emulation_cpu_ms.{stat} regressed: {a_val:.3f}ms vs baseline {b_val:.3f}ms "
-                    f"(+{pct:.1f}%, limit +{thresholds.max_emulation_cpu_slowdown_pct:.1f}%)"
+                    f"{finding.message} "
+                    f"(total_underrun_slots={actual['audio_underrun_slots']}, "
+                    f"audio_idle_silence_ms={actual['audio_idle_silence_ms']})"
                 )
+            else:
+                failures.append(finding.message)
 
-    # 2. Worst-second FPS regression check.
-    a_fps = float(actual["wall_ms"]["worst_second_fps"])
-    b_fps = float(baseline["wall_ms"]["worst_second_fps"])
-    if b_fps > 0.0 and a_fps < b_fps - thresholds.max_worst_fps_drop:
-        failures.append(
-            f"wall_ms.worst_second_fps regressed: {a_fps:.2f} vs baseline {b_fps:.2f} "
-            f"(drop {b_fps - a_fps:.2f} > {thresholds.max_worst_fps_drop:.2f})"
-        )
-
-    # 3. Active audio underruns (idle AI silence gaps are explicitly excluded).
-    base_active_audio = int(baseline.get("audio_active_underrun_slots", 0))
-    if actual_active_audio > base_active_audio + thresholds.max_audio_active_underrun_delta:
-        failures.append(
-            f"audio_active_underrun_slots regressed: {actual_active_audio} vs baseline "
-            f"{base_active_audio} (allowed +{thresholds.max_audio_active_underrun_delta}; "
-            f"total_underrun_slots={actual['audio_underrun_slots']}, "
-            f"audio_idle_silence_ms={actual['audio_idle_silence_ms']})"
-        )
-
-    # 4. HD share & HD<->SD switch stability.
-    a_fields = max(1, int(actual["fields_run"]))
-    b_fields = max(1, int(baseline["fields_run"]))
-    a_hd_share = int(actual["hd_fields"]) / a_fields
-    b_hd_share = int(baseline["hd_fields"]) / b_fields
-    if a_hd_share < b_hd_share - thresholds.max_hd_share_drop:
-        failures.append(
-            f"hd_share dropped: {a_hd_share:.4f} ({actual['hd_fields']}/{a_fields}) "
-            f"vs baseline {b_hd_share:.4f} ({baseline['hd_fields']}/{b_fields}, "
-            f"max drop {thresholds.max_hd_share_drop:.4f})"
-        )
-    a_switches = int(actual["hd_sd_switches"])
-    b_switches = int(baseline["hd_sd_switches"])
-    if a_switches > b_switches + thresholds.max_hd_sd_switch_increase:
-        failures.append(
-            f"hd_sd_switches increased: {a_switches} vs baseline {b_switches} "
-            f"(allowed +{thresholds.max_hd_sd_switch_increase})"
-        )
-
-    # 5. Widescreen share stability.
-    a_ws_share = int(actual["ws_fields"]) / a_fields
-    b_ws_share = int(baseline["ws_fields"]) / b_fields
-    if a_ws_share < b_ws_share - thresholds.max_ws_share_drop:
-        failures.append(
-            f"ws_share dropped: {a_ws_share:.4f} ({actual['ws_fields']}/{a_fields}) "
-            f"vs baseline {b_ws_share:.4f} ({baseline['ws_fields']}/{b_fields}, "
-            f"max drop {thresholds.max_ws_share_drop:.4f})"
-        )
-
-    # 6. Native instruction share stability (windowed play_native_share & full-run non_idle).
-    a_play_native = float(actual["play_native_share"])
-    b_play_native = float(baseline["play_native_share"])
-    if a_play_native < b_play_native - thresholds.max_native_share_drop:
-        failures.append(
-            f"play_native_share dropped: {a_play_native:.4f} vs baseline {b_play_native:.4f} "
-            f"(max drop {thresholds.max_native_share_drop:.4f})"
-        )
-    a_non_idle_native = float(actual["non_idle_native_share"])
-    b_non_idle_native = float(baseline["non_idle_native_share"])
-    if a_non_idle_native < b_non_idle_native - thresholds.max_non_idle_native_share_drop:
-        failures.append(
-            f"non_idle_native_share dropped: {a_non_idle_native:.4f} vs baseline "
-            f"{b_non_idle_native:.4f} (max drop {thresholds.max_non_idle_native_share_drop:.4f})"
-        )
-
-    # 7. Deterministic 1x native and 4x/HD picture hashes at pinned fields (B6).
+    # Deterministic 1x native and 4x/HD picture hashes at pinned fields (B6).
     base_pins = baseline.get("pin_hashes") or {}
     actual_pins = actual.get("pin_hashes") or {}
     for field_key, expected_hash in sorted(base_pins.items()):
@@ -1321,12 +1290,21 @@ def compare_against_baseline(
     return failures
 
 
-def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
+def extract_baseline_entry(
+    report: Mapping[str, Any],
+    *,
+    target_hz: int | None = None,
+) -> dict[str, Any]:
+    metrics = APM.compute_metrics(report, target_hz=target_hz)
     return {
+        "metrics_schema": metrics["metrics_schema"],
+        "metrics_version": metrics["metrics_version"],
+        "target_hz": metrics["target_hz"],
         "platform": report["platform"],
         "gpu_backend": report["gpu_backend"],
         "engine_mode": report["engine_mode"],
         "execution_lane": report["execution_lane"],
+        "effective_cpu_lane": metrics["effective_cpu_lane"],
         "rom_sha256": report["rom_sha256"],
         "play_script_sha256": report["play_script_sha256"],
         "scale": report["scale"],
@@ -1339,6 +1317,7 @@ def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
         "fields_run": report["fields_run"],
         "unique_presents": report["unique_presents"],
         "submitted_presents": report["submitted_presents"],
+        "submission_coverage": metrics["submission_coverage"],
         "emulation_ms": report["emulation_ms"],
         "emulation_cpu_ms": report["emulation_cpu_ms"],
         "wall_ms": report["wall_ms"],
@@ -1348,11 +1327,16 @@ def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
         "play_native_share": report["play_native_share"],
         "non_idle_native_share": report["non_idle_native_share"],
         "hd_fields": report["hd_fields"],
+        "hd_per_field": metrics["hd_per_field"],
+        "hd_per_submission": metrics["hd_per_submission"],
         "hd_sd_switches": report["hd_sd_switches"],
         "ws_fields": report["ws_fields"],
+        "ws_per_field": metrics["ws_per_field"],
+        "ws_per_submission": metrics["ws_per_submission"],
         "audio_active_underrun_slots": report["audio_active_underrun_slots"],
         "audio_underrun_slots": report["audio_underrun_slots"],
         "audio_idle_silence_ms": report["audio_idle_silence_ms"],
+        "product_verdict": metrics["product_verdict"],
         "pin_hashes": report["pin_hashes"],
         "hd_pin_hashes": report["hd_pin_hashes"],
     }
@@ -1453,7 +1437,14 @@ def verify_receipt(
             if baseline_data is not None and base_entry is None:
                 scene_failures.append(f"scene {scene.scene_id!r} absent from baseline")
             elif not scene_failures:
-                scene_failures.extend(compare_against_baseline(rep, base_entry, scene_thresholds))
+                scene_failures.extend(
+                    compare_against_baseline(
+                        rep,
+                        base_entry,
+                        scene_thresholds,
+                        target_hz=scene.target_hz,
+                    )
+                )
             for msg in scene_failures:
                 failures.append(f"{scene.scene_id}: {msg}")
 
@@ -1599,7 +1590,12 @@ def run_suite(
                         )
                     elif not scene_failures:
                         scene_failures.extend(
-                            compare_against_baseline(report_obj, base_entry, scene_thresholds)
+                            compare_against_baseline(
+                                report_obj,
+                                base_entry,
+                                scene_thresholds,
+                                target_hz=scene.target_hz,
+                            )
                         )
 
             for f in scene_failures:
@@ -2530,6 +2526,217 @@ def run_self_test() -> int:
             )
             print(f"[self-test] PASS (caught {name}): {summary['failures'][0]}")
 
+        # 3. Truthful launch scoreboard matrix (FN64-623):
+        #    All 6 synthetic variants + 50 Hz PAL + bursty-gap + absolute <=16.67ms verdict + CPU lane identity.
+        scoreboard_cases: list[tuple[str, dict[str, Any], bool, tuple[str, ...]]] = [
+            (
+                "scoreboard_300_field_control",
+                make_report(),
+                True,
+                (),
+            ),
+            (
+                "scoreboard_slow_wall_29_9_fps",
+                make_report(
+                    wall_ms={"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9}
+                ),
+                False,
+                ("below 60Hz regional target", "wall_ms.worst_second_fps regressed"),
+            ),
+            (
+                "scoreboard_sparse_75_of_300_submits",
+                make_report(
+                    submitted_presents=75,
+                    unique_presents=75,
+                    hd_fields=73,
+                    ws_fields=73,
+                ),
+                False,
+                ("submission_coverage below floor", "submission_coverage dropped", "hd_share dropped", "ws_share dropped"),
+            ),
+            (
+                "scoreboard_combined_slow_and_sparse",
+                make_report(
+                    submitted_presents=75,
+                    unique_presents=75,
+                    hd_fields=73,
+                    ws_fields=73,
+                    wall_ms={"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9},
+                ),
+                False,
+                (
+                    "submission_coverage below floor",
+                    "below 60Hz regional target",
+                    "hd_share dropped",
+                    "ws_share dropped",
+                ),
+            ),
+            (
+                "scoreboard_zero_submits",
+                make_report(
+                    submitted_presents=0,
+                    unique_presents=0,
+                    hd_fields=0,
+                    ws_fields=0,
+                ),
+                False,
+                ("submitted_presents=0",),
+            ),
+            (
+                "scoreboard_2x_emu",
+                make_report(
+                    emulation_ms={"p50": 8.0, "p95": 11.0, "max": 14.0, "mean": 8.4},
+                    emulation_cpu_ms={"p50": 7.0, "p95": 9.6, "max": 12.0, "mean": 7.2},
+                ),
+                False,
+                ("emulation_ms.p50 regressed", "emulation_ms.p95 regressed", "emulation_cpu_ms.p50 regressed"),
+            ),
+            (
+                "scoreboard_bursty_cadence_gap",
+                make_report(
+                    wall_ms={"p50": 16.67, "p95": 17.4, "max": 120.0, "worst_second_fps": 48.0}
+                ),
+                False,
+                ("below 60Hz regional target", "wall_ms.worst_second_fps regressed"),
+            ),
+            (
+                "scoreboard_bursty_present_drop",
+                make_report(
+                    submitted_presents=260,
+                    unique_presents=180,
+                    hd_fields=254,
+                    ws_fields=254,
+                ),
+                False,
+                ("submission_coverage below floor", "hd_share dropped", "ws_share dropped"),
+            ),
+            (
+                "scoreboard_absolute_16_67ms_budget_breach",
+                make_report(
+                    emulation_ms={"p50": 15.2, "p95": 17.4, "max": 19.0, "mean": 15.8},
+                    emulation_cpu_ms={"p50": 14.0, "p95": 16.9, "max": 18.2, "mean": 14.6},
+                ),
+                False,
+                ("exceeded 60Hz field budget", "16.67ms"),
+            ),
+        ]
+        for name, payload, expect_pass, expected_substrings in scoreboard_cases:
+            total_cases += 1
+            mock_payload_file.write_text(json.dumps(payload), encoding="utf-8")
+            ok, summary = run_suite(
+                app_cmd,
+                scenes,
+                thresholds,
+                baseline_data=baseline,
+                require_clean=True,
+                expected_engine_sha=expected_sha,
+                host_sampler=quiet_sampler,
+            )
+            assert ok is expect_pass, (
+                f"scoreboard case {name}: expected pass={expect_pass}, got ok={ok}, failures={summary['failures']}"
+            )
+            joined = " ; ".join(summary["failures"])
+            for needle in expected_substrings:
+                assert needle in joined, f"scoreboard case {name}: missing {needle!r} in {joined!r}"
+
+            # Also verify absolute product verdict without baseline (must block writing broken baselines!).
+            if name in (
+                "scoreboard_slow_wall_29_9_fps",
+                "scoreboard_sparse_75_of_300_submits",
+                "scoreboard_combined_slow_and_sparse",
+                "scoreboard_zero_submits",
+                "scoreboard_bursty_cadence_gap",
+                "scoreboard_absolute_16_67ms_budget_breach",
+            ):
+                abs_ok, abs_summary = run_suite(
+                    app_cmd,
+                    scenes,
+                    thresholds,
+                    baseline_data=None,
+                    require_clean=True,
+                    expected_engine_sha=expected_sha,
+                    host_sampler=quiet_sampler,
+                )
+                assert not abs_ok, f"scoreboard case {name} must also fail without a baseline!"
+                assert APM.compute_metrics(payload)["product_verdict"] == "fail"
+            elif expect_pass:
+                m = APM.compute_metrics(payload)
+                assert m["product_verdict"] == "pass"
+                assert m["emulation_within_16_67ms"] is True
+                assert m["effective_cpu_lane"] == "native"
+                assert m["hd_per_field"] == round(292 / 300, 6)
+                assert m["hd_per_submission"] == round(292 / 300, 6)
+                assert m["submission_coverage"] == 1.0
+
+        # 50 Hz PAL regional cadence check: 49.8 fps PASS, 45.0 fps FAIL.
+        pal_scenes = [dataclasses.replace(scenes[0], target_hz=50)]
+        pal_clean = make_report(
+            wall_ms={"p50": 20.0, "p95": 20.4, "max": 22.0, "worst_second_fps": 49.8},
+            emulation_ms={"p50": 4.2, "p95": 6.0, "max": 7.5, "mean": 4.5},
+        )
+        mock_payload_file.write_text(json.dumps(pal_clean), encoding="utf-8")
+        pal_ok, pal_summary = run_suite(
+            app_cmd,
+            pal_scenes,
+            thresholds,
+            baseline_data=None,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert pal_ok, f"50Hz PAL clean run should pass at 49.8 fps: {pal_summary['failures']}"
+        pal_baseline = {
+            "schema": BASELINE_SCHEMA_V1,
+            "platform": "macos",
+            "gpu_backend": "metal",
+            "engine_sha": expected_sha,
+            "scenes": {pal_scenes[0].scene_id: extract_baseline_entry(pal_clean, target_hz=50)},
+        }
+        pal_slow = make_report(
+            wall_ms={"p50": 22.2, "p95": 23.0, "max": 25.0, "worst_second_fps": 45.0},
+            emulation_ms={"p50": 4.2, "p95": 6.0, "max": 7.5, "mean": 4.5},
+        )
+        mock_payload_file.write_text(json.dumps(pal_slow), encoding="utf-8")
+        pal_slow_ok, pal_slow_summary = run_suite(
+            app_cmd,
+            pal_scenes,
+            thresholds,
+            baseline_data=pal_baseline,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert not pal_slow_ok and any("below 50Hz regional target" in f for f in pal_slow_summary["failures"]), (
+            f"50Hz PAL slow run should fail regional target: {pal_slow_summary['failures']}"
+        )
+
+        # Effective CPU lane identity: dynamic never mislabeled as native, native with 0 native ins rejected.
+        dyn_report = make_report(
+            engine_mode="dynamic",
+            execution_lane="dynamic",
+            native_instructions=0,
+            play_native_instructions=0,
+            dynamic_instructions=950_000,
+            play_native_share=0.0,
+            non_idle_native_share=0.0,
+        )
+        dyn_metrics = APM.compute_metrics(dyn_report)
+        assert dyn_metrics["effective_cpu_lane"] == "dynamic" and dyn_metrics["cpu_lane_consistent"] is True
+        mislabeled = make_report(
+            engine_mode="native",
+            execution_lane="native-overlays",
+            native_instructions=0,
+            play_native_instructions=0,
+            dynamic_instructions=950_000,
+            play_native_share=0.0,
+            non_idle_native_share=0.0,
+        )
+        mislabeled_metrics = APM.compute_metrics(mislabeled)
+        assert mislabeled_metrics["effective_cpu_lane"] != "native"
+        assert mislabeled_metrics["cpu_lane_consistent"] is False
+        assert mislabeled_metrics["product_verdict"] == "fail"
+        print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity)")
+
     print(
         f"[check-app-play] self-test passed (clean + idle-silence + flagship-panel + "
         f"safe-scene-id + receipt-verify + {total_cases} planted regressions/bypasses caught loudly)"
@@ -2755,17 +2962,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     for entry in summary["scenes"]:
         rep = entry.get("report")
         if rep:
+            metrics = APM.compute_metrics(rep)
             emu = rep["emulation_ms"]
             cpu = rep.get("emulation_cpu_ms") or {}
             wall = rep["wall_ms"]
             print(
                 f"[{entry['status'].upper()}] {entry['id']}: "
-                f"mode={rep['engine_mode']} backend={rep['gpu_backend']} "
+                f"lane={metrics['effective_cpu_lane']} ({rep['execution_lane']}) "
+                f"backend={rep['gpu_backend']} "
                 f"emu_p50={emu['p50']:.2f}ms cpu_p50={cpu.get('p50', 0.0):.2f}ms "
-                f"emu_p95={emu['p95']:.2f}ms worst_fps={wall['worst_second_fps']:.2f} "
+                f"emu_p95={emu['p95']:.2f}ms (<= {metrics['field_budget_ms']:.2f}ms: {metrics['product_verdict']}) "
+                f"worst_fps={wall['worst_second_fps']:.2f}/{metrics['target_hz']}Hz "
+                f"submits={rep['submitted_presents']}/{rep['fields_run']} ({metrics['submission_coverage_pct']:.1f}%) "
                 f"native={rep['play_native_share']:.3f}/{rep['non_idle_native_share']:.3f} "
-                f"hd={rep['hd_fields']}/{rep['submitted_presents']} "
-                f"ws={rep['ws_fields']}/{rep['submitted_presents']} "
+                f"hd={metrics['hd_per_field_pct']:.1f}%/field ({metrics['hd_per_submission_pct']:.1f}%/sub) "
+                f"ws={metrics['ws_per_field_pct']:.1f}%/field ({metrics['ws_per_submission_pct']:.1f}%/sub) "
                 f"audio_active_underrun={rep['audio_active_underrun_slots']} "
                 f"visible={rep['window_visible_all_seconds']}"
             )

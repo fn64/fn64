@@ -41,6 +41,7 @@ A full-scope gate (--full, a full trigger, or a dead main-watch) runs every lane
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib.util
 import json
 import re
@@ -295,22 +296,124 @@ def load_affected():
     return mod
 
 
+ALLOWED_NEXTEST_PROFILES = frozenset({"default", "ci"})
+
+NextestSignature = collections.namedtuple(
+    "NextestSignature",
+    ["roots", "tree_flags", "build_flags", "target", "cargo_profile", "nextest_profile"],
+)
+
+
+def parse_nextest_signature(argv: list[str]) -> NextestSignature | None:
+    """Parse an unfiltered `cargo nextest run` invocation for exact equivalence checks.
+
+    Returns None (fail closed) on any filter expression, test/target selector,
+    partitioning flag, unknown nextest profile, or unrecognized option so only a
+    provably unfiltered run can discharge another package's tests.
+    """
+    if argv[:2] != ["nextest", "run"]:
+        return None
+    roots: set[str] = set()
+    tree_flags: list[str] = []
+    build_flags: list[str] = []
+    target: str | None = None
+    cargo_profile = "dev"
+    nextest_profile = "default"
+    rest = list(argv[2:])
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("--profile", "-P"):
+            if i + 1 >= len(rest):
+                return None
+            nextest_profile = rest[i + 1]
+            if nextest_profile not in ALLOWED_NEXTEST_PROFILES:
+                return None
+            i += 2
+        elif tok.startswith("--profile="):
+            nextest_profile = tok.split("=", 1)[1]
+            if nextest_profile not in ALLOWED_NEXTEST_PROFILES:
+                return None
+            i += 1
+        elif tok in ("-p", "--package"):
+            if i + 1 >= len(rest):
+                return None
+            pkg = rest[i + 1]
+            roots.add(pkg)
+            tree_flags.extend(["-p", pkg])
+            i += 2
+        elif tok.startswith("--package="):
+            pkg = tok.split("=", 1)[1]
+            if not pkg:
+                return None
+            roots.add(pkg)
+            tree_flags.extend(["-p", pkg])
+            i += 1
+        elif tok in ("--features", "-F"):
+            if i + 1 >= len(rest):
+                return None
+            tree_flags.extend(["--features", rest[i + 1]])
+            i += 2
+        elif tok.startswith("--features="):
+            tree_flags.extend(["--features", tok.split("=", 1)[1]])
+            i += 1
+        elif tok in ("--no-default-features", "--all-features"):
+            tree_flags.append(tok)
+            build_flags.append(tok)
+            i += 1
+        elif tok == "--target":
+            if i + 1 >= len(rest):
+                return None
+            target = rest[i + 1]
+            tree_flags.extend(["--target", target])
+            build_flags.extend(["--target", target])
+            i += 2
+        elif tok.startswith("--target="):
+            target = tok.split("=", 1)[1]
+            if not target:
+                return None
+            tree_flags.extend(["--target", target])
+            build_flags.extend(["--target", target])
+            i += 1
+        elif tok in ("--release", "-r"):
+            cargo_profile = "release"
+            build_flags.append("--release")
+            i += 1
+        elif tok == "--cargo-profile":
+            if i + 1 >= len(rest):
+                return None
+            cargo_profile = rest[i + 1]
+            build_flags.extend(["--cargo-profile", cargo_profile])
+            i += 2
+        elif tok.startswith("--cargo-profile="):
+            cargo_profile = tok.split("=", 1)[1]
+            if not cargo_profile:
+                return None
+            build_flags.extend(["--cargo-profile", cargo_profile])
+            i += 1
+        elif tok in ("--locked", "--offline", "--frozen"):
+            build_flags.append(tok)
+            i += 1
+        else:
+            return None
+    if not roots:
+        return None
+    return NextestSignature(
+        roots=frozenset(roots),
+        tree_flags=tuple(tree_flags),
+        build_flags=tuple(sorted(build_flags)),
+        target=target,
+        cargo_profile=cargo_profile,
+        nextest_profile=nextest_profile,
+    )
+
+
 def selection(argv: list[str]) -> tuple[set[str], list[str]]:
     """Only an unfiltered nextest run can discharge another package's tests."""
-    if argv[:2] != ["nextest", "run"]:
+    sig = parse_nextest_signature(argv)
+    if sig is None or sig.target is not None or sig.cargo_profile != "dev" or sig.build_flags:
         return set(), []
-    roots, flags = set(), []
-    rest = argv[2:]
-    if rest[:2] == ["--profile", "ci"]:
-        rest = rest[2:]
-    while rest:
-        if len(rest) < 2 or rest[0] not in ("-p", "--features"):
-            return set(), []
-        if rest[0] == "-p":
-            roots.add(rest[1])
-        flags.extend(rest[:2])
-        rest = rest[2:]
-    return roots, flags
+    return set(sig.roots), list(sig.tree_flags)
 
 
 def feature_sets(flags: list[str]) -> dict[str, dict[str, set[str]]]:
@@ -319,6 +422,86 @@ def feature_sets(flags: list[str]) -> dict[str, dict[str, set[str]]]:
         cwd=ROOT, text=True,
     )
     return root_features(tree)
+
+
+def listed_test_ids(argv: list[str], package: str) -> frozenset[tuple[str, str]]:
+    """Return the exact set of unfiltered `(binary_id, test_name)` IDs nextest will run for `package`."""
+    if argv[:2] != ["nextest", "run"]:
+        raise ValueError(f"not a nextest run invocation: {argv!r}")
+    out = subprocess.check_output(
+        ["cargo", "nextest", "list", "--message-format", "json", *argv[2:]],
+        cwd=ROOT, text=True,
+    )
+    data = json.loads(out)
+    suites = data.get("rust-suites")
+    if not isinstance(suites, dict):
+        raise ValueError("nextest list JSON missing `rust-suites`")
+    ids: set[tuple[str, str]] = set()
+    for binary_id, suite in suites.items():
+        if not isinstance(suite, dict) or suite.get("package-name") != package:
+            continue
+        cases = suite.get("testcases")
+        if not isinstance(cases, dict):
+            raise ValueError(f"nextest list suite {binary_id!r} missing `testcases`")
+        for test_name, meta in cases.items():
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("ignored", False):
+                continue
+            fmatch = meta.get("filter-match")
+            if isinstance(fmatch, dict) and fmatch.get("status") != "matches":
+                continue
+            ids.add((str(binary_id), str(test_name)))
+    return frozenset(ids)
+
+
+def equivalent_coverage(target_argv: list[str], completed: list[list[str]]) -> bool:
+    """True iff an already-completed unfiltered nextest run proved identical coverage
+    for every root package in `target_argv`: same target, Cargo profile, build flags,
+    resolved package+dependency feature graph, AND identical non-empty test IDs."""
+    target_sig = parse_nextest_signature(target_argv)
+    if target_sig is None:
+        return False
+    target_features: dict[str, dict[str, set[str]]] | None = None
+    target_ids_by_pkg: dict[str, frozenset[tuple[str, str]]] = {}
+
+    for cand_argv in completed:
+        cand_sig = parse_nextest_signature(cand_argv)
+        if cand_sig is None:
+            continue
+        if not target_sig.roots.issubset(cand_sig.roots):
+            continue
+        if (
+            cand_sig.target != target_sig.target
+            or cand_sig.cargo_profile != target_sig.cargo_profile
+            or cand_sig.build_flags != target_sig.build_flags
+        ):
+            continue
+        try:
+            if target_features is None:
+                target_features = feature_sets(list(target_sig.tree_flags))
+            cand_features = feature_sets(list(cand_sig.tree_flags))
+            if not all(
+                covers(target_features.get(pkg, {}), cand_features.get(pkg, {}))
+                for pkg in sorted(target_sig.roots)
+            ):
+                continue
+            all_ids_match = True
+            for pkg in sorted(target_sig.roots):
+                if pkg not in target_ids_by_pkg:
+                    target_ids_by_pkg[pkg] = listed_test_ids(target_argv, pkg)
+                expected_ids = target_ids_by_pkg[pkg]
+                if not expected_ids:
+                    all_ids_match = False
+                    break
+                if listed_test_ids(cand_argv, pkg) != expected_ids:
+                    all_ids_match = False
+                    break
+            if all_ids_match:
+                return True
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            continue
+    return False
 
 
 def root_features(tree: str) -> dict[str, dict[str, set[str]]]:
@@ -360,18 +543,11 @@ def covers(original: dict[str, set[str]], group: dict[str, set[str]]) -> bool:
 
 def finish_shell(completed: list[list[str]]) -> int:
     target = "fn64-shell"
-    args = ["-p", target]
-    for argv in completed:
-        roots, flags = selection(argv)
-        if target not in roots:
-            continue
-        try:
-            if covers(feature_sets(args).get(target, {}), feature_sets(flags).get(target, {})):
-                print("== standalone shell covered by successful unfiltered lane with identical features")
-                return 0
-        except (OSError, ValueError, subprocess.CalledProcessError):
-            break
-    cmd = ["cargo", "nextest", "run", *args]
+    target_argv = ["nextest", "run", "-p", target]
+    if equivalent_coverage(target_argv, completed):
+        print("== standalone shell covered by successful unfiltered lane with identical features, build flags, target, profile, and test IDs")
+        return 0
+    cmd = ["cargo", *target_argv]
     print("== no equivalent shell lane verified, running", *cmd, flush=True)
     start, cpu = time.monotonic(), children_cpu_s()
     code = subprocess.run(cmd, cwd=ROOT).returncode
@@ -399,15 +575,34 @@ def workspace_filter(data: dict) -> list[str]:
     return ["-E", "not (" + " | ".join(f"package(={name})" for name in sorted(covered)) + ")"]
 
 
+def _load_completed_file(path: str | None) -> list[list[str]]:
+    if not path:
+        return []
+    p = Path(path)
+    if not p.is_file():
+        return []
+    out: list[list[str]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, list) and all(isinstance(x, str) for x in item):
+            out.append(item)
+    return out
+
+
 def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out: str | None = None,
-              cover_shell: bool = False) -> int:
+              cover_shell: bool = False, completed_file: str | None = None) -> int:
     """Run the lanes on this host. With a scripts/pipeline-affected.py plan, only the commands
     whose crates the plan covers run; the others are listed as skipped."""
     pa = load_affected() if plan_path else None
     plan = json.loads(Path(plan_path).read_text()) if plan_path else None
     failed: list[str] = []
     skipped: list[str] = []
-    completed = []
+    completed = _load_completed_file(completed_file)
     ledger = shadow_ledger()
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     for lane in data["lanes"]:
@@ -443,6 +638,9 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out:
                         print(f"\n== skipped (no affected crate): {' '.join(cmd)}", flush=True)
                         continue
                     cmd = scoped
+                if not shadow and equivalent_coverage(cmd[1:], completed):
+                    print(f"\n== skipped (covered by earlier equivalent unfiltered run): {' '.join(cmd)}", flush=True)
+                    continue
                 print(f"\n== {' '.join(cmd)}", flush=True)
                 start, cpu0 = time.monotonic(), children_cpu_s()
                 code = subprocess.run(cmd, cwd=ROOT).returncode
@@ -878,6 +1076,7 @@ def main() -> int:
     loc = sub.add_parser("local")
     loc.add_argument("--fast", action="store_true")
     loc.add_argument("--cover-shell", action="store_true")
+    loc.add_argument("--completed-file", help="JSONL file of already-completed unfiltered nextest argv lists from earlier gate steps")
     ws = sub.add_parser("workspace")
     ws.add_argument("--shard", required=True)
     loc.add_argument("--plan", help="scripts/pipeline-affected.py plan file: run only the commands it covers")
@@ -898,7 +1097,7 @@ def main() -> int:
         return subprocess.run(["cargo", "nextest", "run", "--workspace", "--partition", f"hash:{ns.shard}",
                                *workspace_filter(data)], cwd=ROOT).returncode
     if ns.cmd == "local":
-        return run_local(data, ns.fast, ns.plan, ns.skipped_out, ns.cover_shell)
+        return run_local(data, ns.fast, ns.plan, ns.skipped_out, ns.cover_shell, ns.completed_file)
     if ns.cmd == "shadow-report":
         ledger = Path(ns.ledger) if ns.ledger else Path(subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, check=True,

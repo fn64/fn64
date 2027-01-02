@@ -60,6 +60,7 @@ def _load_check_app_play():
 
 
 CAP = _load_check_app_play()
+APM = CAP.APM
 
 
 def utc_now(override_iso: str | None = None) -> datetime:
@@ -157,6 +158,11 @@ class AlertThresholds:
     max_active_audio_underruns: int = 0
     max_emulation_regression_pct: float = 10.0
     emulation_abs_floor_ms: float = 0.15
+    max_emulation_p95_ms: float | None = None
+    min_worst_second_fps: float | None = None
+    max_worst_fps_drop: float = 2.0
+    min_submission_coverage: float = 0.90
+    max_submission_coverage_drop: float = 0.05
     max_age_hours: float = 36.0
 
     def __post_init__(self) -> None:
@@ -165,6 +171,19 @@ class AlertThresholds:
         _validate_nonneg_finite("max_ws_pct_drop", self.max_ws_pct_drop)
         _validate_nonneg_finite("max_emulation_regression_pct", self.max_emulation_regression_pct)
         _validate_nonneg_finite("emulation_abs_floor_ms", self.emulation_abs_floor_ms)
+        if self.max_emulation_p95_ms is not None:
+            _validate_positive_finite("max_emulation_p95_ms", self.max_emulation_p95_ms)
+        if self.min_worst_second_fps is not None:
+            _validate_positive_finite("min_worst_second_fps", self.min_worst_second_fps)
+        _validate_nonneg_finite("max_worst_fps_drop", self.max_worst_fps_drop)
+        if not _is_finite(self.min_submission_coverage) or not (0.0 <= float(self.min_submission_coverage) <= 1.0):
+            raise ValueError(
+                f"min_submission_coverage must be finite in [0, 1], got {self.min_submission_coverage!r}"
+            )
+        if not _is_finite(self.max_submission_coverage_drop) or not (0.0 <= float(self.max_submission_coverage_drop) <= 1.0):
+            raise ValueError(
+                f"max_submission_coverage_drop must be finite in [0, 1], got {self.max_submission_coverage_drop!r}"
+            )
         _validate_positive_finite("max_age_hours", self.max_age_hours)
         if not _is_strict_nonneg_int(self.max_hd_sd_switch_increase):
             raise ValueError(
@@ -174,6 +193,25 @@ class AlertThresholds:
             raise ValueError(
                 f"max_active_audio_underruns must be a non-negative int, got {self.max_active_audio_underruns!r}"
             )
+
+    def to_metric_thresholds(self) -> Any:
+        return APM.MetricThresholds(
+            max_emulation_slowdown_pct=self.max_emulation_regression_pct,
+            max_emulation_cpu_slowdown_pct=self.max_emulation_regression_pct,
+            emulation_abs_floor_ms=self.emulation_abs_floor_ms,
+            max_emulation_p95_ms=self.max_emulation_p95_ms,
+            min_worst_second_fps=self.min_worst_second_fps,
+            max_worst_fps_drop=self.max_worst_fps_drop,
+            min_submission_coverage=self.min_submission_coverage,
+            max_submission_coverage_drop=self.max_submission_coverage_drop,
+            max_hd_share_drop=min(1.0, self.max_hd_pct_drop / 100.0),
+            max_ws_share_drop=min(1.0, self.max_ws_pct_drop / 100.0),
+            max_hd_sd_switch_increase=self.max_hd_sd_switch_increase,
+            max_native_share_drop=self.max_native_share_drop,
+            max_non_idle_native_share_drop=self.max_native_share_drop,
+            max_audio_active_underrun_abs=self.max_active_audio_underruns,
+            max_audio_active_underrun_delta=0,
+        )
 
 
 def _alert_key(run_id: str, engine_sha: str | None, scene_id: str, kind: str) -> str:
@@ -209,24 +247,30 @@ def make_alert(
     }
 
 
-def extract_game_metrics(report: Mapping[str, Any]) -> dict[str, Any]:
-    submitted = int(report["submitted_presents"])
-    hd_fields = int(report["hd_fields"])
-    ws_fields = int(report["ws_fields"])
-    # Exclude blank screens by dividing HD/widescreen fields by presented fields.
-    hd_pct = round(100.0 * hd_fields / submitted, 2) if submitted > 0 else 0.0
-    ws_pct = round(100.0 * ws_fields / submitted, 2) if submitted > 0 else 0.0
-    emu = report["emulation_ms"]
-    cpu = report["emulation_cpu_ms"]
-    wall = report["wall_ms"]
+def extract_game_metrics(
+    report: Mapping[str, Any],
+    *,
+    target_hz: int | None = None,
+    thresholds: AlertThresholds | None = None,
+) -> dict[str, Any]:
+    metric_thresholds = (thresholds or AlertThresholds()).to_metric_thresholds()
+    shared = APM.compute_metrics(report, target_hz=target_hz, thresholds=metric_thresholds)
     return {
         "play_ok": True,
         "outcome": report["outcome"],
+        "metrics_schema": shared["metrics_schema"],
+        "metrics_version": shared["metrics_version"],
+        "target_hz": shared["target_hz"],
+        "field_budget_ms": shared["field_budget_ms"],
+        "min_worst_second_fps": shared["min_worst_second_fps"],
         "engine_sha": report["engine_sha"],
         "platform": report["platform"],
         "gpu_backend": report["gpu_backend"],
         "engine_mode": report["engine_mode"],
         "execution_lane": report["execution_lane"],
+        "effective_cpu_lane": shared["effective_cpu_lane"],
+        "cpu_lane_consistent": shared["cpu_lane_consistent"],
+        "cpu_lane_errors": shared["cpu_lane_errors"],
         "rom_sha256": report["rom_sha256"],
         "play_script_sha256": report["play_script_sha256"],
         "scale": int(report["scale"]),
@@ -237,31 +281,45 @@ def extract_game_metrics(report: Mapping[str, Any]) -> dict[str, Any]:
         "target_fields": int(report["target_fields"]),
         "play_start_field": int(report["play_start_field"]),
         "play_end_field": int(report["play_end_field"]),
-        "fields_run": int(report["fields_run"]),
-        "submitted_presents": submitted,
-        "unique_presents": int(report["unique_presents"]),
+        "fields_run": shared["fields_run"],
+        "submitted_presents": shared["submitted_presents"],
+        "unique_presents": shared["unique_presents"],
+        "submission_coverage": shared["submission_coverage"],
+        "submission_coverage_pct": shared["submission_coverage_pct"],
         "window_visible_all_seconds": bool(report["window_visible_all_seconds"]),
         "native_instructions": int(report["native_instructions"]),
         "play_native_instructions": int(report["play_native_instructions"]),
-        "play_native_share": round(float(report["play_native_share"]), 6),
-        "non_idle_native_share": round(float(report["non_idle_native_share"]), 6),
-        "hd_fields": hd_fields,
-        "hd_pct": hd_pct,
-        "hd_sd_switches": int(report["hd_sd_switches"]),
-        "ws_fields": ws_fields,
-        "ws_pct": ws_pct,
+        "play_native_share": shared["play_native_share"],
+        "non_idle_native_share": shared["non_idle_native_share"],
+        "hd_fields": shared["hd_fields"],
+        "hd_per_field": shared["hd_per_field"],
+        "hd_per_field_pct": shared["hd_per_field_pct"],
+        "hd_per_submission": shared["hd_per_submission"],
+        "hd_per_submission_pct": shared["hd_per_submission_pct"],
+        "hd_pct": shared["hd_pct"],
+        "hd_sd_switches": shared["hd_sd_switches"],
+        "ws_fields": shared["ws_fields"],
+        "ws_per_field": shared["ws_per_field"],
+        "ws_per_field_pct": shared["ws_per_field_pct"],
+        "ws_per_submission": shared["ws_per_submission"],
+        "ws_per_submission_pct": shared["ws_per_submission_pct"],
+        "ws_pct": shared["ws_pct"],
         "refusal_reasons": dict(sorted(report["refusal_reasons"].items())),
         "audio_enabled": bool(report["audio_enabled"]),
         "audio_callbacks": int(report["audio_callbacks"]),
-        "audio_active_underrun_slots": int(report["audio_active_underrun_slots"]),
+        "audio_active_underrun_slots": shared["audio_active_underrun_slots"],
         "audio_underrun_slots": int(report["audio_underrun_slots"]),
         "audio_idle_silence_ms": round(float(report["audio_idle_silence_ms"]), 3),
-        "emulation_ms_p50": round(float(emu["p50"]), 3),
-        "emulation_ms_p95": round(float(emu["p95"]), 3),
-        "emulation_cpu_ms_p50": round(float(cpu["p50"]), 3),
-        "emulation_cpu_ms_p95": round(float(cpu["p95"]), 3),
-        "wall_ms_p95": round(float(wall["p95"]), 3),
-        "wall_ms_worst_second_fps": round(float(wall["worst_second_fps"]), 2),
+        "emulation_ms_p50": shared["emulation_ms_p50"],
+        "emulation_ms_p95": shared["emulation_ms_p95"],
+        "emulation_cpu_ms_p50": shared["emulation_cpu_ms_p50"],
+        "emulation_cpu_ms_p95": shared["emulation_cpu_ms_p95"],
+        "wall_ms_p95": shared["wall_ms_p95"],
+        "wall_ms_worst_second_fps": shared["wall_ms_worst_second_fps"],
+        "emulation_within_16_67ms": shared["emulation_within_16_67ms"],
+        "emulation_within_field_budget": shared["emulation_within_field_budget"],
+        "product_verdict": shared["product_verdict"],
+        "product_verdict_reasons": shared["product_verdict_reasons"],
         "pin_hashes": dict(sorted(report["pin_hashes"].items())),
         "hd_pin_hashes": dict(sorted(report["hd_pin_hashes"].items())),
         "validation_errors": [],
@@ -308,6 +366,30 @@ def _validate_baseline_game(sid: Any, entry: Any) -> None:
         val = entry.get(pct_key)
         if not _is_finite(val) or not (0.0 <= float(val) <= 100.0):
             raise ValueError(f"baseline[{sid!r}].{pct_key} must be a finite number in [0, 100] (got {val!r})")
+    if "submitted_presents" in entry:
+        if not _is_strict_nonneg_int(entry["submitted_presents"]) or entry["submitted_presents"] > entry["fields_run"]:
+            raise ValueError(
+                f"baseline[{sid!r}].submitted_presents invalid (got {entry['submitted_presents']!r})"
+            )
+    for unit_key in (
+        "submission_coverage",
+        "hd_per_field",
+        "hd_per_submission",
+        "ws_per_field",
+        "ws_per_submission",
+    ):
+        if unit_key in entry:
+            val = entry[unit_key]
+            if not _is_finite(val) or not (0.0 <= float(val) <= 1.0):
+                raise ValueError(
+                    f"baseline[{sid!r}].{unit_key} must be a finite number in [0, 1] (got {val!r})"
+                )
+    if "wall_ms_worst_second_fps" in entry:
+        val = entry["wall_ms_worst_second_fps"]
+        if not _is_finite(val) or float(val) < 0.0:
+            raise ValueError(
+                f"baseline[{sid!r}].wall_ms_worst_second_fps must be finite >= 0 (got {val!r})"
+            )
     for ms_key in ("emulation_ms_p50", "emulation_ms_p95", "emulation_cpu_ms_p50", "emulation_cpu_ms_p95"):
         val = entry.get(ms_key)
         if not _is_finite(val) or float(val) < 0.0:
@@ -493,6 +575,16 @@ def _compare_game_metrics(
                 "exact match",
             )
             return alerts
+    if "target_hz" in base and actual.get("target_hz") != base.get("target_hz"):
+        add(
+            "baseline_mismatch",
+            "critical",
+            f"{scene_id}: baseline mismatch on target_hz (got {actual.get('target_hz')!r}, baseline {base.get('target_hz')!r})",
+            actual.get("target_hz"),
+            base.get("target_hz"),
+            "exact match",
+        )
+        return alerts
 
     # 1. Deterministic 1x and 4x pin hashes.
     base_pins = base.get("pin_hashes") or {}
@@ -523,46 +615,7 @@ def _compare_game_metrics(
             )
             break
 
-    # 2. Native share drops.
-    for share_key in ("play_native_share", "non_idle_native_share"):
-        a_val = float(actual[share_key])
-        b_val = float(base[share_key])
-        if a_val + thresholds.max_native_share_drop < b_val:
-            add(
-                "native_share_drop",
-                "high",
-                f"{scene_id}: {share_key} dropped {b_val:.4f} -> {a_val:.4f} "
-                f"(drop {b_val - a_val:.4f} > {thresholds.max_native_share_drop:.4f})",
-                a_val,
-                b_val,
-                round(b_val - thresholds.max_native_share_drop, 6),
-            )
-            break
-
-    # 3. HD % drop, HD/SD switch increase, new refusal reasons.
-    a_hd = float(actual["hd_pct"])
-    b_hd = float(base["hd_pct"])
-    if a_hd + thresholds.max_hd_pct_drop < b_hd:
-        add(
-            "hd_pct_drop",
-            "high",
-            f"{scene_id}: HD % dropped {b_hd:.2f}% -> {a_hd:.2f}% "
-            f"(drop {b_hd - a_hd:.2f}pp > {thresholds.max_hd_pct_drop:.2f}pp)",
-            a_hd,
-            b_hd,
-            round(b_hd - thresholds.max_hd_pct_drop, 2),
-        )
-    a_sw = int(actual["hd_sd_switches"])
-    b_sw = int(base["hd_sd_switches"])
-    if a_sw > b_sw + thresholds.max_hd_sd_switch_increase:
-        add(
-            "hd_sd_switches_increase",
-            "high",
-            f"{scene_id}: hd_sd_switches increased {b_sw} -> {a_sw}",
-            a_sw,
-            b_sw,
-            b_sw + thresholds.max_hd_sd_switch_increase,
-        )
+    # 2. New 4x refusal reasons.
     base_refusals = set((base.get("refusal_reasons") or {}).keys())
     actual_refusals = set((actual.get("refusal_reasons") or {}).keys())
     new_refusals = sorted(actual_refusals - base_refusals)
@@ -576,73 +629,65 @@ def _compare_game_metrics(
             "no new refusal reasons",
         )
 
-    # 4. Widescreen % drop.
-    a_ws = float(actual["ws_pct"])
-    b_ws = float(base["ws_pct"])
-    if a_ws + thresholds.max_ws_pct_drop < b_ws:
-        add(
-            "ws_pct_drop",
-            "high",
-            f"{scene_id}: Widescreen % dropped {b_ws:.2f}% -> {a_ws:.2f}% "
-            f"(drop {b_ws - a_ws:.2f}pp > {thresholds.max_ws_pct_drop:.2f}pp)",
-            a_ws,
-            b_ws,
-            round(b_ws - thresholds.max_ws_pct_drop, 2),
-        )
+    # 3. Shared metric comparisons (both HD/WS denominators, submission coverage,
+    # worst-second cadence, effective CPU lane, native share, active audio, and emu ms).
+    metric_thresholds = thresholds.to_metric_thresholds()
+    target_hz = actual.get("target_hz")
+    try:
+        base_metrics = APM.compute_metrics(base, target_hz=target_hz, thresholds=metric_thresholds)
+    except (ValueError, KeyError, TypeError) as exc:
+        add("corrupt_report", "critical", f"{scene_id}: malformed baseline metrics: {exc}", None, None, None)
+        return alerts
 
-    # 5. Active audio underruns (already also checked unconditionally for > ceiling).
-    a_audio = int(actual["audio_active_underrun_slots"])
-    b_audio = int(base.get("audio_active_underrun_slots", 0))
-    if a_audio > max(thresholds.max_active_audio_underruns, b_audio):
-        add(
-            "active_audio_underrun",
-            "high",
-            f"{scene_id}: active audio underruns {a_audio} > allowed {max(thresholds.max_active_audio_underruns, b_audio)}",
-            a_audio,
-            b_audio,
-            max(thresholds.max_active_audio_underruns, b_audio),
-        )
-
-    # 6. Emulation ms/field p50/p95 (wall & CPU) regressions.
-    for metric_key, alert_kind in (
-        ("emulation_ms_p50", "emulation_ms_p50_regression"),
-        ("emulation_ms_p95", "emulation_ms_p95_regression"),
-        ("emulation_cpu_ms_p50", "emulation_cpu_ms_p50_regression"),
-        ("emulation_cpu_ms_p95", "emulation_cpu_ms_p95_regression"),
-    ):
-        a_ms = float(actual[metric_key])
-        b_ms = float(base[metric_key])
-        if not (_is_finite(a_ms) and _is_finite(b_ms)) or b_ms < 0:
+    rel_findings = APM.evaluate_relative_gates(
+        actual,
+        base_metrics,
+        metric_thresholds,
+        check_mean=False,
+    )
+    emitted_native = False
+    for finding in rel_findings:
+        kind = finding.kind
+        if kind in ("native_share_drop", "non_idle_native_share_drop"):
+            if emitted_native:
+                continue
+            emitted_native = True
+            kind = "native_share_drop"
+        if kind == "active_audio_underrun":
+            a_audio = int(actual["audio_active_underrun_slots"])
+            b_audio = int(base.get("audio_active_underrun_slots", 0))
+            allowed = max(thresholds.max_active_audio_underruns, b_audio)
+            if a_audio <= allowed:
+                continue
             add(
-                "corrupt_report",
-                "critical",
-                f"{scene_id}: non-finite timing value for {metric_key}",
-                a_ms,
-                b_ms,
-                "finite >= 0",
+                "active_audio_underrun",
+                "high",
+                f"{scene_id}: active audio underruns {a_audio} > allowed {allowed}",
+                a_audio,
+                b_audio,
+                allowed,
             )
             continue
-        limit = b_ms * (1.0 + thresholds.max_emulation_regression_pct / 100.0)
-        delta = a_ms - b_ms
-        if (b_ms == 0.0 and a_ms > thresholds.emulation_abs_floor_ms) or (
-            b_ms > 0.0 and a_ms > limit and delta > thresholds.emulation_abs_floor_ms
-        ):
-            pct = (delta / b_ms * 100.0) if b_ms > 0 else 100.0
-            add(
-                alert_kind,
-                "high",
-                f"{scene_id}: {metric_key} regressed {b_ms:.3f}ms -> {a_ms:.3f}ms "
-                f"(+{pct:.1f}%, limit +{thresholds.max_emulation_regression_pct:.1f}%)",
-                a_ms,
-                b_ms,
-                round(limit, 3),
-            )
+        add(
+            kind,
+            finding.severity,
+            f"{scene_id}: {finding.message}",
+            finding.measured,
+            finding.baseline,
+            finding.limit,
+        )
 
     return alerts
 
 
 def _classify_failure_kind(msg: str) -> str:
     low = msg.lower()
+    if "submitted_presents=0" in low or "zero submitted presents" in low or "submission_coverage" in low:
+        return "submission_coverage_low"
+    if "worst_second_fps" in low:
+        return "worst_second_fps_below_target"
+    if "cpu lane mismatch" in low or "inconsistent execution_lane" in low:
+        return "cpu_lane_mismatch"
     if "audio_active_underrun" in low:
         return "active_audio_underrun"
     if "audio_enabled" in low or "audio_callbacks" in low or "audio_observation_drops" in low or "unobserved audio" in low:
@@ -1005,30 +1050,36 @@ def evaluate_panel(
                 push_alert(sid, _classify_failure_kind(msg), "critical", f"{sid}: {msg}")
             continue
 
-        metrics = extract_game_metrics(rep)
+        metrics = extract_game_metrics(rep, target_hz=scene.target_hz, thresholds=thresholds)
+        counted_valid = not scene_load_errors
         if scene_load_errors:
             metrics["play_ok"] = False
             metrics["validation_errors"] = list(scene_load_errors)
         else:
             present_valid += 1
-        # Unconditional active audio underrun gate (even without baseline).
-        active_underruns = int(metrics["audio_active_underrun_slots"])
-        if active_underruns > thresholds.max_active_audio_underruns:
-            if not scene_load_errors:
+
+        # Unconditional absolute product gates (even without baseline):
+        # submission coverage, regional worst-second cadence, <= 16.67ms/20ms budget,
+        # effective CPU lane consistency, and active audio underrun ceiling.
+        abs_findings = APM.evaluate_absolute_gates(metrics, thresholds.to_metric_thresholds())
+        if abs_findings:
+            if counted_valid:
                 present_valid -= 1
+                counted_valid = False
             metrics["play_ok"] = False
             metrics["validation_errors"] = list(metrics["validation_errors"]) + [
-                f"audio_active_underrun_slots={active_underruns} > {thresholds.max_active_audio_underruns}"
+                f.message for f in abs_findings
             ]
-            push_alert(
-                sid,
-                "active_audio_underrun",
-                "high",
-                f"{sid}: active audio underruns {active_underruns} > allowed {thresholds.max_active_audio_underruns}",
-                active_underruns,
-                0,
-                thresholds.max_active_audio_underruns,
-            )
+            for finding in abs_findings:
+                push_alert(
+                    sid,
+                    finding.kind,
+                    finding.severity,
+                    f"{sid}: {finding.message}",
+                    finding.measured,
+                    finding.baseline,
+                    finding.limit,
+                )
         games_record[sid] = metrics
 
     # Compare against baseline (unless bootstrapping/updating baseline).
@@ -1453,19 +1504,29 @@ def format_summary_markdown(result: Mapping[str, Any]) -> str:
     if games:
         lines.extend([
             "",
-            "| Scene | Play | Native % | HD % | Wide % | Active Audio Underruns | Emu p50 / p95 (ms) |",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "| Scene | Play | Lane | Submits % | HD/field (HD/sub) | Wide/field (Wide/sub) | Worst FPS | Active Audio Underruns | Emu p50 / p95 (ms) | Budget Verdict |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
         ])
         for sid, g in sorted(games.items()):
             if "emulation_ms_p50" not in g:
-                lines.append(f"| `{sid}` | FAIL ({g.get('outcome', 'invalid')}) | - | - | - | - | - |")
+                lines.append(f"| `{sid}` | FAIL ({g.get('outcome', 'invalid')}) | - | - | - | - | - | - | - | FAIL |")
             else:
                 play = "PASS" if g.get("play_ok") else "FAIL"
+                lane = str(g.get("effective_cpu_lane") or g.get("engine_mode") or "unknown")
+                sub_pct = float(g.get("submission_coverage_pct", 100.0))
+                hd_pf = float(g.get("hd_per_field_pct", g["hd_pct"]))
+                hd_ps = float(g.get("hd_per_submission_pct", g["hd_pct"]))
+                ws_pf = float(g.get("ws_per_field_pct", g["ws_pct"]))
+                ws_ps = float(g.get("ws_per_submission_pct", g["ws_pct"]))
+                wfps = float(g.get("wall_ms_worst_second_fps", 0.0))
+                budget_ms = float(g.get("field_budget_ms", APM.PRODUCT_BUDGET_60HZ_MS))
+                verdict = str(g.get("product_verdict", "pass")).upper()
                 lines.append(
-                    f"| `{sid}` | {play} | {100.0 * float(g['play_native_share']):.1f}% | "
-                    f"{float(g['hd_pct']):.1f}% | {float(g['ws_pct']):.1f}% | "
-                    f"{int(g['audio_active_underrun_slots'])} | "
-                    f"{float(g['emulation_ms_p50']):.2f} / {float(g['emulation_ms_p95']):.2f} |"
+                    f"| `{sid}` | {play} | `{lane}` | {sub_pct:.1f}% | "
+                    f"{hd_pf:.1f}% ({hd_ps:.1f}%) | {ws_pf:.1f}% ({ws_ps:.1f}%) | "
+                    f"{wfps:.2f} | {int(g['audio_active_underrun_slots'])} | "
+                    f"{float(g['emulation_ms_p50']):.2f} / {float(g['emulation_ms_p95']):.2f} | "
+                    f"{verdict} (<={budget_ms:.2f}ms) |"
                 )
     if result.get("alerts"):
         lines.extend(["", "#### Alerts", ""])

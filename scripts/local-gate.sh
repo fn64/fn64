@@ -154,13 +154,15 @@ fi
 gate_started=$(date +%s)
 gate_passed=0
 light_pid="" light_log="" light_rc="" light_steps=0
-affected_plan="" skipped_lanes_file="" flagship_receipt=""
+affected_plan="" skipped_lanes_file="" completed_nextest_file="" flagship_receipt=""
+cover_shell=0
 gate_report() {
   local rc=$? verdict=pass
   set +e
   [[ -n "$flagship_receipt" ]] && rm -f "$flagship_receipt"
   [[ -n "$affected_plan" ]] && rm -f "$affected_plan"
   [[ -n "$skipped_lanes_file" ]] && rm -f "$skipped_lanes_file"
+  [[ -n "$completed_nextest_file" ]] && rm -f "$completed_nextest_file"
   trap '' PIPE
   # The light stream ends its own process group, what its steps started included; the gate
   # only asks, by file, and never signals it by pid (kill -0 is a probe). The stream exits
@@ -280,6 +282,7 @@ if [[ -n "$light_listing" ]]; then
 fi
 
 count=0
+completed_nextest_file="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-completed.XXXXXX")"
 # Fast working-tree hygiene check (conflict markers / trailing whitespace in uncommitted edits).
 # Separate lines so `set -e` enforces both checks independently.
 if [[ $fast -eq 0 ]]; then
@@ -304,8 +307,20 @@ while IFS=$'\t' read -r family ci_cmd; do
     printf '\n== skipped (outside gate scope): %s\n' "$ci_cmd"
     continue
   fi
+  # Workspace feature unification differs from standalone fn64-shell, while shell-ui's
+  # portable lane runs fn64-shell in a group. Defer standalone fn64-shell until
+  # ci-feature-lanes.py --cover-shell proves identical features, build flags, target,
+  # profile, and unfiltered test IDs — or executes the standalone fallback.
+  if [[ $fast -eq 0 && $non_rust_mode -eq 0 && "$cmd" == "cargo nextest run -p fn64-shell" ]]; then
+    cover_shell=1
+    printf '\n== deferred standalone shell to feature-lanes --cover-shell: %s\n' "$cmd"
+    continue
+  fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
+  if [[ "$cmd" == "cargo nextest run "* ]]; then
+    python3 -c 'import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])[1:]))' "$cmd" >> "$completed_nextest_file"
+  fi
   count=$((count + 1))
   light_poll
 done <<< "$listing"
@@ -341,7 +356,8 @@ if [[ $non_rust_mode -eq 1 ]]; then
   : > "$skipped_lanes_file"
   printf '\n== skipped feature lanes (non-rust gate scope)\n'
 else
-  lane_args=(local --plan "$affected_plan" --skipped-out "$skipped_lanes_file")
+  lane_args=(local --plan "$affected_plan" --skipped-out "$skipped_lanes_file" --completed-file "$completed_nextest_file")
+  [[ $cover_shell -eq 1 ]] && lane_args+=(--cover-shell)
   [[ $fast -eq 1 ]] && lane_args+=(--fast)
   refresh_jobs
   printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"

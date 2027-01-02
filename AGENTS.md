@@ -7,15 +7,22 @@ including you. This file is short on purpose. Read it all.
 
 ## Read order
 
+Start with the map, then open only the subsystem doc for the area you touch:
+
 1. `README.md` — what this is and why.
-2. `docs/ROADMAP.md` and `docs/RELEASE-GATE.md` — open work, release
-   criteria, and the evidence behind current compatibility claims.
-3. `docs/DESIGN.md` — architecture, threading model, A/B migration plan.
-4. `crates/fn64-abi` and `crates/fn64-abi/tests/c_smoke.rs` — the extern
-   surface recompiled code links against, proven by a live C caller. Read the
-   code, not prose about it.
-5. The docs referenced by whatever you're touching. Docs here are load-bearing:
-   if you change behavior, update its doc in the same commit.
+2. `docs/DESIGN.md` — compact architectural map (crate graph, thread/memory
+   boundaries, A/B migration overview, and index to modular subsystem docs under
+   `docs/design/`).
+3. `docs/ROADMAP.md` — open work and current priorities.
+4. **On demand (read only for the subsystem/task you touch):**
+   - The matching `docs/design/*.md` file linked from `docs/DESIGN.md`.
+   - `docs/RELEASE-GATE.md` — when checking release criteria, compatibility
+     claims, or running release gates.
+   - `crates/fn64-abi` and `crates/fn64-abi/tests/c_smoke.rs` — when touching
+     ABI, runtime, or recompiled-game boundaries (read the code, not prose
+     about it).
+   - Any other doc referenced by whatever you're touching. Docs here are
+     load-bearing: if you change behavior, update its doc in the same commit.
 
 Do not hunt for `ABI-SURFACE.md` — it is historical clean-room provenance from
 the legacy aki-recomp checkout; before questioning its citations, read

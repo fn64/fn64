@@ -524,7 +524,7 @@ that path.
 ## 3. CP0 Count at game entry
 
 - **Decision (#959):** `crates/fn64-session/src/boot_clock.rs` applies the estimate in
-  [IPL3 elapsed Count](DESIGN.md#ipl3-elapsed-count) for the five observed
+  [IPL3 elapsed Count](design/toolchain-and-lanes.md#ipl3-elapsed-count) for the five observed
   builds. Keep zero for unmeasured builds and honor explicit diagnostic
   overrides. Every replayed build resets Count before RDRAM setup, so
   pre-IPL3 elapsed time contributes zero even though its duration is unknown.

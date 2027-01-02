@@ -999,11 +999,210 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertEqual(rc_ch, 1)
         self.assertIn("corrupt_report", {a["kind"] for a in res_ch["alerts"]})
 
+    def test_truthful_scoreboard_six_variants_pal_and_bursty_gap(self):
+        """FN64-623: Prove all 6 synthetic variants + 50Hz PAL + bursty-gap + absolute <=16.67ms
+        product verdict + effective CPU lane identity pass/fail accurately in nightly-20-card.py."""
+        self.bootstrap_baseline()
+
+        # 1. 300-field control -> PASS with both denominators, submission_coverage=1.0, native lane, <=16.67ms.
+        rc_ctrl, res_ctrl = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(),
+            expected_count=self.PANEL_SIZE,
+            expected_engine_sha=self.engine_sha,
+            run_id="scoreboard-control",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_ctrl, 0, res_ctrl["alerts"])
+        g1 = res_ctrl["games"]["panel_game_01"]
+        self.assertEqual(g1["metrics_schema"], N20.APM.METRICS_SCHEMA)
+        self.assertEqual(g1["hd_per_field"], round(292 / 300, 6))
+        self.assertEqual(g1["hd_per_submission"], round(292 / 300, 6))
+        self.assertEqual(g1["submission_coverage"], 1.0)
+        self.assertEqual(g1["effective_cpu_lane"], "native")
+        self.assertTrue(g1["emulation_within_16_67ms"])
+        self.assertEqual(g1["product_verdict"], "pass")
+
+        # 2-6. Failing synthetic variants + bursty-gap + absolute <=16.67ms budget breach.
+        failing_cases = [
+            (
+                "slow_wall_29_9_fps",
+                {"wall_ms": {"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9}},
+                {"worst_second_fps_below_target", "worst_second_fps_drop"},
+            ),
+            (
+                "sparse_75_of_300_submits",
+                {"submitted_presents": 75, "unique_presents": 75, "hd_fields": 73, "ws_fields": 73},
+                {"submission_coverage_low", "submission_coverage_drop", "hd_pct_drop", "ws_pct_drop"},
+            ),
+            (
+                "combined_slow_and_sparse",
+                {
+                    "submitted_presents": 75,
+                    "unique_presents": 75,
+                    "hd_fields": 73,
+                    "ws_fields": 73,
+                    "wall_ms": {"p50": 33.4, "p95": 34.5, "max": 36.0, "worst_second_fps": 29.9},
+                },
+                {
+                    "submission_coverage_low",
+                    "submission_coverage_drop",
+                    "worst_second_fps_below_target",
+                    "worst_second_fps_drop",
+                    "hd_pct_drop",
+                    "ws_pct_drop",
+                },
+            ),
+            (
+                "zero_submits",
+                {"submitted_presents": 0, "unique_presents": 0, "hd_fields": 0, "ws_fields": 0},
+                {"submission_coverage_low"},
+            ),
+            (
+                "2x_emu",
+                {
+                    "emulation_ms": {"p50": 8.0, "p95": 11.0, "max": 14.0, "mean": 8.4},
+                    "emulation_cpu_ms": {"p50": 7.0, "p95": 9.6, "max": 12.0, "mean": 7.2},
+                },
+                {
+                    "emulation_ms_p50_regression",
+                    "emulation_ms_p95_regression",
+                    "emulation_cpu_ms_p50_regression",
+                    "emulation_cpu_ms_p95_regression",
+                },
+            ),
+            (
+                "bursty_cadence_gap",
+                {"wall_ms": {"p50": 16.67, "p95": 17.4, "max": 120.0, "worst_second_fps": 48.0}},
+                {"worst_second_fps_below_target", "worst_second_fps_drop"},
+            ),
+            (
+                "bursty_present_drop",
+                {"submitted_presents": 260, "unique_presents": 180, "hd_fields": 254, "ws_fields": 254},
+                {"submission_coverage_low", "submission_coverage_drop", "hd_pct_drop", "ws_pct_drop"},
+            ),
+            (
+                "absolute_16_67ms_budget_breach",
+                {
+                    "emulation_ms": {"p50": 15.2, "p95": 17.4, "max": 19.0, "mean": 15.8},
+                    "emulation_cpu_ms": {"p50": 14.0, "p95": 16.9, "max": 18.2, "mean": 14.6},
+                },
+                {"emulation_budget_exceeded", "emulation_cpu_budget_exceeded"},
+            ),
+        ]
+        for label, mutation, expected_kinds in failing_cases:
+            with self.subTest(variant=label):
+                summary = self.write_summary(overrides_by_scene={"panel_game_07": mutation})
+                rc, res = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=self.baseline_path,
+                    thresholds=self.thresholds,
+                    summary_path=summary,
+                    expected_count=self.PANEL_SIZE,
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"scoreboard-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc, 1, f"{label} unexpectedly passed")
+                got_kinds = {a["kind"] for a in res["alerts"] if a["scene_id"] == "panel_game_07"}
+                self.assertTrue(
+                    expected_kinds.issubset(got_kinds),
+                    f"{label}: expected {expected_kinds} subset of {got_kinds}, alerts={res['alerts']}",
+                )
+                if label == "sparse_75_of_300_submits":
+                    g7 = res["games"]["panel_game_07"]
+                    self.assertEqual(g7["hd_per_field_pct"], round(100.0 * 73 / 300, 2))
+                    self.assertEqual(g7["hd_per_submission_pct"], round(100.0 * 73 / 75, 2))
+                    self.assertEqual(g7["submission_coverage"], 0.25)
+                    self.assertEqual(g7["product_verdict"], "fail")
+                # Absolute failures must also block `--write-baseline` on a fresh state dir!
+                if label != "2x_emu":
+                    wb_state = self.root / f"wb-block-{label}"
+                    rc_wb, _ = N20.evaluate_panel(
+                        scenes=self.scenes,
+                        state_dir=wb_state,
+                        baseline_path=wb_state / "baseline.json",
+                        thresholds=self.thresholds,
+                        summary_path=summary,
+                        expected_count=self.PANEL_SIZE,
+                        expected_engine_sha=self.engine_sha,
+                        write_baseline_mode=True,
+                        run_id=f"wb-block-{label}",
+                        now_dt=self.now,
+                    )
+                    self.assertEqual(rc_wb, 1, f"{label} must block baseline write")
+                    self.assertFalse((wb_state / "baseline.json").exists())
+
+        # 50 Hz PAL panel case: 49.8 fps PASS, 45.0 fps FAIL.
+        pal_entries = [dict(e, target_hz=50) for e in self.scene_entries[:2]]
+        pal_manifest = self.root / "panel-pal.json"
+        pal_manifest.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": pal_entries}),
+            encoding="utf-8",
+        )
+        pal_scenes = CAP.load_scenes(pal_manifest)
+        pal_state = self.root / "pal-state"
+        pal_overrides = {
+            e["id"]: {
+                "wall_ms": {"p50": 20.0, "p95": 20.4, "max": 22.0, "worst_second_fps": 49.8},
+                "emulation_ms": {"p50": 4.2, "p95": 6.0, "max": 7.5, "mean": 4.5},
+            }
+            for e in pal_entries
+        }
+        pal_sum_ok = self.write_summary(
+            overrides_by_scene=pal_overrides,
+            omit={e["id"] for e in self.scene_entries[2:]},
+        )
+        rc_pal_base, res_pal_base = N20.evaluate_panel(
+            scenes=pal_scenes,
+            state_dir=pal_state,
+            baseline_path=pal_state / "baseline.json",
+            thresholds=self.thresholds,
+            summary_path=pal_sum_ok,
+            expected_count=2,
+            expected_engine_sha=self.engine_sha,
+            write_baseline_mode=True,
+            run_id="pal-baseline",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_pal_base, 0, res_pal_base["alerts"])
+        self.assertEqual(res_pal_base["games"]["panel_game_01"]["target_hz"], 50)
+        self.assertEqual(res_pal_base["games"]["panel_game_01"]["product_verdict"], "pass")
+
+        pal_slow_overrides = dict(pal_overrides)
+        pal_slow_overrides["panel_game_02"] = {
+            "wall_ms": {"p50": 22.2, "p95": 23.0, "max": 25.0, "worst_second_fps": 45.0},
+            "emulation_ms": {"p50": 4.2, "p95": 6.0, "max": 7.5, "mean": 4.5},
+        }
+        pal_sum_slow = self.write_summary(
+            overrides_by_scene=pal_slow_overrides,
+            omit={e["id"] for e in self.scene_entries[2:]},
+        )
+        rc_pal_slow, res_pal_slow = N20.evaluate_panel(
+            scenes=pal_scenes,
+            state_dir=pal_state,
+            baseline_path=pal_state / "baseline.json",
+            thresholds=self.thresholds,
+            summary_path=pal_sum_slow,
+            expected_count=2,
+            expected_engine_sha=self.engine_sha,
+            run_id="pal-slow",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_pal_slow, 1)
+        pal_kinds = {a["kind"] for a in res_pal_slow["alerts"] if a["scene_id"] == "panel_game_02"}
+        self.assertIn("worst_second_fps_below_target", pal_kinds)
+        self.assertIn("worst_second_fps_drop", pal_kinds)
+
     def test_no_private_literals(self):
         forbidden = re.compile(
             "/" + "Users/" + "|" + "C:\\\\" + "Users\\\\" + r"|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b"
         )
-        for path in (SCRIPT, Path(__file__)):
+        for path in (SCRIPT, Path(__file__), Path(__file__).with_name("app_play_metrics.py")):
             self.assertIsNone(forbidden.search(path.read_text(encoding="utf-8")), str(path))
 
 

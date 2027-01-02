@@ -53,29 +53,174 @@ pa_mod = load_module("pipeline_affected_mod", PIPELINE_AFFECTED)
 class ShellCoverageTests(unittest.TestCase):
     standalone = {"fn64-shell": {"fn64-shell": {"runtime-rom"}, "cpu": {"default"}}}
     group = ["nextest", "run", "--profile", "ci", "-p", "fn64-shell", "-p", "fn64-session"]
+    shell_ids = frozenset({("fn64-shell::fn64-shell", "test_boot"), ("fn64-shell::fn64-shell", "test_play")})
 
     def test_matching_successful_group(self):
         extended = {**self.standalone, "fn64-session": {"fn64-session": {"default"}}}
         with mock.patch.object(lanes_mod, "feature_sets", side_effect=[self.standalone, extended]), \
+                mock.patch.object(lanes_mod, "listed_test_ids", return_value=self.shell_ids), \
                 mock.patch.object(subprocess, "run") as run:
             self.assertEqual(lanes_mod.finish_shell([self.group]), 0)
             run.assert_not_called()
 
     def test_missing_or_different_coverage_runs_standalone_and_propagates_failure(self):
         changed = {"fn64-shell": {**self.standalone["fn64-shell"], "cpu": {"default,dev-interpreter"}}}
-        for completed, graphs in (
-            ([], []),
-            ([self.group + ["-E", "test(one)"]], []),
-            ([self.group + ["--partition", "hash:1/2"]], []),
-            ([self.group], [self.standalone, changed]),
-            ([self.group], [OSError()]),
+        for completed, graphs, test_ids in (
+            ([], [], []),
+            ([self.group + ["-E", "test(one)"]], [], []),
+            ([self.group + ["--partition", "hash:1/2"]], [], []),
+            ([self.group + ["--test", "integration"]], [], []),
+            ([self.group + ["--release"]], [], []),
+            ([self.group + ["--cargo-profile", "release"]], [], []),
+            ([self.group + ["--target", "x86_64-unknown-linux-gnu"]], [], []),
+            ([self.group + ["--no-default-features"]], [], []),
+            ([self.group + ["--all-features"]], [], []),
+            ([["nextest", "run", "--profile", "custom", "-p", "fn64-shell"]], [], []),
+            ([self.group], [self.standalone, changed], []),
+            ([self.group], [OSError()], []),
+            ([self.group], [self.standalone, self.standalone], [self.shell_ids, frozenset({("fn64-shell::fn64-shell", "test_boot")})]),
+            ([self.group], [self.standalone, self.standalone], [frozenset(), frozenset()]),
+            ([self.group], [self.standalone, self.standalone], [OSError()]),
         ):
-            with self.subTest(completed=completed, graphs=graphs), \
+            with self.subTest(completed=completed, graphs=graphs, test_ids=test_ids), \
                     mock.patch.object(lanes_mod, "feature_sets", side_effect=graphs), \
+                    mock.patch.object(lanes_mod, "listed_test_ids", side_effect=test_ids), \
                     mock.patch.object(lanes_mod, "record_timing"), mock.patch.object(subprocess, "run") as run:
                 run.return_value.returncode = 17
                 self.assertEqual(lanes_mod.finish_shell(completed), 17)
                 run.assert_called_once_with(["cargo", "nextest", "run", "-p", "fn64-shell"], cwd=ROOT)
+
+    def test_local_gate_wires_cover_shell_and_exact_duplicate_suppression(self):
+        gate_text = LOCAL_GATE.read_text(encoding="utf-8")
+        self.assertIn("--cover-shell", gate_text)
+        self.assertIn("--completed-file", gate_text)
+        self.assertIn('"$cmd" == "cargo nextest run -p fn64-shell"', gate_text)
+
+        ui_graph = {"fn64-ui": {"fn64-ui": {"default"}}}
+        ui_ids = frozenset({("fn64-ui::fn64-ui", "test_keys")})
+        lanes_data = {
+            "lanes": [
+                {
+                    "name": "shell-ui",
+                    "local": "full",
+                    "commands": [
+                        {"args": ["nextest", "run", "-p", "fn64-ui"]},
+                        {"args": ["nextest", "run", "-p", "fn64-ui", "--no-default-features"]},
+                        {"args": ["nextest", "run", "-p", "fn64-shell", "-p", "fn64-session"]},
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory(prefix="fn64-cover-shell-") as td:
+            completed_file = Path(td) / "completed.jsonl"
+            completed_file.write_text(json.dumps(["nextest", "run", "-p", "fn64-ui"]) + "\n", encoding="utf-8")
+            ran_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd and cmd[0] == "git":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
+                ran_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            def fake_features(flags):
+                if "--no-default-features" in flags:
+                    return {"fn64-ui": {"fn64-ui": set()}}
+                if "fn64-ui" in flags:
+                    return ui_graph
+                return {**self.standalone, "fn64-session": {"fn64-session": {"default"}}}
+
+            def fake_ids(argv, pkg):
+                return ui_ids if pkg == "fn64-ui" else self.shell_ids
+
+            with mock.patch.object(lanes_mod, "feature_sets", side_effect=fake_features), \
+                    mock.patch.object(lanes_mod, "listed_test_ids", side_effect=fake_ids), \
+                    mock.patch.object(lanes_mod, "record_timing"), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run):
+                code = lanes_mod.run_local(
+                    lanes_data,
+                    fast=False,
+                    cover_shell=True,
+                    completed_file=str(completed_file),
+                )
+            self.assertEqual(code, 0)
+            # Duplicate `-p fn64-ui` suppressed; `--no-default-features` STILL runs;
+            # group `-p fn64-shell -p fn64-session` runs; standalone `-p fn64-shell` suppressed!
+            self.assertEqual(
+                ran_cmds,
+                [
+                    ["cargo", "nextest", "run", "--profile", "ci", "-p", "fn64-ui", "--no-default-features"],
+                    ["cargo", "nextest", "run", "--profile", "ci", "-p", "fn64-shell", "-p", "fn64-session"],
+                ],
+            )
+
+    def test_cross_package_source_consumers_zero_omissions(self):
+        """FN64-623: Every cross-package #[path = "..."] / include!("...") consumer in the
+        workspace is seeded in pipeline-affected.py (0 omitted across all 23 sites)."""
+        meta = json.loads(
+            subprocess.check_output(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                cwd=ROOT,
+                text=True,
+            )
+        )
+        crate_dirs, deps = pa_mod.workspace_graph(meta)
+        _, build_deps = pa_mod.workspace_graph(meta, include_dev=False)
+        rules = json.loads((ROOT / ".github" / "ci" / "affected-rules.json").read_text())
+        full_only = pa_mod.full_only_test_crates(json.loads((ROOT / ".github" / "ci" / "feature-lanes.json").read_text()))
+        consumers = pa_mod.cross_package_source_consumers(crate_dirs)
+
+        # Spot-check all 4 named classes from FN64-623
+        for target_file, expected_consumer in (
+            ("crates/fn64-net/src/room/speculation.rs", "fn64-session"),
+            ("crates/fn64-session/tests/support/elf_rom.rs", "fn64-discover"),
+            ("crates/fn64-session/tests/support/compressed.rs", "fn64-discover"),
+            ("crates/fn64-render-rt64/adapter_source_identity.rs", "fn64-release-harness"),
+            ("crates/fn64-certification/examples/rt64_hfr_interpolation_behavior.rs", "fn64-render-rt64"),
+        ):
+            pl = pa_mod.make_plan(
+                [target_file], rules, crate_dirs, deps,
+                full_only=full_only, build_deps=build_deps, source_consumers=consumers,
+            )
+            self.assertEqual(pl["mode"], "affected", (target_file, pl))
+            self.assertIn(expected_consumer, pl["seeds"], (target_file, pl))
+            self.assertIn(expected_consumer, pl["crates"], (target_file, pl))
+
+        # Editing an unshared file in fn64-certification must NOT falsely pull in fn64-render-rt64.
+        leaf_pl = pa_mod.make_plan(
+            ["crates/fn64-certification/src/lib.rs"], rules, crate_dirs, deps,
+            full_only=full_only, build_deps=build_deps, source_consumers=consumers,
+        )
+        self.assertNotIn("fn64-render-rt64", leaf_pl["crates"])
+
+        # Exhaustive repo-wide sweep across all tracked .rs files.
+        tracked_rs = subprocess.check_output(["git", "ls-files", "*.rs"], cwd=ROOT, text=True).splitlines()
+        rs_include_re = pa_mod.re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|include!\s*\(\s*"([^"]+)"\s*\)', pa_mod.re.MULTILINE)
+        sites = []
+        for src_rel in tracked_rs:
+            src_owner = pa_mod._owner_crate(src_rel, crate_dirs)
+            if not src_owner:
+                continue
+            cleaned = "\n".join(
+                "" if line.lstrip().startswith("//") else line
+                for line in (ROOT / src_rel).read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+            src_dir = pa_mod.posixpath.dirname(src_rel)
+            for m in rs_include_re.finditer(cleaned):
+                rel = m.group(1) or m.group(2)
+                tgt_rel = pa_mod.posixpath.normpath(pa_mod.posixpath.join(src_dir, rel))
+                if tgt_rel.startswith(".."):
+                    continue
+                tgt_owner = pa_mod._owner_crate(tgt_rel, crate_dirs)
+                if tgt_owner and tgt_owner != src_owner:
+                    sites.append((src_rel, src_owner, tgt_rel, tgt_owner))
+        self.assertGreaterEqual(len(sites), 23)
+        for src_rel, src_owner, tgt_rel, tgt_owner in sites:
+            pl = pa_mod.make_plan(
+                [tgt_rel], rules, crate_dirs, deps,
+                full_only=full_only, build_deps=build_deps, source_consumers=consumers,
+            )
+            self.assertIn(tgt_owner, pl["crates"], (src_rel, tgt_rel, pl))
+            self.assertIn(src_owner, pl["crates"], (src_rel, tgt_rel, pl))
 
     def test_workspace_filter_requires_active_unfiltered_linux_lane(self):
         command = {"args": ["nextest", "run", "-p", "fn64-shell"]}
