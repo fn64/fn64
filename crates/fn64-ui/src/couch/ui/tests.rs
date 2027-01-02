@@ -382,21 +382,19 @@ fn gamepad_moves_the_shelf_and_plays_the_selected_game() {
         [CouchCommand::Play { id: "a".into() }],
         "the shelf wraps"
     );
-    // In Library, LB/RB cycles dynamic filters (All -> Favorites -> Adventure -> Racing -> All).
+    // LB/RB switches top-level Home tabs consistently (Library -> Free Games -> Online -> Settings -> Library),
+    // never hijacking Library genre filters.
+    ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
+    assert!(ui.free_games_modal_open());
+    assert_eq!(ui.home.filter, crate::couch::home::LibraryFilter::All);
+    ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
+    assert!(!ui.free_games_modal_open());
+    assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
+    ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
+    assert_eq!(ui.home_tab(), HomeTab::Settings);
     ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
     assert_eq!(ui.home_tab(), HomeTab::Library);
-    assert_eq!(
-        ui.home.filter,
-        crate::couch::home::LibraryFilter::Favorites
-    );
-    ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
-    assert_eq!(
-        ui.home.filter,
-        crate::couch::home::LibraryFilter::Genre("Adventure".to_owned())
-    );
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
-    assert_eq!(ui.home.filter, crate::couch::home::LibraryFilter::All);
-    // Outside Library, Back unwinds cleanly to Library.
+    // Outside Library (when not in an active room), Back unwinds cleanly to Library.
     ui.select_home_tab(HomeTab::Multiplayer);
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
     assert_eq!(ui.home_tab(), HomeTab::Library);
@@ -2320,11 +2318,21 @@ fn controller_only_navigation_cycles_filters_navigates_filtered_shelf_and_clears
     let snap = home();
     home_frame(&mut ui, &snap);
 
-    // Cycle dynamic filters using LB/RB without keyboard or mouse:
-    // All -> Favorites -> Adventure -> Racing
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+    // Navigate from shelf row 0 Up into Filter Row and step Right to Racing:
+    // All -> Favorites -> Adventure -> Racing (zero shelf ejection!).
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Up));
+    home_frame(&mut ui, &snap);
+    assert_eq!(
+        ui.focus_graph().active_zone(),
+        Some(crate::couch::focus::FocusZoneId::HOME_FILTER_ROW)
+    );
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right)); // Favorites
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right)); // Adventure
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right)); // Racing
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    home_frame(&mut ui, &snap);
+    // Return Down to the filtered shelf.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
     home_frame(&mut ui, &snap);
     // Only GAMES[0] ("a") has genre Racing.
     assert_eq!(ui.selected_game_id(), Some("a"));
@@ -4414,7 +4422,12 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
         }]
     );
 
-    // 4. Switching to gamepad input reveals LB/RB hints and cycles genres.
+    // Close the Options popover before testing Library Filter Row navigation.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    home_frame(&mut ui, &snap);
+
+    // 4. Switching to gamepad input shows gamepad glyphs and allows navigating
+    //    Up into the Filter Row to activate the dynamic Puzzle genre pill.
     let gp_snap = CouchHomeSnapshot {
         glyph_set: InputGlyphSet::StandardAbxy,
         ..snap
@@ -4424,8 +4437,11 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
     assert!(label(&gp_frame, "RB").is_some());
     assert!(label(&gp_frame, "Genre").is_some());
     assert!(label(&gp_frame, "Enter").is_none());
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab)); // Favorites
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab)); // Puzzle
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Up)); // Filter Row: All
+    home_frame(&mut ui, &gp_snap);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right)); // Favorites
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right)); // Puzzle
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
     home_frame(&mut ui, &gp_snap);
     assert_eq!(ui.selected_game_id(), Some("b"));
 }
@@ -6486,22 +6502,43 @@ fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
         );
 
         let mut activated_cheats = false;
-        for _ in 0..24 {
-            assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Down));
-            let _ = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+        let try_activate_if_cheats = |gp_ui: &mut CouchUi| -> bool {
             if let Some(focused_id) = gp_ui.context().memory(|m| m.focused()) {
                 if let Some(resp) = gp_ui.context().read_response(focused_id) {
                     if resp.rect.contains(cheats_rect.center()) {
                         assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Activate));
-                        let out = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+                        let out = home_frame_at(gp_ui, &gp_snap, viewport);
                         assert_eq!(
                             out.commands,
                             [CouchCommand::SetHostCheats(true)],
                             "{viewport:?} @ {mode:?}: D-pad + A on Host Cheats must emit SetHostCheats(true)"
                         );
-                        activated_cheats = true;
-                        break;
+                        return true;
                     }
+                }
+            }
+            false
+        };
+        'search: for _ in 0..24 {
+            assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+            let _ = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+            if try_activate_if_cheats(&mut gp_ui) {
+                activated_cheats = true;
+                break 'search;
+            }
+            // Host Cheats sits horizontally beside Change Game on the left footer row:
+            // probe Right when on the same vertical band as Host Cheats.
+            let on_cheats_row = gp_ui
+                .context()
+                .memory(|m| m.focused())
+                .and_then(|fid| gp_ui.context().read_response(fid))
+                .is_some_and(|r| (r.rect.center().y - cheats_rect.center().y).abs() < 16.0);
+            if on_cheats_row {
+                assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Right));
+                let _ = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+                if try_activate_if_cheats(&mut gp_ui) {
+                    activated_cheats = true;
+                    break 'search;
                 }
             }
         }
@@ -8324,16 +8361,22 @@ fn build_queue_opening_via_dpad_initializes_focus_and_blocks_blind_activation() 
         });
         ui.set_ui_scale_mode(mode);
         let _ = home_frame_at(&mut ui, &snap, viewport);
-        let mut reached_pill = false;
-        for _ in 0..40 {
-            ui.handle_gamepad_nav(GamepadNavEvent::Down);
-            let frame = home_frame_at(&mut ui, &snap, viewport);
-            if is_label_focused(&ui, &frame, pill_text) {
-                reached_pill = true;
-                break;
+        // Spatial navigation: Up from shelf enters Filter Row, then Right steps
+        // horizontally across Filter Row without ejecting back to shelf.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Up));
+        let frame = home_frame_at(&mut ui, &snap, viewport);
+        let mut reached_pill = is_label_focused(&ui, &frame, pill_text);
+        if !reached_pill {
+            for _ in 0..16 {
+                ui.handle_gamepad_nav(GamepadNavEvent::Right);
+                let frame = home_frame_at(&mut ui, &snap, viewport);
+                if is_label_focused(&ui, &frame, pill_text) {
+                    reached_pill = true;
+                    break;
+                }
             }
         }
-        assert!(reached_pill, "{tag}: D-pad Down never reached Library Build Queue pill");
+        assert!(reached_pill, "{tag}: D-pad Up + Right never reached Library Build Queue pill");
 
         // Press A on pill -> transition frame opens Build Queue (no blind command yet).
         ui.handle_gamepad_nav(GamepadNavEvent::Activate);
@@ -8378,14 +8421,23 @@ fn build_queue_opening_via_dpad_initializes_focus_and_blocks_blind_activation() 
         ui.select_home_tab(HomeTab::Settings);
         let _ = home_frame_at(&mut ui, &snap, viewport);
         let mut reached_compile = false;
-        for _ in 0..40 {
+        'find_compile: for _ in 0..40 {
             ui.handle_gamepad_nav(GamepadNavEvent::Down);
             let _ = home_frame_at(&mut ui, &snap, viewport);
             // Settle scroll_to_me so off-fold Settings controls at TV 1.5x (480pt) paint in view.
             let frame = home_frame_at(&mut ui, &snap, viewport);
             if is_label_focused(&ui, &frame, "Compile All (2)") {
                 reached_compile = true;
-                break;
+                break 'find_compile;
+            }
+            // "Compile All (2)" sits beside "Open Build Queue" on the same horizontal row.
+            if is_label_focused(&ui, &frame, "Open Build Queue") {
+                ui.handle_gamepad_nav(GamepadNavEvent::Right);
+                let frame = home_frame_at(&mut ui, &snap, viewport);
+                if is_label_focused(&ui, &frame, "Compile All (2)") {
+                    reached_compile = true;
+                    break 'find_compile;
+                }
             }
         }
         assert!(

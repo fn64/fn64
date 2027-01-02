@@ -27,11 +27,14 @@ impl FocusZoneId {
     pub const FTUE_STEP_2: Self = Self("ftue.step2");
     pub const FTUE_STEP_3: Self = Self("ftue.step3");
     pub const HOME_TOP_BAR: Self = Self("home.top_bar");
+    pub const HOME_FILTER_ROW: Self = Self("home.filter_row");
     pub const HOME_HERO: Self = Self("home.hero");
     pub const HOME_LIBRARY: Self = Self("home.library");
+    pub const HOME_LAUNCH_DOCK: Self = Self("home.launch_dock");
     pub const HOME_MULTIPLAYER: Self = Self("home.multiplayer");
     pub const HOME_ROOM: Self = Self("home.room");
     pub const HOME_SETTINGS: Self = Self("home.settings");
+    pub const HOME_GAME_SETTINGS: Self = Self("home.game_settings");
     pub const HOME_BUILD_QUEUE: Self = Self("home.build_queue");
     pub const HOME_OPTIONS: Self = Self("home.options");
     pub const HOME_ADD_ROM: Self = Self("home.add_rom");
@@ -39,6 +42,8 @@ impl FocusZoneId {
     pub const MOD_PREVIEW: Self = Self("modal.mod_preview");
     pub const JOIN_MODAL: Self = Self("modal.join");
     pub const FREE_GAMES_MODAL: Self = Self("modal.free_games");
+    pub const ROOM_LEAVE_CONFIRM: Self = Self("modal.room_leave_confirm");
+    pub const POPUP_MENU: Self = Self("modal.popup_menu");
     pub const DRAWER_DOCKED: Self = Self("drawer.docked");
     pub const QUICK_ROOT: Self = Self("drawer.quick_root");
     pub const ENHANCEMENTS: Self = Self("drawer.enhancements");
@@ -63,12 +68,16 @@ pub enum FocusViewScope {
     HomeMultiplayer,
     HomeRoomLobby,
     HomeSettings,
+    HomeGameSettings,
+    HomeControls,
+    HomeOptionsPopover,
     HomeBuildQueue,
     HomeAddRom,
     HomeLaunch,
     HomeModPreview,
     JoinModal,
     FreeGamesModal,
+    RoomLeaveConfirm,
     DockedDrawer,
     QuickDrawerRoot,
     QuickDrawerSubview(u8),
@@ -96,6 +105,37 @@ pub enum ZoneLayout {
     HorizontalRow,
     /// Row-major 2D grid with `columns` columns (clamped to `>= 1`).
     Grid { columns: usize },
+    /// Geometry-driven 2D spatial traversal using registered control `Rect`s.
+    /// `Left`/`Right` prefer same-row neighbors (then adjacent columns);
+    /// `Up`/`Down` move across rows preferring horizontal alignment and cross
+    /// to neighboring zones past the top/bottom edges.
+    Spatial2D,
+}
+
+/// Boundary policy when directional navigation reaches the edge of a [`FocusZone`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ZoneBoundary {
+    /// Legacy default: wrap or cross to the next/previous zone in registration order.
+    #[default]
+    CrossZoneWrap,
+    /// Keep primary-axis movement (`Left`/`Right` on `HorizontalRow`, `Left`/`Right`
+    /// on `Spatial2D`) contained inside the zone (wrapping if `wrap` is true, else
+    /// clamping), and cross zones on the orthogonal axis without wrapping past the
+    /// first or last zone.
+    ContainedPrimaryClampCross,
+}
+
+/// Interaction kind for a registered [`FocusControl`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FocusControlKind {
+    #[default]
+    Interactive,
+    TextEdit,
+    /// Slider or numeric stepper whose value adjusts on `Left`/`Right`.
+    Slider,
+    /// One pill in a segmented choice row (`SelectableLabel`) where `Left`/`Right`
+    /// steps across horizontal siblings in the same group.
+    Choice,
 }
 
 /// Directional or sequential focus navigation command.
@@ -115,6 +155,7 @@ pub struct FocusControl {
     pub id: Id,
     pub is_text_edit: bool,
     pub enabled: bool,
+    pub kind: FocusControlKind,
 }
 
 impl FocusControl {
@@ -123,6 +164,7 @@ impl FocusControl {
             id,
             is_text_edit: false,
             enabled,
+            kind: FocusControlKind::Interactive,
         }
     }
 
@@ -131,7 +173,34 @@ impl FocusControl {
             id,
             is_text_edit: true,
             enabled,
+            kind: FocusControlKind::TextEdit,
         }
+    }
+
+    pub const fn slider(id: Id, enabled: bool) -> Self {
+        Self {
+            id,
+            is_text_edit: false,
+            enabled,
+            kind: FocusControlKind::Slider,
+        }
+    }
+
+    pub const fn choice(id: Id, enabled: bool) -> Self {
+        Self {
+            id,
+            is_text_edit: false,
+            enabled,
+            kind: FocusControlKind::Choice,
+        }
+    }
+
+    pub const fn is_slider(self) -> bool {
+        matches!(self.kind, FocusControlKind::Slider)
+    }
+
+    pub const fn is_choice(self) -> bool {
+        matches!(self.kind, FocusControlKind::Choice)
     }
 }
 
@@ -142,6 +211,7 @@ pub struct FocusZone {
     controls: Vec<FocusControl>,
     rects: Vec<Option<Rect>>,
     layout: ZoneLayout,
+    boundary: ZoneBoundary,
     initial_focus: Option<Id>,
     wrap: bool,
 }
@@ -153,6 +223,7 @@ impl FocusZone {
             controls: Vec::new(),
             rects: Vec::new(),
             layout: ZoneLayout::VerticalList,
+            boundary: ZoneBoundary::CrossZoneWrap,
             initial_focus: None,
             wrap: true,
         }
@@ -160,6 +231,11 @@ impl FocusZone {
 
     pub fn with_wrap(mut self, wrap: bool) -> Self {
         self.wrap = wrap;
+        self
+    }
+
+    pub fn with_boundary(mut self, boundary: ZoneBoundary) -> Self {
+        self.boundary = boundary;
         self
     }
 
@@ -187,6 +263,10 @@ impl FocusZone {
 
     pub const fn wrap(&self) -> bool {
         self.wrap
+    }
+
+    pub const fn boundary(&self) -> ZoneBoundary {
+        self.boundary
     }
 
     pub const fn layout(&self) -> ZoneLayout {
@@ -222,6 +302,16 @@ impl FocusZone {
 
     pub fn register_text_edit_with_rect(&mut self, id: Id, enabled: bool, rect: Rect) {
         self.controls.push(FocusControl::text_edit(id, enabled));
+        self.rects.push(Some(rect));
+    }
+
+    pub fn register_slider_with_rect(&mut self, id: Id, enabled: bool, rect: Rect) {
+        self.controls.push(FocusControl::slider(id, enabled));
+        self.rects.push(Some(rect));
+    }
+
+    pub fn register_choice_with_rect(&mut self, id: Id, enabled: bool, rect: Rect) {
+        self.controls.push(FocusControl::choice(id, enabled));
         self.rects.push(Some(rect));
     }
 
@@ -542,6 +632,13 @@ impl FocusGraph {
         true
     }
 
+    /// Switch input mode to [`FocusInputMode::Directional`] without forcing a
+    /// fallback focus target when the caller intentionally leaves focus unset
+    /// (such as the Library cover grid shelf).
+    pub fn set_directional_mode(&mut self) {
+        self.input_mode = FocusInputMode::Directional;
+    }
+
     /// Hand control back to directional (gamepad or keyboard) navigation,
     /// restoring the focus ring cleanly. If the user was hovering an enabled
     /// control in pointer mode, anchor directional focus on that control first.
@@ -577,6 +674,116 @@ impl FocusGraph {
         } else {
             false
         }
+    }
+
+    /// Clear the active zone and control (for example when returning focus to
+    /// the Library cover grid shelf where selection is owned by `HomeState`).
+    pub fn clear_active(&mut self) {
+        self.trap_guard.clear();
+        self.active_zone = None;
+        self.active_control = None;
+        self.pending_scroll_rect = None;
+    }
+
+    /// Return the currently active zone, control metadata, and layout rect.
+    pub fn active_control_info(&self) -> Option<(FocusZoneId, FocusControl, Option<Rect>)> {
+        let zid = self.active_zone?;
+        let cid = self.active_control?;
+        let zone = self.zones.iter().find(|z| z.id == zid)?;
+        let pos = zone
+            .controls
+            .iter()
+            .position(|c| c.enabled && c.id == cid)?;
+        Some((zid, zone.controls[pos], zone.rects[pos]))
+    }
+
+    /// Enter a specific registered zone directly, choosing the control nearest
+    /// to `preferred_x` (on its top row when `from_above`, bottom row when
+    /// `!from_above`), or the zone's preferred initial control if no rects exist.
+    pub fn enter_zone(
+        &mut self,
+        zone_id: FocusZoneId,
+        preferred_x: Option<f32>,
+        from_above: bool,
+    ) -> Option<Id> {
+        self.input_mode = FocusInputMode::Directional;
+        let zone = self.zones.iter().find(|z| z.id == zone_id)?;
+        let next_id = if let Some(x) = preferred_x {
+            let synthetic = Rect::from_center_size(Pos2::new(x, 0.0), Vec2::splat(1.0));
+            if from_above {
+                ZoneEntryPick::NearestXOrFirst(Some(synthetic)).choose(zone)?
+            } else {
+                ZoneEntryPick::NearestXOrLast(Some(synthetic)).choose(zone)?
+            }
+        } else {
+            zone.preferred_initial_control()?.id
+        };
+        if self.trap_guard.editing_id() != Some(next_id) {
+            self.trap_guard.clear();
+        }
+        self.active_zone = Some(zone_id);
+        self.active_control = Some(next_id);
+        self.queue_scroll_for(zone_id, next_id);
+        Some(next_id)
+    }
+
+    /// When the active control is a segmented [`FocusControlKind::Choice`] pill,
+    /// step horizontally to the immediately adjacent enabled choice sibling on
+    /// the same row. Returns `Some(next_id)` if a sibling in that choice group
+    /// was focused, or `None` if already at the edge of the segmented group.
+    pub fn step_horizontal_choice(&mut self, right: bool) -> Option<Id> {
+        let (zid, ctrl, cur_rect) = self.active_control_info()?;
+        if !ctrl.is_choice() {
+            return None;
+        }
+        let cur_rect = cur_rect?;
+        let zone = self.zones.iter().find(|z| z.id == zid)?;
+        let max_dy = (cur_rect.height() * 0.6).max(8.0);
+        // Segmented pills inside one `form_segmented` track sit ~4pt apart and
+        // share the same pill height; capping horizontal gap prevents jumping
+        // across multi-column gutters or into unrelated trailing buttons.
+        let max_gap = 12.0;
+        let mut best: Option<(f32, Id)> = None;
+        for (cand, cand_rect) in zone.enabled_entries() {
+            if cand.id == ctrl.id {
+                continue;
+            }
+            let Some(rect) = cand_rect else {
+                continue;
+            };
+            let sibling_choice = cand.is_choice()
+                || ((rect.center().y - cur_rect.center().y).abs() <= 4.0
+                    && (rect.height() - cur_rect.height()).abs() <= 1.5);
+            if !sibling_choice {
+                continue;
+            }
+            if (rect.center().y - cur_rect.center().y).abs() > max_dy {
+                continue;
+            }
+            let gap = if right {
+                if rect.center().x <= cur_rect.center().x + 1.0 {
+                    continue;
+                }
+                (rect.left() - cur_rect.right()).max(0.0)
+            } else {
+                if rect.center().x >= cur_rect.center().x - 1.0 {
+                    continue;
+                }
+                (cur_rect.left() - rect.right()).max(0.0)
+            };
+            if gap > max_gap {
+                continue;
+            }
+            let dist = (rect.center().x - cur_rect.center().x).abs();
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, cand.id));
+            }
+        }
+        let (_, next_id) = best?;
+        self.input_mode = FocusInputMode::Directional;
+        self.active_control = Some(next_id);
+        self.queue_scroll_for(zid, next_id);
+        Some(next_id)
     }
 
     /// Guarantee focus points to an enabled control whenever at least one
@@ -734,6 +941,12 @@ impl FocusGraph {
             (ZoneLayout::HorizontalRow, FocusDirection::Right) => {
                 if cur_ctrl_pos + 1 < entries.len() {
                     NavOutcome::Stay(entries[cur_ctrl_pos + 1].0.id)
+                } else if zone.boundary == ZoneBoundary::ContainedPrimaryClampCross {
+                    if zone.wrap {
+                        NavOutcome::Stay(entries[0].0.id)
+                    } else {
+                        NavOutcome::Stay(current)
+                    }
                 } else {
                     NavOutcome::CrossZone {
                         delta: 1,
@@ -744,6 +957,12 @@ impl FocusGraph {
             (ZoneLayout::HorizontalRow, FocusDirection::Left) => {
                 if cur_ctrl_pos > 0 {
                     NavOutcome::Stay(entries[cur_ctrl_pos - 1].0.id)
+                } else if zone.boundary == ZoneBoundary::ContainedPrimaryClampCross {
+                    if zone.wrap {
+                        NavOutcome::Stay(entries[entries.len() - 1].0.id)
+                    } else {
+                        NavOutcome::Stay(current)
+                    }
                 } else {
                     NavOutcome::CrossZone {
                         delta: -1,
@@ -757,6 +976,8 @@ impl FocusGraph {
                         delta: 1,
                         pick: ZoneEntryPick::NearestXOrFirst(cur_rect),
                     }
+                } else if zone.boundary == ZoneBoundary::ContainedPrimaryClampCross {
+                    NavOutcome::Stay(current)
                 } else if cur_ctrl_pos + 1 < entries.len() {
                     NavOutcome::Stay(entries[cur_ctrl_pos + 1].0.id)
                 } else if zone.wrap {
@@ -771,12 +992,46 @@ impl FocusGraph {
                         delta: -1,
                         pick: ZoneEntryPick::NearestXOrLast(cur_rect),
                     }
+                } else if zone.boundary == ZoneBoundary::ContainedPrimaryClampCross {
+                    NavOutcome::Stay(current)
                 } else if cur_ctrl_pos > 0 {
                     NavOutcome::Stay(entries[cur_ctrl_pos - 1].0.id)
                 } else if zone.wrap {
                     NavOutcome::Stay(entries[entries.len() - 1].0.id)
                 } else {
                     NavOutcome::Stay(current)
+                }
+            }
+
+            // Spatial2D: geometry-driven 2D navigation across rows and columns.
+            (
+                ZoneLayout::Spatial2D,
+                FocusDirection::Up
+                | FocusDirection::Down
+                | FocusDirection::Left
+                | FocusDirection::Right,
+            ) => {
+                if let Some(next_id) =
+                    spatial_2d_neighbor(&entries, cur_ctrl_pos, cur_rect, dir)
+                {
+                    NavOutcome::Stay(next_id)
+                } else {
+                    match dir {
+                        FocusDirection::Down => NavOutcome::CrossZone {
+                            delta: 1,
+                            pick: ZoneEntryPick::NearestXOrFirst(cur_rect),
+                        },
+                        FocusDirection::Up => NavOutcome::CrossZone {
+                            delta: -1,
+                            pick: ZoneEntryPick::NearestXOrLast(cur_rect),
+                        },
+                        FocusDirection::Left | FocusDirection::Right => {
+                            // Stay put when no horizontal sibling/column exists so
+                            // Left/Right never unexpectedly jumps rows.
+                            NavOutcome::Stay(current)
+                        }
+                        FocusDirection::Next | FocusDirection::Prev => unreachable!(),
+                    }
                 }
             }
 
@@ -841,21 +1096,32 @@ impl FocusGraph {
                 self.queue_scroll_for(zid, next_id);
             }
             NavOutcome::CrossZone { delta, pick } => {
+                let clamp_cross = zone.boundary == ZoneBoundary::ContainedPrimaryClampCross;
                 if non_empty.len() > 1 {
                     let target_pos = if delta > 0 {
-                        (cur_zone_pos + 1) % non_empty.len()
-                    } else if cur_zone_pos == 0 {
-                        non_empty.len() - 1
+                        if cur_zone_pos + 1 < non_empty.len() {
+                            Some(cur_zone_pos + 1)
+                        } else if clamp_cross {
+                            None
+                        } else {
+                            Some(0)
+                        }
+                    } else if cur_zone_pos > 0 {
+                        Some(cur_zone_pos - 1)
+                    } else if clamp_cross {
+                        None
                     } else {
-                        cur_zone_pos - 1
+                        Some(non_empty.len() - 1)
                     };
-                    let target_zone = &self.zones[non_empty[target_pos]];
-                    let next_id = pick.choose(target_zone)?;
-                    let zid = target_zone.id;
-                    self.active_zone = Some(zid);
-                    self.active_control = Some(next_id);
-                    self.queue_scroll_for(zid, next_id);
-                } else if zone.wrap {
+                    if let Some(target_pos) = target_pos {
+                        let target_zone = &self.zones[non_empty[target_pos]];
+                        let next_id = pick.choose(target_zone)?;
+                        let zid = target_zone.id;
+                        self.active_zone = Some(zid);
+                        self.active_control = Some(next_id);
+                        self.queue_scroll_for(zid, next_id);
+                    }
+                } else if zone.wrap && !clamp_cross {
                     let next_id = if delta > 0 {
                         entries[0].0.id
                     } else {
@@ -932,9 +1198,10 @@ impl FocusGraph {
                     .is_some_and(|c| c.is_text_edit);
                 if is_text {
                     // Highlighted without entering typing mode: keep egui
-                    // TextEdit unfocused so directional inputs stay free.
-                    if memory.focused() == Some(cid) {
-                        memory.surrender_focus(cid);
+                    // TextEdit unfocused so directional inputs stay free, and
+                    // clear any prior button's stale focus ring.
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
                     }
                 } else if memory.focused() != Some(cid) {
                     memory.request_focus(cid);
@@ -996,17 +1263,205 @@ impl ZoneEntryPick {
             Self::First => Some(entries[0].0.id),
             Self::Last => Some(entries[entries.len() - 1].0.id),
             Self::NearestXOrFirst(Some(src)) => {
-                nearest_by_axis(&entries, src.center().x, true).or_else(|| Some(entries[0].0.id))
+                nearest_x_in_edge_band(&entries, src.center().x, true)
+                    .or_else(|| Some(entries[0].0.id))
             }
             Self::NearestXOrFirst(None) => Some(entries[0].0.id),
-            Self::NearestXOrLast(Some(src)) => nearest_by_axis(&entries, src.center().x, true)
-                .or_else(|| Some(entries[entries.len() - 1].0.id)),
+            Self::NearestXOrLast(Some(src)) => {
+                nearest_x_in_edge_band(&entries, src.center().x, false)
+                    .or_else(|| Some(entries[entries.len() - 1].0.id))
+            }
             Self::NearestXOrLast(None) => Some(entries[entries.len() - 1].0.id),
             Self::NearestYOrFirst(Some(src)) => {
                 nearest_by_axis(&entries, src.center().y, false).or_else(|| Some(entries[0].0.id))
             }
             Self::NearestYOrFirst(None) => Some(entries[0].0.id),
         }
+    }
+}
+
+/// Choose the control closest to `target_x` within the top row (`top_band == true`)
+/// or bottom row (`top_band == false`) of `entries`, so crossing from a top bar
+/// into a multi-row body lands on the first row instead of jumping deep down.
+fn nearest_x_in_edge_band(
+    entries: &[(FocusControl, Option<Rect>)],
+    target_x: f32,
+    top_band: bool,
+) -> Option<Id> {
+    let edge_y = if top_band {
+        entries
+            .iter()
+            .filter_map(|(_, r)| r.map(|rect| rect.min.y))
+            .reduce(f32::min)?
+    } else {
+        entries
+            .iter()
+            .filter_map(|(_, r)| r.map(|rect| rect.max.y))
+            .reduce(f32::max)?
+    };
+    let band_tol = 28.0;
+    let mut best: Option<(f32, Id)> = None;
+    for &(ctrl, rect) in entries {
+        let Some(rect) = rect else {
+            continue;
+        };
+        let in_band = if top_band {
+            rect.min.y <= edge_y + band_tol
+        } else {
+            rect.max.y >= edge_y - band_tol
+        };
+        if !in_band {
+            continue;
+        }
+        let dist = (rect.center().x - target_x).abs();
+        if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, ctrl.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn horizontal_gap(a: Rect, b: Rect) -> f32 {
+    if a.right() < b.left() {
+        b.left() - a.right()
+    } else if b.right() < a.left() {
+        a.left() - b.right()
+    } else {
+        0.0
+    }
+}
+
+fn vertical_overlap(a: Rect, b: Rect) -> f32 {
+    (a.bottom().min(b.bottom()) - a.top().max(b.top())).max(0.0)
+}
+
+fn same_choice_group(
+    entries: &[(FocusControl, Option<Rect>)],
+    a_idx: usize,
+    b_idx: usize,
+) -> bool {
+    let (a, b) = (a_idx.min(b_idx), a_idx.max(b_idx));
+    if a == b {
+        return entries[a].0.is_choice();
+    }
+    for i in a..b {
+        let (c0, r0) = entries[i];
+        let (c1, r1) = entries[i + 1];
+        if !c0.is_choice() || !c1.is_choice() {
+            return false;
+        }
+        let (Some(rect0), Some(rect1)) = (r0, r1) else {
+            return false;
+        };
+        let max_dy = (rect0.height().max(rect1.height()) * 0.6).max(8.0);
+        if (rect0.center().y - rect1.center().y).abs() > max_dy {
+            return false;
+        }
+        if horizontal_gap(rect0, rect1) > 24.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Geometry-driven 2D spatial neighbor selection inside a [`ZoneLayout::Spatial2D`]
+/// zone:
+/// - `Left`/`Right` traverse geometrically across the same horizontal row, then
+///   across adjacent columns.
+/// - `Up`/`Down` walk deterministically in visual reading order `(y, x)`,
+///   treating each horizontal segmented [`FocusControlKind::Choice`] group as
+///   one vertical step so `Down`/`Up` never waste presses stepping across pills
+///   and never skip side-by-side buttons or columns.
+fn spatial_2d_neighbor(
+    entries: &[(FocusControl, Option<Rect>)],
+    cur_pos: usize,
+    cur_rect: Option<Rect>,
+    dir: FocusDirection,
+) -> Option<Id> {
+    match dir {
+        FocusDirection::Left | FocusDirection::Right => {
+            let Some(cur) = cur_rect else {
+                return match dir {
+                    FocusDirection::Right => entries.get(cur_pos + 1).map(|(c, _)| c.id),
+                    FocusDirection::Left => cur_pos
+                        .checked_sub(1)
+                        .and_then(|i| entries.get(i))
+                        .map(|(c, _)| c.id),
+                    _ => None,
+                };
+            };
+            let right = dir == FocusDirection::Right;
+            // Tier 1: controls sharing the same horizontal row.
+            let mut same_row_best: Option<(f32, f32, Id)> = None;
+            // Tier 2: controls strictly in an adjacent column (non-overlapping X).
+            let mut adj_col_best: Option<(f32, Id)> = None;
+
+            for (idx, &(ctrl, rect)) in entries.iter().enumerate() {
+                if idx == cur_pos {
+                    continue;
+                }
+                let Some(cand) = rect else {
+                    continue;
+                };
+                let dx_center = if right {
+                    cand.center().x - cur.center().x
+                } else {
+                    cur.center().x - cand.center().x
+                };
+                if dx_center <= 1.0 {
+                    continue;
+                }
+                let dy = (cand.center().y - cur.center().y).abs();
+                let min_h = cur.height().min(cand.height()).max(1.0);
+                let v_overlap = vertical_overlap(cur, cand);
+                if v_overlap >= min_h * 0.25
+                    || dy <= (cur.height().max(cand.height()) * 0.55).max(8.0)
+                {
+                    if same_row_best.is_none_or(|(bdx, bdy, _)| {
+                        dx_center < bdx - 0.5 || ((dx_center - bdx).abs() <= 0.5 && dy < bdy)
+                    }) {
+                        same_row_best = Some((dx_center, dy, ctrl.id));
+                    }
+                    continue;
+                }
+                // Cross-column jump only when horizontally disjoint (genuine side-by-side column).
+                let disjoint_x = if right {
+                    cand.left() >= cur.right() - 4.0
+                } else {
+                    cand.right() <= cur.left() + 4.0
+                };
+                if disjoint_x && dy <= 180.0 {
+                    let gap_x = horizontal_gap(cur, cand);
+                    let score = gap_x + 2.5 * dy;
+                    if adj_col_best.is_none_or(|(best_s, _)| score < best_s) {
+                        adj_col_best = Some((score, ctrl.id));
+                    }
+                }
+            }
+            same_row_best
+                .map(|(_, _, id)| id)
+                .or_else(|| adj_col_best.map(|(_, id)| id))
+        }
+        FocusDirection::Down => {
+            let mut next = cur_pos + 1;
+            while next < entries.len() && same_choice_group(entries, cur_pos, next) {
+                next += 1;
+            }
+            entries.get(next).map(|(c, _)| c.id)
+        }
+        FocusDirection::Up => {
+            let mut group_start = cur_pos;
+            while group_start > 0 && same_choice_group(entries, group_start - 1, cur_pos) {
+                group_start -= 1;
+            }
+            let prev = group_start.checked_sub(1)?;
+            let mut target = prev;
+            while target > 0 && same_choice_group(entries, target - 1, prev) {
+                target -= 1;
+            }
+            entries.get(target).map(|(c, _)| c.id)
+        }
+        FocusDirection::Next | FocusDirection::Prev => None,
     }
 }
 
@@ -1290,5 +1745,89 @@ mod tests {
         assert!(graph.on_pointer_motion(Pos2::new(120.0, 80.0)));
         graph.sync_egui_focus(&ctx);
         assert_eq!(ctx.memory(|m| m.focused()), None);
+    }
+
+    #[test]
+    fn contained_horizontal_bar_wraps_within_bar_and_clamps_top_edge() {
+        let mut graph = FocusGraph::new();
+
+        let mut top = FocusZone::new(FocusZoneId::HOME_TOP_BAR)
+            .with_layout(ZoneLayout::HorizontalRow)
+            .with_boundary(ZoneBoundary::ContainedPrimaryClampCross);
+        top.register_with_rect(id("library"), rect_at(100.0, 10.0));
+        top.register_with_rect(id("free-games"), rect_at(240.0, 10.0));
+        top.register_with_rect(id("profile"), rect_at(420.0, 10.0));
+
+        let mut filter = FocusZone::new(FocusZoneId::HOME_FILTER_ROW)
+            .with_layout(ZoneLayout::HorizontalRow)
+            .with_boundary(ZoneBoundary::ContainedPrimaryClampCross);
+        filter.register_with_rect(id("all"), rect_at(100.0, 70.0));
+        filter.register_with_rect(id("favorites"), rect_at(240.0, 70.0));
+
+        graph.register_zone(top);
+        graph.register_zone(filter);
+
+        assert_eq!(graph.enter_zone(FocusZoneId::HOME_TOP_BAR, Some(110.0), true), Some(id("library")));
+        // Up at top bar clamps instead of wrapping to bottom.
+        assert_eq!(graph.navigate(FocusDirection::Up), Some(id("library")));
+        assert_eq!(graph.active_zone(), Some(FocusZoneId::HOME_TOP_BAR));
+
+        // Right traverses all top-bar items and wraps strictly inside top bar.
+        assert_eq!(graph.navigate(FocusDirection::Right), Some(id("free-games")));
+        assert_eq!(graph.navigate(FocusDirection::Right), Some(id("profile")));
+        assert_eq!(graph.navigate(FocusDirection::Right), Some(id("library")));
+        assert_eq!(graph.active_zone(), Some(FocusZoneId::HOME_TOP_BAR));
+
+        // Down crosses cleanly to nearest-X pill in filter row.
+        assert_eq!(graph.navigate(FocusDirection::Right), Some(id("free-games")));
+        assert_eq!(graph.navigate(FocusDirection::Down), Some(id("favorites")));
+        assert_eq!(graph.active_zone(), Some(FocusZoneId::HOME_FILTER_ROW));
+
+        // Up returns cleanly to top bar.
+        assert_eq!(graph.navigate(FocusDirection::Up), Some(id("free-games")));
+        assert_eq!(graph.active_zone(), Some(FocusZoneId::HOME_TOP_BAR));
+    }
+
+    #[test]
+    fn spatial_2d_and_segmented_choice_stepping_respect_rows_and_columns() {
+        let mut graph = FocusGraph::new();
+
+        let mut top = FocusZone::new(FocusZoneId::HOME_TOP_BAR)
+            .with_layout(ZoneLayout::HorizontalRow)
+            .with_boundary(ZoneBoundary::ContainedPrimaryClampCross);
+        top.register_with_rect(id("tab-settings"), rect_at(260.0, 10.0));
+
+        let mut body = FocusZone::new(FocusZoneId::HOME_SETTINGS)
+            .with_layout(ZoneLayout::Spatial2D)
+            .with_boundary(ZoneBoundary::ContainedPrimaryClampCross);
+        // Row 0 left column: segmented choice [Compact | Couch | Tv]
+        body.register_choice_with_rect(id("scale-compact"), true, Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(64.0, 32.0)));
+        body.register_choice_with_rect(id("scale-couch"), true, Rect::from_min_size(Pos2::new(168.0, 100.0), Vec2::new(64.0, 32.0)));
+        body.register_choice_with_rect(id("scale-tv"), true, Rect::from_min_size(Pos2::new(236.0, 100.0), Vec2::new(64.0, 32.0)));
+        // Row 1 left column: volume slider
+        body.register_slider_with_rect(id("volume-slider"), true, Rect::from_min_size(Pos2::new(100.0, 160.0), Vec2::new(200.0, 24.0)));
+        // Row 0 right column: Add Folder button (disjoint X across column gutter)
+        body.register_with_rect(id("add-folder"), Rect::from_min_size(Pos2::new(420.0, 100.0), Vec2::new(120.0, 32.0)));
+
+        graph.register_zone(top);
+        graph.register_zone(body);
+
+        assert_eq!(graph.enter_zone(FocusZoneId::HOME_SETTINGS, None, true), Some(id("scale-compact")));
+        // Choice stepping moves across siblings in the same segmented control only.
+        assert_eq!(graph.step_horizontal_choice(true), Some(id("scale-couch")));
+        assert_eq!(graph.step_horizontal_choice(true), Some(id("scale-tv")));
+        // At rightmost choice pill, step_horizontal_choice stops (does not jump across column gutter).
+        assert_eq!(graph.step_horizontal_choice(true), None);
+        // Spatial Right can still cross across the column gutter to Add Folder.
+        assert_eq!(graph.navigate(FocusDirection::Right), Some(id("add-folder")));
+        // Spatial Left returns to scale-tv.
+        assert_eq!(graph.navigate(FocusDirection::Left), Some(id("scale-tv")));
+        // Down skips remaining segmented pills and visits volume-slider in row 1.
+        assert_eq!(graph.navigate(FocusDirection::Down), Some(id("volume-slider")));
+        assert!(graph.active_control_info().is_some_and(|(_, c, _)| c.is_slider()));
+        // Up returns cleanly to the segmented row in one step, and a second Up crosses to top bar.
+        assert_eq!(graph.navigate(FocusDirection::Up), Some(id("scale-compact")));
+        assert_eq!(graph.navigate(FocusDirection::Up), Some(id("tab-settings")));
+        assert_eq!(graph.active_zone(), Some(FocusZoneId::HOME_TOP_BAR));
     }
 }

@@ -232,6 +232,7 @@ impl HomeState {
     }
 
     /// Cycle through `All -> Favorites -> <dynamic genres...>` using LB/RB.
+    #[allow(dead_code)] // L/R now switches top-level Home tabs (#1529); retained for PR 3 legend cleanup.
     pub(super) fn cycle_filter(&mut self, forward: bool) {
         let mut choices: Vec<LibraryFilter> = Vec::with_capacity(2 + self.available_genres.len());
         choices.push(LibraryFilter::All);
