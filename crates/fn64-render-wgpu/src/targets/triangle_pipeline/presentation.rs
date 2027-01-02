@@ -13,6 +13,7 @@ use super::{
     TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT,
     DEPTH_FORMAT,
 };
+use crate::device::pass_timing::{GpuPass, GpuSection, TimedEncoder};
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     host_replay_fragment_fast_wgsl, host_replay_fragment_wgsl,
@@ -1079,7 +1080,7 @@ impl TrianglePipelineRenderer {
     pub(crate) fn draw_presentation_resident(
         &mut self,
         fixtures: &[TriangleFixture],
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         self.draw_presentation_resident_with_policy(
             fixtures,
@@ -1096,7 +1097,7 @@ impl TrianglePipelineRenderer {
         &mut self,
         fixtures: &[TriangleFixture],
         msaa: crate::PresentationMsaa,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         self.draw_presentation_resident_with_policy(
             fixtures,
@@ -1413,7 +1414,7 @@ impl TrianglePipelineRenderer {
         texture_pack: Option<&TexturePackControl>,
         fidelity: crate::PresentationFidelity,
         force_status_reduce: bool,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         if let Some(poisoned) = self.poisoned() {
             return Err(poisoned);
@@ -1557,12 +1558,14 @@ impl TrianglePipelineRenderer {
                 .queue
                 .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
         }
-        let mut encoder = self
+        let encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-motion-scratch-raster"),
             });
+        let mut encoder =
+            TimedEncoder::new(encoder, self.gpu.pass_clock.as_ref(), GpuSection::MotionScratch);
 
         // Always start from fresh clear color AND fresh clear depth (1.0).
         if replay.states.is_empty() {
@@ -1570,6 +1573,7 @@ impl TrianglePipelineRenderer {
                 Some((msaa_c, msaa_d)) => (msaa_c, Some(&scratch.color_view), msaa_d),
                 None => (&scratch.color_view, None, &scratch.depth_view),
             };
+            let samples = encoder.timer.pass(GpuPass::SeedClear);
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fn64-motion-scratch-clear-only"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1589,7 +1593,7 @@ impl TrianglePipelineRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: samples.render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1633,9 +1637,10 @@ impl TrianglePipelineRenderer {
         }
 
         if run_status_reduce {
+            let samples = encoder.timer.pass(GpuPass::StatusReduce);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fn64-motion-scratch-status-reduce"),
-                timestamp_writes: None,
+                timestamp_writes: samples.compute(),
             });
             pass.set_pipeline(if want_msaa {
                 &self.presentation_status_reduce_pipeline
@@ -1706,7 +1711,7 @@ impl TrianglePipelineRenderer {
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
         fidelity: crate::PresentationFidelity,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         // When no draw uses dynamic LOD tiles, `fs_host` cannot fail TMEM
         // status, so the status-reduce compute pass is skipped and
@@ -1741,7 +1746,7 @@ impl TrianglePipelineRenderer {
         texture_pack: Option<&TexturePackControl>,
         fidelity: crate::PresentationFidelity,
         readback_policy: ReadbackPolicy,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         self.draw_presentation(
             fixtures,
@@ -1765,7 +1770,7 @@ impl TrianglePipelineRenderer {
         texture_pack: Option<&TexturePackControl>,
         fidelity: crate::PresentationFidelity,
         readback_policy: ReadbackPolicy,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         assert!(
             !fixtures.is_empty(),
@@ -1921,12 +1926,14 @@ impl TrianglePipelineRenderer {
                 .queue
                 .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
         }
-        let mut encoder = self
+        let encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-raster"),
             });
+        let mut encoder =
+            TimedEncoder::new(encoder, self.gpu.pass_clock.as_ref(), GpuSection::Raster);
         // For host replay with a uniform seed clear, fold the clear directly
         // into the single host-replay render pass instead of opening a separate
         // MSAA seed-clear pass and round-tripping the 4x attachment through RAM.
@@ -1997,9 +2004,10 @@ impl TrianglePipelineRenderer {
             );
         }
         if run_status_reduce {
+            let samples = encoder.timer.pass(GpuPass::StatusReduce);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fn64-presentation-status-reduce"),
-                timestamp_writes: None,
+                timestamp_writes: samples.compute(),
             });
             pass.set_pipeline(if want_msaa {
                 &self.presentation_status_reduce_pipeline
@@ -2109,7 +2117,7 @@ impl TrianglePipelineRenderer {
     #[allow(clippy::too_many_arguments)]
     fn encode_presentation_draws(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         fixtures: &[TriangleFixture],
         host: Option<&[HostDrawState]>,
         layout: &FixtureLayout,
@@ -2204,7 +2212,7 @@ impl TrianglePipelineRenderer {
     /// its first presentation draw. A uniform seed clears and resolves.
     fn encode_presentation_seed(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         color_view: &wgpu::TextureView,
         multisample_view: &wgpu::TextureView,
     ) {
@@ -2213,6 +2221,7 @@ impl TrianglePipelineRenderer {
             .as_mut()
             .and_then(|span| span.pending_clear.take())
         {
+            let samples = encoder.timer.pass(GpuPass::SeedClear);
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fn64-presentation-seed-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2225,7 +2234,7 @@ impl TrianglePipelineRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: samples.render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2265,6 +2274,7 @@ impl TrianglePipelineRenderer {
                     }],
                 })
         };
+        let samples = encoder.timer.pass(GpuPass::Seed);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64-presentation-multisample-seed"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2277,7 +2287,7 @@ impl TrianglePipelineRenderer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: samples.render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

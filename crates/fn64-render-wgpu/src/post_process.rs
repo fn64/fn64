@@ -48,6 +48,7 @@
 //!   DWM treats scRGB `1.0` as 80 nits regardless of the desktop SDR brightness
 //!   slider; per-display Windows scRGB white-level scaling is not yet queried.
 
+use crate::device::pass_timing::{GpuPass, GpuPassClock, GpuSection, PassTimer};
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     POST_CRT_WGSL, POST_DEBAND_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
@@ -747,6 +748,7 @@ pub struct PostProcessChain {
     hdr_overlay_targets: Option<HdrOverlayTargets>,
     hdr_peak_scale: f32,
     hdr_sdr_white_nits: f32,
+    pass_clock: Option<GpuPassClock>,
 }
 
 impl PostProcessChain {
@@ -922,7 +924,13 @@ impl PostProcessChain {
             hdr_overlay_targets: None,
             hdr_peak_scale: DEFAULT_HDR_PEAK_SCALE,
             hdr_sdr_white_nits: DEFAULT_HDR_SDR_WHITE_NITS,
+            pass_clock: GpuPassClock::from_trace(device, queue),
         }
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn set_pass_clock(&mut self, clock: Option<GpuPassClock>) {
+        self.pass_clock = clock;
     }
 
     pub fn surface_format(&self) -> wgpu::TextureFormat {
@@ -1148,6 +1156,8 @@ impl PostProcessChain {
             .composite_bg
             .clone();
         let pipeline = self.output_hdr_overlay_pipeline(target_format);
+        let mut timer = PassTimer::begin(self.pass_clock.as_ref(), GpuSection::HdrComposite);
+        let samples = timer.pass(GpuPass::HdrOverlay);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64 post-process hdr overlay composite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1160,13 +1170,15 @@ impl PostProcessChain {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: samples.render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &composite_bg, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        timer.finish(encoder);
     }
 
     /// Encode the composed post-processing chain into an arbitrary color target
@@ -1238,23 +1250,31 @@ impl PostProcessChain {
             *written = Some(key);
         }
         let crop_inputs = crop_pipeline.as_ref().map(|_| (filter_slot, present_to_intermediate));
+        let mut timer = PassTimer::begin(self.pass_clock.as_ref(), GpuSection::PostProcess);
         for pass_kind in plan.passes {
             match pass_kind {
                 PostPassKind::ViDeblur => {
                     current_slot = Some(self.run_field_pass(
                         encoder,
+                        &mut timer,
                         FieldPassKind::ViDeblur,
                         current_slot,
                         crop_inputs,
                     ));
                 }
                 PostPassKind::Deband => {
-                    current_slot =
-                        Some(self.run_field_pass(encoder, FieldPassKind::Deband, current_slot, crop_inputs));
+                    current_slot = Some(self.run_field_pass(
+                        encoder,
+                        &mut timer,
+                        FieldPassKind::Deband,
+                        current_slot,
+                        crop_inputs,
+                    ));
                 }
                 PostPassKind::Fxaa => {
                     current_slot = Some(self.run_field_pass(
                         encoder,
+                        &mut timer,
                         FieldPassKind::Fxaa,
                         current_slot,
                         crop_inputs,
@@ -1267,6 +1287,7 @@ impl PostProcessChain {
                     let pipeline = crop_pipeline
                         .as_ref()
                         .unwrap_or_else(|| self.output_present_pipeline(target_format));
+                    let samples = timer.pass(GpuPass::Present);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process present pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1279,7 +1300,7 @@ impl PostProcessChain {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: samples.render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -1321,6 +1342,7 @@ impl PostProcessChain {
                         .as_ref()
                         .or(self.crt_stage_present_pipeline.as_ref())
                         .expect("crt_stage_present_pipeline ensured");
+                    let samples = timer.pass(GpuPass::PresentToIntermediate);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process present-to-intermediate pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1333,7 +1355,7 @@ impl PostProcessChain {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: samples.render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -1368,6 +1390,7 @@ impl PostProcessChain {
 
                     // 1) Half-res bright-pass extract (`scene` -> `bloom_a`)
                     {
+                        let samples = timer.pass(GpuPass::BloomExtract);
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fn64 post-process remaster bloom extract pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1380,7 +1403,7 @@ impl PostProcessChain {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: samples.render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -1390,6 +1413,7 @@ impl PostProcessChain {
                     }
                     // 2) Separable horizontal Gaussian blur (`bloom_a` -> `bloom_b`)
                     {
+                        let samples = timer.pass(GpuPass::BloomBlurH);
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fn64 post-process remaster bloom blur-h pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1402,7 +1426,7 @@ impl PostProcessChain {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: samples.render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -1412,6 +1436,7 @@ impl PostProcessChain {
                     }
                     // 3) Separable vertical Gaussian blur (`bloom_b` -> `bloom_a`)
                     {
+                        let samples = timer.pass(GpuPass::BloomBlurV);
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fn64 post-process remaster bloom blur-v pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1424,7 +1449,7 @@ impl PostProcessChain {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: samples.render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -1460,6 +1485,7 @@ impl PostProcessChain {
                             .remaster_crt_stage_pipeline
                             .as_ref()
                             .expect("remaster_crt_stage_pipeline ensured");
+                        let samples = timer.pass(GpuPass::Remaster);
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fn64 post-process remaster-to-crt pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1472,7 +1498,7 @@ impl PostProcessChain {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: samples.render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -1492,6 +1518,7 @@ impl PostProcessChain {
                             self.remaster_params.1 = Some(key);
                         }
                         let pipeline = self.output_remaster_pipeline(target_format);
+                        let samples = timer.pass(GpuPass::Remaster);
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fn64 post-process remaster lighting pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1504,7 +1531,7 @@ impl PostProcessChain {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: samples.render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -1545,6 +1572,7 @@ impl PostProcessChain {
                         .crt_bind_group
                         .clone();
                     let crt_pipeline = self.output_crt_pipeline(target_format);
+                    let samples = timer.pass(GpuPass::Crt);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process crt pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1557,7 +1585,7 @@ impl PostProcessChain {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: samples.render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -1576,6 +1604,7 @@ impl PostProcessChain {
                 }
             }
         }
+        timer.finish(encoder);
     }
 
     fn field_output_present_bg(
@@ -1612,6 +1641,7 @@ impl PostProcessChain {
     fn run_field_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        timer: &mut PassTimer,
         kind: FieldPassKind,
         input_slot: Option<usize>,
         crop_inputs: Option<(usize, bool)>,
@@ -1664,6 +1694,7 @@ impl PostProcessChain {
             .expect("output slot exists")
             .view;
 
+        let samples = timer.pass(kind.gpu_pass());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(kind.pass_label()),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1676,7 +1707,7 @@ impl PostProcessChain {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: samples.render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2471,6 +2502,14 @@ impl FieldPassKind {
             Self::ViDeblur => "fn64 post-process vi-deblur pipeline",
             Self::Deband => "fn64 post-process deband pipeline",
             Self::Fxaa => "fn64 post-process fxaa pipeline",
+        }
+    }
+
+    const fn gpu_pass(self) -> GpuPass {
+        match self {
+            Self::ViDeblur => GpuPass::ViDeblur,
+            Self::Deband => GpuPass::Deband,
+            Self::Fxaa => GpuPass::Fxaa,
         }
     }
 

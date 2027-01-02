@@ -6,6 +6,7 @@ use super::{
     depth_pipeline_index, InFlightTriangleDraw, TriangleFixture, TrianglePipelineError,
     TrianglePipelineRenderer, TriangleTargetExtent,
 };
+use crate::device::pass_timing::{GpuPass, TimedEncoder};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 use crate::state::{Color4, OtherMode, PrimColor};
 #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -272,7 +273,7 @@ impl TrianglePipelineRenderer {
     /// Clear a uniformly seeded span before its first draw or framebuffer snapshot.
     pub(super) fn encode_pending_span_clear(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         color_view: &wgpu::TextureView,
     ) {
         let Some(clear) = self
@@ -282,6 +283,7 @@ impl TrianglePipelineRenderer {
         else {
             return;
         };
+        let samples = encoder.timer.pass(GpuPass::SpanClear);
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64-triangle-pipeline-span-seed-clear"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -294,7 +296,7 @@ impl TrianglePipelineRenderer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: samples.render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -305,7 +307,7 @@ impl TrianglePipelineRenderer {
     /// The returned bind groups must outlive `encoder.finish()`.
     pub(super) fn encode_fixture_runs(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         fixtures: &[TriangleFixture],
         layout: &FixtureLayout,
         targets: FixtureRunTargets<'_>,
@@ -392,6 +394,7 @@ impl TrianglePipelineRenderer {
                 }
                 FixturePipelineKind::ExactSingleSample => {}
             }
+            let samples = encoder.timer.pass(GpuPass::TriangleRun);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fn64-triangle-pipeline-pass"),
                 color_attachments: &[
@@ -433,7 +436,7 @@ impl TrianglePipelineRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: samples.render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

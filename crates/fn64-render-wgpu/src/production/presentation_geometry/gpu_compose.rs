@@ -6,6 +6,7 @@
 use super::detail::ComposeTables;
 use super::PresentationComposeMode;
 use crate::device::callback::{poll_until, CallbackError};
+use crate::device::pass_timing::{GpuPass, GpuPassClock, GpuSection, TimedEncoder};
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
@@ -281,6 +282,8 @@ pub(crate) struct PreparedCompose {
     /// Invocation grid: one per native pixel or one per output texel.
     dispatch: (u32, u32),
     geometry: (u32, u32),
+    /// VI tick of the field, for the geometry trace.
+    pub(super) tick: u64,
     pub output: Arc<GpuComposedImage>,
 }
 
@@ -302,6 +305,7 @@ pub(crate) struct GpuComposer {
     cached_ys: Vec<u32>,
     upload_scratch: Vec<u8>,
     pool: Vec<Arc<GpuComposedImage>>,
+    pass_clock: Option<GpuPassClock>,
 }
 
 impl GpuComposer {
@@ -351,7 +355,13 @@ impl GpuComposer {
             cached_ys: Vec::new(),
             upload_scratch: Vec::new(),
             pool: Vec::new(),
+            pass_clock: GpuPassClock::from_trace(device, queue),
         }
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn set_pass_clock(&mut self, clock: Option<GpuPassClock>) {
+        self.pass_clock = clock;
     }
 
     /// Current bytes held by pooled compose output textures and auxiliary
@@ -537,7 +547,7 @@ impl GpuComposer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_protected_hud_copy(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         prepared: &PreparedCompose,
         hud_mask_geom: &wgpu::Texture,
         curr_endpoint: &wgpu::Texture,
@@ -585,9 +595,10 @@ impl GpuComposer {
                 },
             ],
         });
+        let samples = encoder.timer.pass(GpuPass::HudCopy);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fn64-presentation-motion-hud-copy"),
-            timestamp_writes: None,
+            timestamp_writes: samples.compute(),
         });
         pass.set_pipeline(self.hud_copy_pipeline());
         pass.set_bind_group(0, &bind_group, &[]);
@@ -829,6 +840,7 @@ impl GpuComposer {
             mode: tables.mode,
             dispatch,
             geometry: (tables.geometry_width, tables.geometry_height),
+            tick: super::trace::NONE,
             output,
         }
     }
@@ -837,7 +849,7 @@ impl GpuComposer {
     /// If `geometry` is not the raster extent `prepare` was given.
     pub(crate) fn encode(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         geometry: &wgpu::Texture,
         prepared: &PreparedCompose,
     ) -> Submission {
@@ -908,9 +920,11 @@ impl GpuComposer {
                 },
             ],
         });
+        encoder.timer.set_tick(prepared.tick);
+        let samples = encoder.timer.pass(GpuPass::Compose);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fn64-presentation-detail-compose"),
-            timestamp_writes: None,
+            timestamp_writes: samples.compute(),
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
@@ -946,11 +960,13 @@ impl GpuComposer {
         geometry: &wgpu::Texture,
         prepared: &PreparedCompose,
     ) -> Submission {
-        let mut encoder = self
+        let encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-detail-compose"),
             });
+        let mut encoder =
+            TimedEncoder::new(encoder, self.pass_clock.as_ref(), GpuSection::Compose);
         let submission = self.encode(&mut encoder, geometry, prepared);
         self.queue.submit([encoder.finish()]);
         submission
@@ -966,6 +982,8 @@ mod tests {
     use super::*;
     use crate::{ColorTargetExtent, ColorTargetFormat, ColorTargetKey};
     use fn64_render::{PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState};
+
+    mod pass_timing;
 
     const KEY_ADDRESS: u32 = 0x2000;
 
@@ -1723,7 +1741,8 @@ mod tests {
         let last = prepare(&mut composer).unwrap();
         let handles = last.bind_inputs.clone();
         let texture = last.output.texture().clone();
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder =
+            TimedEncoder::untimed(device.create_command_encoder(&Default::default()));
         let fence = composer.encode(&mut encoder, &raster, &last);
         drop(last);
         let bytes = composer.aux_resident_bytes();

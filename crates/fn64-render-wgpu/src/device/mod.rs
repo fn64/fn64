@@ -1,5 +1,6 @@
 pub(crate) mod adapter_selection;
 pub(crate) mod callback;
+pub(crate) mod pass_timing;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeadlessBackend {

@@ -5,7 +5,7 @@ mod gpu_compose;
 pub(crate) mod host_draw;
 pub(crate) mod motion;
 pub(crate) mod replay;
-pub(super) mod trace;
+pub(crate) mod trace;
 mod worker;
 
 #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -2916,7 +2916,7 @@ fn worker_renderer(
                 )
             });
             let fidelity = stamp_fidelity(epoch.scale);
-            let prepared = composer
+            let mut prepared = composer
                 .prepare_visible(
                     native_input,
                     &tables,
@@ -2986,6 +2986,7 @@ fn worker_renderer(
                 )
             };
             let tick = native.presentation().noise_seed;
+            prepared.tick = tick;
             let span = if draws.fixtures.is_empty() && prefix_matched {
                 let span = cached.expect("prefix has a resident span").span;
                 trace::record(trace::Kind::Raster, tick, 0, 1);

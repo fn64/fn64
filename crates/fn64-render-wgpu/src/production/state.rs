@@ -1,5 +1,6 @@
 use super::presentation_geometry::trace::{self as geometry_trace, Kind as GeometryEvent};
 use super::*;
+use crate::device::pass_timing::TimedEncoder;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -2803,7 +2804,7 @@ impl WgpuBackend {
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&crate::texture_pack::TexturePackControl>,
         fidelity: crate::PresentationFidelity,
-        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+        append: impl FnOnce(&mut TimedEncoder, &wgpu::Texture),
     ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
         let raster = pipeline
             .draw_host_replay_resident(replay, msaa, texture_pack, fidelity, append)

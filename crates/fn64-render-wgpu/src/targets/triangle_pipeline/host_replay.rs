@@ -10,6 +10,7 @@ use super::presentation::rect_presentation_uv_bounds;
 use super::submit::{FixtureRunTargets, HdBindGroups};
 use super::{RasterVertex, TriangleFixture, TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT};
 use crate::blend::BlendColorInput;
+use crate::device::pass_timing::{GpuPass, TimedEncoder};
 use crate::pipeline_timing::PipelineDevice;
 use crate::state::DepthMode;
 use crate::tmem::TileBindingParams;
@@ -910,7 +911,7 @@ impl TrianglePipelineRenderer {
     /// Continuations need both the unresolved samples and their depth.
     pub(super) fn encode_host_replay(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut TimedEncoder,
         fixtures: &[TriangleFixture],
         states: &[HostDrawState],
         layout: &FixtureLayout,
@@ -998,6 +999,7 @@ impl TrianglePipelineRenderer {
         } else {
             &color_only_attachments
         };
+        let samples = encoder.timer.pass(GpuPass::HostReplay);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64-host-replay"),
             color_attachments,
@@ -1013,7 +1015,7 @@ impl TrianglePipelineRenderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: samples.render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

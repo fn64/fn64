@@ -6,6 +6,7 @@
 //! and `flush` drains the rest synchronously at shell exit. Producer rows carry the
 //! submission digest. Field rows join on the VI tick (`ViPresentation::noise_seed`).
 
+use crate::device::pass_timing::{GpuSection, SectionTiming};
 use std::io::Write as _;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -70,6 +71,16 @@ pub enum Kind {
     MotionJobEnd,
     /// Motion scratch worker: slot refused. a = refusal code.
     MotionRefused,
+    /// Device time of one pass: section id, `GpuSection`, `GpuPass`, start after the
+    /// section's earliest sample in ns, duration in ns (`-` when unusable), `SampleFault` or 0.
+    GpuPass,
+    /// Device time of one section: id, `GpuSection`, span ns, busy ns, timed passes,
+    /// untimed passes, host ns bounding the span.
+    GpuSection,
+    /// A section went untimed because the query pool was full. a = `GpuSection`.
+    GpuSectionDropped,
+    /// This device has no timestamp queries; its passes stay untimed.
+    GpuTimingUnavailable,
 }
 
 #[derive(Clone, Copy)]
@@ -343,6 +354,54 @@ pub fn record_select(row: SelectRow) {
     }
 }
 
+pub(crate) fn record_gpu_section(section: Result<SectionTiming, GpuSection>) {
+    let Some(recorder) = recorder() else {
+        return;
+    };
+    let section = match section {
+        Ok(section) => section,
+        Err(dropped) => return record(Kind::GpuSectionDropped, NONE, dropped as u64, NONE),
+    };
+    for timing in &section.passes {
+        let (start, duration, fault) = match timing.sample {
+            Ok((start, duration)) => (start, duration, 0),
+            Err(fault) => (NONE, NONE, fault as u64),
+        };
+        recorder.push(
+            Kind::GpuPass,
+            section.tick,
+            [
+                section.id,
+                section.section as u64,
+                timing.pass as u64,
+                start,
+                duration,
+                fault,
+                NONE,
+            ],
+        );
+    }
+    recorder.push(
+        Kind::GpuSection,
+        section.tick,
+        [
+            section.id,
+            section.section as u64,
+            section.span_ns.unwrap_or(NONE),
+            section.busy_ns,
+            section.passes.len() as u64,
+            section.untimed.into(),
+            section.host_ns,
+        ],
+    );
+    if let Err(fault) = section.check() {
+        eprintln!(
+            "[fn64-geometry-trace] GPU section {} ({:?}): {fault}",
+            section.id, section.section
+        );
+    }
+}
+
 /// Write every buffered row now. Call once the shell has emitted its final counters.
 pub fn flush() {
     if let Some(recorder) = recorder() {
@@ -351,13 +410,16 @@ pub fn flush() {
 }
 
 #[cfg(test)]
+pub(super) const PATH_KNOB: &str = "FN64_GEOMETRY_TRACE";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn unarmed_trace_is_inert() {
         // The test harness never sets FN64_GEOMETRY_TRACE.
-        if !crate::diag_env::diag_env_present("FN64_GEOMETRY_TRACE") {
+        if !crate::diag_env::diag_env_present(PATH_KNOB) {
             assert!(!armed());
             record(Kind::Submit, 1, NONE, NONE);
             flush();

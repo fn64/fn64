@@ -23,6 +23,8 @@ use crate::shader_manifest::{
     COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT, COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL,
     COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
 };
+use crate::device::pass_timing::{optional_features, optional_shared_features, GpuPassClock};
+use crate::production::presentation_geometry::trace;
 use crate::tmem::TILE_BINDING_PARAMS_BYTES;
 use crate::{HeadlessBackend, NoAdapter};
 
@@ -39,6 +41,8 @@ pub(super) struct GpuDevice {
     pub(super) backend: wgpu::Backend,
     pub(super) device_type: wgpu::DeviceType,
     pub(super) max_anisotropy: u16,
+    /// Present only while the geometry trace times this device's passes.
+    pub(super) pass_clock: Option<GpuPassClock>,
     #[cfg(all(test, feature = "host-gpu-tests"))]
     adapter_info: wgpu::AdapterInfo,
     errors: Arc<BoundedErrorSink>,
@@ -214,7 +218,7 @@ impl UninitializedTrianglePipeline {
             feature
         } else {
             wgpu::Features::empty()
-        };
+        } | optional_features(adapter.features(), trace::armed());
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("fn64-triangle-pipeline"),
@@ -235,6 +239,7 @@ impl UninitializedTrianglePipeline {
 
         let adapter_info = adapter.get_info();
         let max_anisotropy = max_anisotropy_for_downlevel(adapter.get_downlevel_capabilities());
+        let pass_clock = GpuPassClock::from_trace(&device, &queue);
         let gpu = GpuDevice {
             device,
             device_token: crate::GpuDeviceToken::mint(),
@@ -242,6 +247,7 @@ impl UninitializedTrianglePipeline {
             backend: adapter_info.backend,
             device_type: adapter_info.device_type,
             max_anisotropy,
+            pass_clock,
             #[cfg(all(test, feature = "host-gpu-tests"))]
             adapter_info,
             errors,
@@ -254,7 +260,13 @@ impl UninitializedTrianglePipeline {
 impl TrianglePipelineRenderer {
     /// The features and limits [`Self::from_shared_device_with_token`] requires, which a
     /// presenter requests when it creates the device it will share.
+    /// An armed geometry trace adds timestamps to the request, not to the requirement.
     pub fn shared_device_requirements() -> (wgpu::Features, wgpu::Limits) {
+        let (required, limits) = Self::shared_device_minimum();
+        (required | optional_shared_features(), limits)
+    }
+
+    fn shared_device_minimum() -> (wgpu::Features, wgpu::Limits) {
         let features = if compute_gpu_timing_enabled() {
             wgpu::Features::TIMESTAMP_QUERY
         } else {
@@ -265,7 +277,7 @@ impl TrianglePipelineRenderer {
 
     /// Build the renderer on a device its owner already created, so its
     /// textures can be sampled by that owner's other pipelines without a
-    /// host round trip. The device must meet [`Self::shared_device_requirements`].
+    /// host round trip. The device must meet [`Self::shared_device_minimum`].
     ///
     /// Uncaptured errors on the shared device are recorded by the renderer
     /// and logged for the device owner.
@@ -295,7 +307,7 @@ impl TrianglePipelineRenderer {
         downlevel: wgpu::DownlevelCapabilities,
         device_token: crate::GpuDeviceToken,
     ) -> Result<Box<Self>, TrianglePipelineError> {
-        let (features, limits) = Self::shared_device_requirements();
+        let (features, limits) = Self::shared_device_minimum();
         if !limits.check_limits(&device.limits()) {
             return Err(TrianglePipelineError::SharedDeviceLimits {
                 adapter: adapter_info.name,
@@ -313,6 +325,7 @@ impl TrianglePipelineRenderer {
             eprintln!("wgpu uncaptured error on the shared presentation device: {error}");
         }));
         let max_anisotropy = max_anisotropy_for_downlevel(downlevel);
+        let pass_clock = GpuPassClock::from_trace(&device, &queue);
         let gpu = GpuDevice {
             device,
             device_token,
@@ -320,6 +333,7 @@ impl TrianglePipelineRenderer {
             backend: adapter_info.backend,
             device_type: adapter_info.device_type,
             max_anisotropy,
+            pass_clock,
             #[cfg(all(test, feature = "host-gpu-tests"))]
             adapter_info,
             errors,
@@ -766,6 +780,16 @@ impl TrianglePipelineRenderer {
 
     pub(crate) const fn poll_timeout(&self) -> std::time::Duration {
         self.gpu.poll_timeout()
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn set_pass_clock(&mut self, clock: Option<GpuPassClock>) {
+        self.gpu.pass_clock = clock;
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) const fn has_pass_clock(&self) -> bool {
+        self.gpu.pass_clock.is_some()
     }
 
     /// Total synchronous `device.poll(Wait)` stalls issued by this renderer.

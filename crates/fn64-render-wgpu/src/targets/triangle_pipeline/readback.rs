@@ -8,6 +8,7 @@ use super::{
     TriangleFixture, TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent,
     COLOR_FORMAT, DEPTH_FORMAT, STATUS_FORMAT,
 };
+use crate::device::pass_timing::TimedEncoder;
 
 pub(super) const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -440,7 +441,7 @@ impl TrianglePipelineRenderer {
             .any(|draw| draw.blend_params.reads_framebuffer_color)
             .then(|| pool.snapshot.clone());
 
-        let mut encoder = self
+        let encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -461,6 +462,7 @@ impl TrianglePipelineRenderer {
         // back.
         // Copies and reading passes are encoded in order. Each pass finishes
         // reading the scratch buffer before the following copy may overwrite it.
+        let mut encoder = TimedEncoder::untimed(encoder);
         self.encode_pending_span_clear(&mut encoder, &color_view);
         // Kept alive until `encoder.finish()`.
         let _bind_groups = self.encode_fixture_runs(
