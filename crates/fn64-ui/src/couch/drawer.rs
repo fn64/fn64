@@ -259,7 +259,8 @@ pub(super) fn draw_quick_drawer(
         });
 
         let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
-        let resume_activated = draw_resume_button(ui, focus_resume, glyph_set, compact, tight);
+        let (resume_id, resume_activated) =
+            draw_resume_button(ui, focus_resume, glyph_set, compact, tight);
         if resume_activated && !(state.confirm_leave_match && state.focus_stay_next_frame) {
             outcome.close_quick = true;
         }
@@ -302,7 +303,7 @@ pub(super) fn draw_quick_drawer(
                         let current_focus = ui.memory(|m| m.focused());
                         let focus_on_trigger_or_none = current_focus.is_none()
                             || current_focus == state.leave_match_trigger_id
-                            || current_focus == Some(ui.make_persistent_id("fn64-esc-rail-resume"));
+                            || current_focus == Some(resume_id);
                         let mut stay_activated = stay.clicked();
                         if state.focus_stay_next_frame {
                             if stay.has_focus() || !focus_on_trigger_or_none {
@@ -1024,7 +1025,7 @@ fn draw_resume_button(
     glyph_set: InputGlyphSet,
     compact: bool,
     tight: bool,
-) -> bool {
+) -> (egui::Id, bool) {
     let height = if tight {
         32.0
     } else if compact {
@@ -1093,7 +1094,7 @@ fn draw_resume_button(
     );
     let cap_pos = Align2::CENTER_CENTER.align_size_within_rect(cap_galley.size(), badge);
     ui.painter().galley(cap_pos.min, cap_galley, CTA_BADGE_TEXT);
-    activated_by_click_or_gamepad(ui, &response)
+    (response.id, activated_by_click_or_gamepad(ui, &response))
 }
 
 fn draw_rail_menu_row(

@@ -404,6 +404,48 @@ fn leave_match_mouse_click_then_gamepad_confirm_dismisses_via_stay() {
             .any(|(t, _)| t == "Leave this online match and return to Library?"),
         "mouse->gamepad Confirm must dismiss via Stay, not reopen prompt"
     );
+
+    // 2. Same mouse->gamepad handoff with ZERO idle repaint frame between click
+    // release and GamepadNavEvent::Activate (when PendingEguiFocus falls back to
+    // Resume's real egui::Id before Stay's first paint): must still dismiss via
+    // Stay and keep Quick Drawer open!
+    let mut rapid_ui = CouchUi::new();
+    rapid_ui.set_quick_drawer_open(true);
+    let mut r_frame = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    let (r_leave_rect, _) = find_label_rect(&r_frame, "Leave Match").expect("footer Leave Match");
+    r_frame.full_output.textures_delta.clear();
+
+    click_pos(&mut rapid_ui, r_leave_rect.center(), &snap);
+    // Immediately press Gamepad Activate BEFORE the confirmation prompt's first repaint!
+    let _ = rapid_ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    let mut r_after = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    r_after.full_output.textures_delta.clear();
+    assert!(
+        r_after.commands.is_empty(),
+        "zero-repaint mouse->gamepad Confirm must select Stay, not emit {:?}",
+        r_after.commands
+    );
+    assert!(
+        rapid_ui.quick_drawer_open(),
+        "zero-repaint mouse->gamepad Confirm must keep Quick Drawer open"
+    );
+    let mut r_settled = rapid_ui.run_game((1280, 720), 1.0, &snap);
+    let r_settled_texts = frame_text_sizes(&r_settled);
+    r_settled.full_output.textures_delta.clear();
+    assert!(
+        rapid_ui.quick_drawer_open(),
+        "Quick Drawer must remain open after zero-repaint mouse->gamepad Stay dismissal"
+    );
+    assert!(
+        r_settled_texts.iter().any(|(t, _)| t == "Resume"),
+        "Quick Drawer root must remain visible: {r_settled_texts:?}"
+    );
+    assert!(
+        !r_settled_texts
+            .iter()
+            .any(|(t, _)| t == "Leave this online match and return to Library?"),
+        "zero-repaint mouse->gamepad Confirm must dismiss prompt via Stay, not leave it open"
+    );
 }
 
 #[test]
