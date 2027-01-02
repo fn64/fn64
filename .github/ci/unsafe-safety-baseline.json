@@ -93,7 +93,6 @@
     "crates/fn64-runtime/src/mmio.rs": 2,
     "crates/fn64-runtime/src/rdram.rs": 10,
     "crates/fn64-runtime/src/rom.rs": 2,
-    "crates/fn64-session/src/save_states/files.rs": 18,
     "crates/fn64-shell/src/app_identity.rs": 4,
     "crates/fn64-shell/src/cartridge_file.rs": 10,
     "crates/fn64-shell/src/cli/tools/mod_author/bundle.rs": 2,
