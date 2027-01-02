@@ -1809,12 +1809,60 @@ impl ExactCheckpointImages {
     }
 }
 
+const MAX_CACHED_PACKET_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct JournalScratch {
+    heads: HashMap<ResourceAccess, Option<usize>>,
+    links: Vec<(CompletedWrite, Option<usize>)>,
+}
+
+thread_local! {
+    static JOURNAL_SCRATCH: std::cell::Cell<JournalScratch> = Default::default();
+    static COMPUTE_SCRATCH: std::cell::Cell<ComputeScratch<'static>> = const {
+        std::cell::Cell::new(ComputeScratch {
+            dispatches: Vec::new(),
+            checkpoint_limits: Vec::new(),
+            accesses: Vec::new(),
+        })
+    };
+}
+
+#[derive(Default)]
+struct ComputeScratch<'a> {
+    dispatches: Vec<ComputeHotColorDispatch<'a>>,
+    checkpoint_limits: Vec<usize>,
+    accesses: Vec<ResourceAccess>,
+}
+
+impl ComputeScratch<'_> {
+    fn recycle(mut self) {
+        if self.dispatches.capacity() > MAX_CACHED_PACKET_ENTRIES
+            || self.checkpoint_limits.capacity() > MAX_CACHED_PACKET_ENTRIES
+            || self.accesses.capacity() > MAX_CACHED_PACKET_ENTRIES
+        {
+            return;
+        }
+        self.dispatches.clear();
+        self.checkpoint_limits.clear();
+        self.accesses.clear();
+        // Dispatches borrow this segment's triangles and TMEM. Only the
+        // empty allocation crosses lifetimes via Vec's in-place collect.
+        COMPUTE_SCRATCH.set(ComputeScratch {
+            dispatches: self.dispatches.into_iter().filter_map(|_| None).collect(),
+            checkpoint_limits: self.checkpoint_limits,
+            accesses: self.accesses,
+        });
+    }
+}
+
 fn merge_staged_writes_in_journal_order(
     expected: &[ResourceAccess],
     color_writes: &[CompletedWrite],
     tmem_writes: &[CompletedWrite],
 ) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
     let total = color_writes.len() + tmem_writes.len();
+    // This allocation becomes the sealed report's owned write list.
     let mut merged = Vec::with_capacity(total);
 
     // Zero-hash fast path: color_writes and tmem_writes are normally produced
@@ -1846,41 +1894,40 @@ fn merge_staged_writes_in_journal_order(
         return Ok(merged);
     }
 
-    // Reordered fallback for the unclaimed remainder only.
-    let mut staged: Vec<Option<CompletedWrite>> = color_writes[ci..]
-        .iter()
-        .chain(&tmem_writes[ti..])
-        .copied()
-        .map(Some)
-        .collect();
-    let mut by_access: std::collections::HashMap<
-        ResourceAccess,
-        std::collections::VecDeque<usize>,
-    > = std::collections::HashMap::with_capacity(staged.len());
-    for (index, write) in staged.iter().enumerate() {
-        let access = write
-            .expect("freshly populated staged write is present")
-            .access();
-        by_access.entry(access).or_default().push_back(index);
+    // Reverse insertion gives each access a FIFO of duplicate claims,
+    // without allocating a separate queue per distinct access.
+    let mut scratch = JOURNAL_SCRATCH.take();
+    for &write in color_writes[ci..].iter().chain(&tmem_writes[ti..]).rev() {
+        let next = scratch
+            .heads
+            .insert(write.access(), Some(scratch.links.len()))
+            .flatten();
+        scratch.links.push((write, next));
     }
-
     for declared in fallback_declared.into_iter().chain(expected_iter) {
-        let index = by_access
+        let write = scratch
+            .heads
             .get_mut(declared)
-            .and_then(std::collections::VecDeque::pop_front)
+            .and_then(|head| {
+                let (write, next) = scratch.links[(*head)?];
+                *head = next;
+                Some(write)
+            })
             .ok_or(WgpuRawDpcExecutionError::MergedWriteUnclaimed {
                 access_index: declared.operation().get(),
             })?;
-        let write = staged[index]
-            .take()
-            .expect("each staged write index is claimed at most once");
         merged.push(write);
     }
-
-    if let Some(write) = staged.into_iter().flatten().next() {
+    // The highest remaining index was staged first.
+    if let Some(&index) = scratch.heads.values().flatten().max() {
         return Err(WgpuRawDpcExecutionError::MergedWriteUndeclared {
-            access_index: write.access().operation().get(),
+            access_index: scratch.links[index].0.access().operation().get(),
         });
+    }
+    if scratch.links.capacity() <= MAX_CACHED_PACKET_ENTRIES {
+        scratch.heads.clear();
+        scratch.links.clear();
+        JOURNAL_SCRATCH.set(scratch);
     }
     Ok(merged)
 }
@@ -1912,8 +1959,8 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
         .initial_bytes
         .as_deref()
         .expect("a deferred compute segment head owns the durable target seed");
-    let mut dispatches = Vec::new();
-    let mut checkpoint_limits = Vec::with_capacity(staged_members.len());
+    let mut scratch = COMPUTE_SCRATCH.take();
+    scratch.checkpoint_limits.reserve(staged_members.len());
     let mut prior_generation = first_color.candidate.predecessor();
     for (member_index, member) in staged_members.iter().enumerate() {
         let color = match &member.outcome {
@@ -1946,20 +1993,23 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
         }
         prior_generation = Some(color.candidate.generation());
         for dispatch in &color.plan.dispatches {
-            let accesses: Vec<_> = dispatch
-                .batch
-                .draws()
-                .iter()
-                .flat_map(ComputeRasterDrawAdmission::accesses)
-                .copied()
-                .collect();
+            scratch.accesses.clear();
+            scratch.accesses.extend(
+                dispatch
+                    .batch
+                    .draws()
+                    .iter()
+                    .flat_map(ComputeRasterDrawAdmission::accesses)
+                    .copied(),
+            );
             let first_triangle_index = dispatch
                 .batch
                 .draws()
                 .first()
                 .expect("a sealed compute dispatch has an admitted draw")
                 .triangle_index();
-            let claimed = claimed_rectangle_from_accesses(key, &accesses, first_triangle_index)?;
+            let claimed =
+                claimed_rectangle_from_accesses(key, &scratch.accesses, first_triangle_index)?;
             let target_width = key.extent().width();
             let (first_column, column_count) = if compute_column_bounds_enabled() {
                 let first = claimed.x() & !1;
@@ -1975,7 +2025,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
             } else {
                 (0, target_width)
             };
-            dispatches.push(ComputeHotColorDispatch {
+            scratch.dispatches.push(ComputeHotColorDispatch {
                 triangles: &dispatch.triangles,
                 tmem: &dispatch.tmem,
                 tile: dispatch.tile,
@@ -1985,16 +2035,17 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 column_count,
             });
         }
-        checkpoint_limits.push(dispatches.len());
+        scratch.checkpoint_limits.push(scratch.dispatches.len());
     }
     let outputs = pipeline
         .compute_triangle_hot_color_chain_checkpoints(
             extent,
             initial_bytes,
-            &dispatches,
-            &checkpoint_limits,
+            &scratch.dispatches,
+            &scratch.checkpoint_limits,
         )
         .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
+    scratch.recycle();
     let mut outputs = ExactCheckpointImages::try_new(outputs, staged_members.len())?;
 
     let mut completed_members = Vec::with_capacity(staged_members.len());
@@ -2648,8 +2699,6 @@ pub(super) fn stage_and_report(
         .into_pending()
         .map_err(WgpuRawDpcExecutionError::Physical)?;
 
-    let tmem_writes: Vec<CompletedWrite> = pending.proposed_effects().to_vec();
-
     // **The GPU half's TMEM images, one per triangle, selected by the SAME
     // `prefix_before` rule the CPU texel reader uses.**
     //
@@ -2711,7 +2760,7 @@ pub(super) fn stage_and_report(
                 color,
             });
         }
-        let effects = BackendEffectReport::try_new(packet, tmem_writes)
+        let effects = BackendEffectReport::try_new(packet, pending.proposed_effects().to_vec())
             .map_err(WgpuRawDpcExecutionError::Effect)?;
         let next_physical = pending
             .into_physical_successor(collector.physical, &effects)
@@ -2726,7 +2775,11 @@ pub(super) fn stage_and_report(
     // runs (see the match above), so one list is offered to the merge --
     // chaining the texrect's again would offer each of its writes twice and
     // let a journal declaring one claim a duplicate.
-    let merged = merged_fill_and_tmem_writes(packet, &staged_fill.guest_writes, &tmem_writes)?;
+    let merged = merged_fill_and_tmem_writes(
+        packet,
+        &staged_fill.guest_writes,
+        pending.proposed_effects(),
+    )?;
     let effects =
         BackendEffectReport::try_new(packet, merged).map_err(WgpuRawDpcExecutionError::Effect)?;
 
@@ -2985,5 +3038,108 @@ mod lane_mapping_tests {
             map_physical_lanes(TmemLoadShape::Tlut, fn64_render::NeutralImageFormat::Rgba, word, &[0xbe, 0xef, 0x00]),
             Err(PhysicalTmemError::InvalidPhysicalFragment)
         );
+    }
+}
+
+#[cfg(test)]
+mod packet_storage_tests {
+    use super::*;
+    use fn64_render_ir::{OperationId, PhysicalMemoryLayout, RdramResource};
+
+    fn write(index: u32, byte: u8) -> CompletedWrite {
+        let layout = PhysicalMemoryLayout::try_new(0x1000).unwrap();
+        let access = ResourceAccess::try_new(
+            OperationId::new(index),
+            AccessMode::Write,
+            AccessPurpose::RenderTarget,
+            ResourceRegion::Rdram {
+                resource: RdramResource::ColorFramebuffer,
+                range: layout.range(index * 8, index * 8 + 8).unwrap(),
+            },
+        )
+        .unwrap();
+        CompletedWrite::try_from_bytes(access, &[byte; 8]).unwrap()
+    }
+
+    #[test]
+    fn steady_state_reordered_journal_reuses_fifo_and_preserves_duplicates() {
+        let a = write(0, 1);
+        let b = write(1, 2);
+        let c = write(0, 3);
+        let expected = [a.access(), a.access(), b.access()];
+        let mut previous = None;
+        for _ in 0..=128 {
+            let merged = merge_staged_writes_in_journal_order(&expected, &[b, a, c], &[]).unwrap();
+            assert_eq!(merged, [a, c, b]);
+            let scratch = JOURNAL_SCRATCH.take();
+            assert!(scratch.heads.is_empty() && scratch.links.is_empty());
+            let buffers = (
+                scratch.links.as_ptr(),
+                scratch.links.capacity(),
+                scratch.heads.capacity(),
+            );
+            if let Some(warm) = previous.replace(buffers) {
+                assert_eq!(buffers, warm);
+            }
+            JOURNAL_SCRATCH.set(scratch);
+        }
+        assert!(matches!(
+            merge_staged_writes_in_journal_order(&expected, &[b, a], &[]),
+            Err(WgpuRawDpcExecutionError::MergedWriteUnclaimed { access_index: 0 })
+        ));
+        assert!(matches!(
+            merge_staged_writes_in_journal_order(&expected[..1], &[b, a, c], &[]),
+            Err(WgpuRawDpcExecutionError::MergedWriteUndeclared { access_index: 1 })
+        ));
+        assert_eq!(
+            merge_staged_writes_in_journal_order(&expected, &[b, a], &[c]).unwrap(),
+            [c, a, b]
+        );
+    }
+
+    #[test]
+    fn steady_state_dispatch_storage_retains_no_segment_borrows() {
+        let access = write(0, 1).access();
+        let mut previous = None;
+        for segment in 0..=128 {
+            let projection = TmemGpuProjection {
+                bytes: [segment; fn64_render_ir::TMEM_BYTES as usize],
+                validity_words: [0; crate::TMEM_VALIDITY_WORDS],
+            };
+            let mut scratch = COMPUTE_SCRATCH.take();
+            assert!(scratch.dispatches.is_empty());
+            assert!(scratch.checkpoint_limits.is_empty());
+            assert!(scratch.accesses.is_empty());
+            for row in 0..8 {
+                scratch.accesses.clear();
+                scratch.accesses.extend([access; 32]);
+                scratch.dispatches.push(ComputeHotColorDispatch {
+                    triangles: &[],
+                    tmem: &projection,
+                    tile: TileBindingParams::unbound(),
+                    first_row: row,
+                    row_count: 1,
+                    first_column: 0,
+                    column_count: 8,
+                });
+                scratch.checkpoint_limits.push(scratch.dispatches.len());
+            }
+            let buffers = (
+                scratch.dispatches.as_ptr().cast::<()>(),
+                scratch.dispatches.capacity(),
+                scratch.checkpoint_limits.as_ptr(),
+                scratch.checkpoint_limits.capacity(),
+                scratch.accesses.as_ptr(),
+                scratch.accesses.capacity(),
+            );
+            if let Some(warm) = previous.replace(buffers) {
+                assert_eq!(buffers, warm);
+            }
+            scratch.recycle();
+        }
+        let mut large = COMPUTE_SCRATCH.take();
+        large.accesses.reserve(MAX_CACHED_PACKET_ENTRIES + 1);
+        large.recycle();
+        assert_eq!(COMPUTE_SCRATCH.take().accesses.capacity(), 0);
     }
 }

@@ -1659,7 +1659,7 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
             },
         );
     }
-    let watch_ranges = pending.declared_write_ranges().to_vec();
+    let watch_ranges = pending.take_declared_write_ranges();
     let scheduled = ScheduledRawDpcTaskBatch {
         stage: Some(ScheduledRawDpcStage::Running {
             pending: Box::new(pending),
@@ -3298,10 +3298,10 @@ pub(crate) fn reset_task_dispatch_for_session() {
     NEXT_PRESENTED_SOURCE_FIELD_GENERATION.with(|cell| cell.set(0));
     PENDING_PRESENTED_POST_VI_FIELD.with(|cell| cell.borrow_mut().take());
     NEXT_PRESENTED_POST_VI_FIELD_GENERATION.with(|cell| cell.set(0));
-    GRAPHICS_TASK_EXECUTION_POLICY
-        .with(|cell| cell.set(GraphicsTaskExecutionPolicy::HleOptimized));
+    GRAPHICS_TASK_EXECUTION_POLICY.set(GraphicsTaskExecutionPolicy::HleOptimized);
     RENDER_LAST_ERROR.with(|cell| cell.borrow_mut().take());
     reset_unwind_refused_dpc_cancellations();
+    reset_batch_requests();
     RAW_DPC_STAGING_SCRATCH.with(|cell| *cell.borrow_mut() = Vec::new());
 
     AUDIO_LAST_ERROR.with(|cell| cell.borrow_mut().take());
@@ -3975,8 +3975,7 @@ pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompCon
         }) as usize;
         let boot_addr = (header.ucode_boot & 0x1fff_ffff) & !7;
         let memory = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let boot = with_host(|host| {
-            let image = host.rsp_boot_images.entry(boot_addr).or_default();
+        let boot = RspBootImage::take(boot_addr, boot_size, |image| {
             for offset in image.len()..boot_size {
                 image.push(unsafe {
                     memory.read_u8(RdramAddr::from_offset(
@@ -3986,10 +3985,11 @@ pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompCon
                     ))
                 });
             }
-            image[..boot_size].to_vec()
         });
         unsafe { crate::pi::admit_live_sp_task(rdram, task_addr, header, &boot) }
             .unwrap_or_else(|error| panic!("osSpTaskLoad_recomp: {error}"));
+        // Restore the cache before exposing the loaded task.
+        drop(boot);
         retain_loaded_rsp_task(loaded);
         if crate::diag_env::diag_env_present("RSP_TRACE_TASK") {
             let memory = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
@@ -5223,4 +5223,65 @@ impl ThreadedRenderBackend {
         }
         true
     }
+}
+
+// Admission re-enters with_host for the fabric. Move the cached allocation
+// across that borrow and return the full image even on an admission error.
+struct RspBootImage {
+    address: u32,
+    size: usize,
+    bytes: Vec<u8>,
+}
+
+impl RspBootImage {
+    fn take(address: u32, size: usize, extend: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let bytes = with_host(|host| {
+            let image = host.rsp_boot_images.entry(address).or_default();
+            extend(image);
+            std::mem::take(image)
+        });
+        Self {
+            address,
+            size,
+            bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for RspBootImage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.size]
+    }
+}
+
+impl Drop for RspBootImage {
+    fn drop(&mut self) {
+        with_host(|host| {
+            host.rsp_boot_images
+                .insert(self.address, std::mem::take(&mut self.bytes));
+        });
+    }
+}
+
+#[test]
+fn steady_state_boot_admission_borrows_the_full_cached_image() {
+    let addr = 0x80;
+    let image = RspBootImage::take(addr, 512, |bytes| {
+        bytes.extend((0..512).map(|i| i as u8));
+    });
+    let expected = (image.as_ptr(), image.bytes.capacity());
+    drop(image);
+    for task in 0..128 {
+        let size = if task % 2 == 0 { 8 } else { 512 };
+        let image = RspBootImage::take(addr, size, |_| {});
+        assert_eq!((image.as_ptr(), image.bytes.capacity()), expected);
+        assert_eq!(image.len(), size);
+        assert!(image.iter().enumerate().all(|(i, &byte)| byte == i as u8));
+    }
+    with_host(|host| {
+        let cached = host.rsp_boot_images.remove(&addr).unwrap();
+        assert_eq!((cached.as_ptr(), cached.len()), (expected.0, 512));
+    });
 }

@@ -263,6 +263,36 @@ mod task_batch_phase_census {
     }
 }
 
+type BatchRequest = (fn64_runtime::DpcSubmissionSource, u32, u32, u64);
+const MAX_CACHED_BATCH_REQUESTS: usize = 4096;
+
+thread_local! {
+    static BATCH_REQUESTS: Cell<Vec<BatchRequest>> = const { Cell::new(Vec::new()) };
+}
+
+pub(in crate::task_dispatch) fn reset_batch_requests() {
+    BATCH_REQUESTS.set(Vec::new());
+}
+
+fn with_batch_requests<T>(
+    streams: &[ClosedDpStream],
+    reserve: impl FnOnce(&[BatchRequest]) -> T,
+) -> (fn64_render::RawRdpStructuralWorkload, T) {
+    let mut requests = BATCH_REQUESTS.take();
+    let mut structural = fn64_render::RawRdpStructuralWorkload::default();
+    requests.extend(streams.iter().map(|stream| {
+        structural = structural.merge(stream.workload);
+        let (start, end) = stream.final_segment_range();
+        (stream.dpc_source(), start, end, stream.temporal_span())
+    }));
+    let result = reserve(&requests);
+    if requests.capacity() <= MAX_CACHED_BATCH_REQUESTS {
+        requests.clear();
+        BATCH_REQUESTS.set(requests);
+    }
+    (structural, result)
+}
+
 pub(crate) struct PendingRawDpcTaskBatch {
     rdram: usize,
     reservation: fn64_runtime::device::ReservedDpcSubmissionBatch,
@@ -271,7 +301,6 @@ pub(crate) struct PendingRawDpcTaskBatch {
     /// with the transaction so the eventual `validate_atomic_completion` can
     /// consume it -- there is no way to reconstruct one here.
     active: Option<(LiveDpcTransaction, DpcAckGuard)>,
-    reserved: Vec<fn64_runtime::DpcSubmission>,
     pub(super) observations: Vec<RspRdpObservationKind>,
     full_sync_count: usize,
     member_count: usize,
@@ -332,7 +361,7 @@ impl PendingRawDpcTaskBatch {
     /// Token of the member activated at handoff; the fabric retirement is
     /// bound to it.
     pub(crate) fn first_dpc_token(&self) -> u64 {
-        self.reserved[0].token
+        self.reservation.submissions()[0].token
     }
 
     #[cfg(feature = "recomp-rs")]
@@ -340,8 +369,8 @@ impl PendingRawDpcTaskBatch {
         self.rdram
     }
 
-    pub(crate) fn declared_write_ranges(&self) -> &[(u32, u32)] {
-        &self.declared_write_ranges
+    pub(crate) fn take_declared_write_ranges(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.declared_write_ranges)
     }
 
     pub(crate) fn retirement_workload(&self) -> fn64_render::RawDpcWorkloadInputs {
@@ -423,27 +452,15 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     };
     let member_count = closed_streams.len();
     let real = unsafe { renderer_rdram_slice(rdram) };
-    let mut structural_workloads =
-        crate::render_observation::enabled().then(|| Vec::with_capacity(member_count));
-    let mut batch_structural = fn64_render::RawRdpStructuralWorkload::default();
-    let requests: Vec<_> = closed_streams
-        .iter()
-        .map(|stream| {
-            let workload = stream.workload;
-            batch_structural = batch_structural.merge(workload);
-            if let Some(workloads) = structural_workloads.as_mut() {
-                workloads.push(workload);
-            }
-            let (start, end) = stream.final_segment_range();
-            (stream.dpc_source(), start, end, stream.temporal_span())
+    let (batch_structural, reservation) = with_batch_requests(&closed_streams, |requests| {
+        with_host(|host| {
+            host.device_fabric
+                .reserve_dpc_submission_batch_with_temporal_spans(requests)
         })
-        .collect();
-    let mut reservation = with_host(|host| {
-        host.device_fabric
-            .reserve_dpc_submission_batch_with_temporal_spans(&requests)
-    })
-    .unwrap_or_else(|error| panic!("reserving raw-DPC task batch: {error}"));
-    let reserved = reservation.submissions().to_vec();
+    });
+    let mut reservation =
+        reservation.unwrap_or_else(|error| panic!("reserving raw-DPC task batch: {error}"));
+    let reserved = reservation.submissions();
 
     let mut captures = Vec::with_capacity(closed_streams.len());
     let mut observations = Vec::with_capacity(closed_streams.len());
@@ -470,12 +487,11 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     }
     let mut work = crate::task_dispatch::rdp_work::TaskWork::begin();
     let mut read_epoch_boundaries = Vec::with_capacity(closed_streams.len());
-    let mut timing_members = structural_workloads
-        .as_ref()
-        .map(|workloads| Vec::with_capacity(workloads.len()));
+    let mut timing_members =
+        crate::render_observation::enabled().then(|| Vec::with_capacity(member_count));
     let mut full_sync_count = 0usize;
     for (member_index, (mut stream, reserved)) in
-        closed_streams.into_iter().zip(&reserved).enumerate()
+        closed_streams.into_iter().zip(reserved).enumerate()
     {
         if let Some(members) = timing_members.as_mut() {
             let member_ordinal =
@@ -483,9 +499,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             members.push(crate::RenderBatchMemberTimingObservation {
                 member_ordinal,
                 transaction: fn64_runtime::DpcTransactionId::from_submission(*reserved),
-                structural_workload: structural_workloads
-                    .as_ref()
-                    .expect("timing members require retained structural workloads")[member_index],
+                structural_workload: stream.workload,
                 dp_end_boundaries: stream
                     .read_epoch_boundaries
                     .iter()
@@ -617,10 +631,14 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         );
     }
     let mut declared_write_ranges = Vec::new();
-    for member in &planned {
-        member.extend_declared_rdram_write_ranges(&mut declared_write_ranges);
+    if cfg!(feature = "recomp-rs") {
+        for member in &planned {
+            member.extend_declared_rdram_write_ranges(&mut declared_write_ranges);
+        }
+        fn64_render::PlannedRawDpcSubmission::coalesce_rdram_write_ranges(
+            &mut declared_write_ranges,
+        );
     }
-    fn64_render::PlannedRawDpcSubmission::coalesce_rdram_write_ranges(&mut declared_write_ranges);
     let retirement_workload = planned.iter().fold(
         fn64_render::RawDpcWorkloadInputs::new(batch_structural, 0, 0),
         |inputs, member| {
@@ -713,7 +731,9 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     // when host rasterization later finishes. Activate that exact reserved
     // identity before the worker starts; its cancellation guard remains on
     // the emulation thread while immutable render inputs move away.
-    let first_expected = reserved[0];
+    let first_expected = *reserved
+        .first()
+        .expect("a non-empty batch reserves a first member");
     let first_active = match with_host(|host| {
         host.device_fabric
             .activate_reserved_dpc_submission(&mut reservation)
@@ -750,9 +770,6 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         rdram: rdram as usize,
         reservation,
         active: Some(LiveDpcTransaction::new(first_active)),
-        // `new` returns `(LiveDpcTransaction, DpcAckGuard)`, which is exactly
-        // this field's tuple shape.
-        reserved,
         observations,
         full_sync_count,
         member_count,
@@ -806,7 +823,6 @@ fn finish_raw_dpc_task_batch_via_session(
     let PendingRawDpcTaskBatch {
         reservation,
         active,
-        reserved,
         observations,
         full_sync_count,
         member_count,
@@ -819,17 +835,14 @@ fn finish_raw_dpc_task_batch_via_session(
         visual_evidence,
         ..
     } = &mut pending;
-    assert_eq!(prepared.len(), reserved.len());
+    assert_eq!(prepared.len(), reservation.submissions().len());
 
     let batch_copyback = visual_evidence.is_none() && prepared.len() > 1;
     let mut committed_members = batch_copyback.then(|| Vec::with_capacity(prepared.len()));
     let mut coalesced = batch_copyback.then(BatchGuestWriteCoalescer::new);
 
-    for (member_index, (member, expected_fabric)) in prepared
-        .into_iter()
-        .zip(reserved.iter().copied())
-        .enumerate()
-    {
+    for (member_index, member) in prepared.into_iter().enumerate() {
+        let expected_fabric = reservation.submissions()[member_index];
         let submission = member.submission();
         let observation_started = render_observation
             .as_ref()
@@ -1506,7 +1519,7 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
             None
         }
     };
-    assert_eq!(prepared.len(), pending.reserved.len());
+    assert_eq!(prepared.len(), pending.reservation.submissions().len());
 
     // Mark which members contribute to at least one early run (or all members
     // under CPU-store coherence) so deferred GPU surfaces materialize host
@@ -1531,11 +1544,8 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
         )>,
     > = Vec::with_capacity(prepared.len());
 
-    for (member_index, (member, expected_fabric)) in prepared
-        .into_iter()
-        .zip(pending.reserved.iter().copied())
-        .enumerate()
-    {
+    for (member_index, member) in prepared.into_iter().enumerate() {
+        let expected_fabric = pending.reservation.submissions()[member_index];
         let submission = member.submission();
         let observation_started = pending
             .render_observation
@@ -2026,4 +2036,53 @@ mod batch_coalesce_tests {
             assert!(!rdram_range_matches_logical_bytes(&view, start, &mutated_tail));
         }
     }
+}
+
+#[test]
+fn steady_state_batch_requests_reuse_only_empty_storage() {
+    let streams: Vec<_> = (0..16)
+        .map(|index| ClosedDpStream {
+            source: fn64_render::RawDpcSource::Rdram,
+            segments: vec![DpStreamSegment {
+                start: index * 16,
+                end: index * 16 + 8,
+                words: vec![0; 2],
+                full_sync_sites: 0,
+            }],
+            workload: Default::default(),
+            read_epoch_boundaries: Vec::new(),
+        })
+        .collect();
+    let mut fabric = DeviceFabric::new(
+        PiDma::new(InMemoryRom::new(Vec::new())),
+        FixedPiTiming(Cycles::new(1)),
+    );
+    let (_, ptr) = with_batch_requests(&streams, |requests| requests.as_ptr());
+    let warm = BATCH_REQUESTS.take();
+    let initial = warm.capacity();
+    BATCH_REQUESTS.set(warm);
+    for i in 0..128 {
+        let len = 1 + i % streams.len();
+        let (_, reservation) = with_batch_requests(&streams[..len], |requests| {
+            assert_eq!(requests.as_ptr(), ptr);
+            assert_eq!(requests.len(), len);
+            fabric
+                .reserve_dpc_submission_batch_with_temporal_spans(requests)
+                .unwrap()
+        });
+        let cached = BATCH_REQUESTS.take();
+        assert!(cached.is_empty());
+        assert_eq!((cached.as_ptr(), cached.capacity()), (ptr, initial));
+        BATCH_REQUESTS.set(cached);
+        for (index, submission) in reservation.submissions().iter().enumerate() {
+            assert_eq!(submission.start, index as u32 * 16);
+            assert_eq!(submission.end, submission.start + 8);
+        }
+    }
+    reset_batch_requests();
+    assert_eq!(BATCH_REQUESTS.take().capacity(), 0);
+    BATCH_REQUESTS.set(Vec::with_capacity(MAX_CACHED_BATCH_REQUESTS + 1));
+    let (_, failure) = with_batch_requests(&streams, |_| Err::<(), _>("rejected"));
+    assert!(failure.is_err());
+    assert_eq!(BATCH_REQUESTS.take().capacity(), 0);
 }

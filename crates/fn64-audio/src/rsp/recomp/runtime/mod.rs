@@ -109,7 +109,72 @@ impl RspRdramStorageIdentity {
 struct RspRdramBeforeImage {
     after_epoch: RspRdramReadEpoch,
     start: usize,
-    bytes: Box<[u8]>,
+    bytes: Range<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BeforeImages {
+    rows: Vec<RspRdramBeforeImage>,
+    bytes: Vec<u8>,
+}
+
+// Only empty storage can return to the pool. A drained history or a
+// snapshot can outlive the machine and must keep its own rows and bytes.
+thread_local! {
+    static BEFORE_IMAGE_STORAGE: std::cell::Cell<(Vec<RspRdramBeforeImage>, Vec<u8>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl BeforeImages {
+    const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn record(
+        &mut self,
+        after_epoch: RspRdramReadEpoch,
+        start: usize,
+        source: &[u8],
+    ) -> Result<(), TemporalHistoryCapacityError> {
+        let next_bytes =
+            checked_temporal_history_growth(self.len(), self.bytes.len(), source.len())?;
+        if self.rows.capacity() == 0 {
+            (self.rows, self.bytes) = BEFORE_IMAGE_STORAGE.take();
+        }
+        let bytes = self.bytes.len()..next_bytes;
+        self.bytes.extend_from_slice(source);
+        self.rows.push(RspRdramBeforeImage {
+            after_epoch,
+            start,
+            bytes,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for BeforeImages {
+    fn drop(&mut self) {
+        if self.rows.capacity() == 0
+            || self.bytes.capacity() + self.rows.capacity() * size_of::<RspRdramBeforeImage>()
+                > Self::MAX_CACHED_BYTES
+        {
+            return;
+        }
+        self.rows.clear();
+        self.bytes.clear();
+        let _ = BEFORE_IMAGE_STORAGE.try_with(|slot| {
+            slot.set((
+                std::mem::take(&mut self.rows),
+                std::mem::take(&mut self.bytes),
+            ));
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,8 +207,7 @@ pub struct RspDeferredDpcHistory {
     submissions: Vec<RspDpSubmission>,
     storage_identity: RspRdramStorageIdentity,
     current_epoch: RspRdramReadEpoch,
-    before_images: Vec<RspRdramBeforeImage>,
-    before_image_bytes: usize,
+    before_images: BeforeImages,
 }
 
 impl RspDeferredDpcHistory {
@@ -165,7 +229,7 @@ impl RspDeferredDpcHistory {
     }
 
     pub const fn before_image_byte_len(&self) -> usize {
-        self.before_image_bytes
+        self.before_images.bytes.len()
     }
 
     /// Returns true if any recorded RDRAM write after `epoch` overlaps `[start, end)`.
@@ -173,7 +237,7 @@ impl RspDeferredDpcHistory {
         // `before_images` is appended in strictly increasing `after_epoch` order
         // by `write_rsp_memory_to_rdram`, so reverse iteration stops as soon as
         // `after_epoch <= epoch`.
-        for image in self.before_images.iter().rev() {
+        for image in self.before_images.rows.iter().rev() {
             if image.after_epoch <= epoch {
                 break;
             }
@@ -226,7 +290,7 @@ impl RspDeferredDpcHistory {
                     storage_len: final_storage.len(),
                 })?;
         out.copy_from_slice(source);
-        for image in self.before_images.iter().rev() {
+        for image in self.before_images.rows.iter().rev() {
             if image.after_epoch <= epoch {
                 break;
             }
@@ -240,10 +304,10 @@ impl RspDeferredDpcHistory {
                 continue;
             }
             let output_offset = overlap_start - start;
-            let image_offset = overlap_start - image.start;
+            let image_offset = image.bytes.start + (overlap_start - image.start);
             let len = overlap_end - overlap_start;
             out[output_offset..output_offset + len]
-                .copy_from_slice(&image.bytes[image_offset..image_offset + len]);
+                .copy_from_slice(&self.before_images.bytes[image_offset..image_offset + len]);
         }
         Ok(())
     }
@@ -468,8 +532,7 @@ pub struct RspArchitecturalState {
     dp_submissions: Vec<RspDpSubmission>,
     rdram_storage_identity: Option<RspRdramStorageIdentity>,
     rdram_read_epoch: RspRdramReadEpoch,
-    rdram_before_images: Vec<RspRdramBeforeImage>,
-    rdram_before_image_bytes: usize,
+    rdram_before_images: BeforeImages,
 }
 
 /// Used only for equality within a watched slice, never as a continuation.
@@ -477,6 +540,7 @@ pub struct RspArchitecturalState {
 pub(crate) struct PollSnapshot {
     registers: RspArchitecturalState,
     submissions: usize,
+    before_image_bytes: usize,
     last_release: Option<u64>,
 }
 
@@ -626,7 +690,6 @@ fn64_runtime::state_owner! {
             dp_submissions,
             rdram_storage_identity,
             rdram_before_images,
-            rdram_before_image_bytes,
         }
     }
 }
@@ -738,10 +801,7 @@ impl RspMachineState {
         if !state.dp_submissions.is_empty() {
             return Err("pre-rspboot capture has pending DPC submissions");
         }
-        if state.rdram_storage_identity.is_some()
-            || !state.rdram_before_images.is_empty()
-            || state.rdram_before_image_bytes != 0
-        {
+        if state.rdram_storage_identity.is_some() || !state.rdram_before_images.is_empty() {
             return Err("pre-rspboot capture has pointer-bound temporal RDRAM history");
         }
         let vu = &state.vu;
@@ -854,8 +914,7 @@ impl RspMachineState {
                 dp_submissions: Vec::new(),
                 rdram_storage_identity: None,
                 rdram_read_epoch: RspRdramReadEpoch(read_epoch),
-                rdram_before_images: Vec::new(),
-                rdram_before_image_bytes: 0,
+                rdram_before_images: BeforeImages::default(),
             },
             diagnostic_steps: wire.diagnostic_steps,
         })
@@ -1008,8 +1067,8 @@ pub struct RspMachine<'a> {
     /// Main memory (rdram), for DMA. Bounds-checked on every access.
     pub rdram: &'a mut [u8],
     /// Explicit RDRAM/host-alias ranges admitted to the SP DMA engine. The
-    /// default is the complete supplied slice; whole-game adapters narrow it
-    /// to physical RDRAM plus loaded static-overlay aliases.
+    /// empty default admits the supplied slice. Explicit restrictions
+    /// must always contain at least one range.
     dma_rdram_ranges: Vec<Range<usize>>,
     /// RSP status bits as observed through CP0 $c4. DMA is synchronous in the
     /// recompiled runtime, so BUSY/FULL never remain set across instructions.
@@ -1028,8 +1087,7 @@ pub struct RspMachine<'a> {
     dp_submissions: Vec<RspDpSubmission>,
     rdram_storage_identity: RspRdramStorageIdentity,
     rdram_read_epoch: RspRdramReadEpoch,
-    rdram_before_images: Vec<RspRdramBeforeImage>,
-    rdram_before_image_bytes: usize,
+    rdram_before_images: BeforeImages,
     /// Half-open RDRAM byte ranges written by SP DMA since the previous
     /// drain. The admitted-range check above the copy remains authoritative;
     /// this log lets callers commit only bytes the RSP could have changed.
@@ -1045,7 +1103,6 @@ impl<'a> RspMachine<'a> {
     /// (`r1 = 0xFC0`, the initial stack pointer the recompiler seeds —
     /// `rsp_recomp.cpp` `r1 = 0xFC0;`).
     pub fn new(rdram: &'a mut [u8]) -> Self {
-        let rdram_len = rdram.len();
         let rdram_storage_identity = RspRdramStorageIdentity::of(rdram);
         let mut ctx = RspContext::new();
         ctx.r[1] = 0xFC0;
@@ -1062,7 +1119,7 @@ impl<'a> RspMachine<'a> {
             sp_interrupt_effect: None,
             dmem: Dmem::new(),
             rdram,
-            dma_rdram_ranges: std::iter::once(0..rdram_len).collect(),
+            dma_rdram_ranges: Vec::new(),
             sp_status: 0,
             sp_semaphore: false,
             dma_read_length: 0,
@@ -1078,8 +1135,7 @@ impl<'a> RspMachine<'a> {
             dp_submissions: Vec::new(),
             rdram_storage_identity,
             rdram_read_epoch: RspRdramReadEpoch::INITIAL,
-            rdram_before_images: Vec::new(),
-            rdram_before_image_bytes: 0,
+            rdram_before_images: BeforeImages::default(),
             rdram_writes: Vec::new(),
             dma_journal: Vec::new(),
             unpopulated_dma: Vec::new(),
@@ -1107,6 +1163,7 @@ impl<'a> RspMachine<'a> {
         PollSnapshot {
             registers: self.snapshot_registers::<false>(),
             submissions: self.dp_submissions.len(),
+            before_image_bytes: self.rdram_before_images.bytes.len(),
             last_release: self.dp_submissions.last().map(RspDpSubmission::release_cycle),
         }
     }
@@ -1146,9 +1203,8 @@ impl<'a> RspMachine<'a> {
             rdram_before_images: if HISTORY {
                 self.rdram_before_images.clone()
             } else {
-                Vec::new()
+                BeforeImages::default()
             },
-            rdram_before_image_bytes: self.rdram_before_image_bytes,
         }
     }
 
@@ -1191,7 +1247,6 @@ impl<'a> RspMachine<'a> {
         self.dp_submissions = state.dp_submissions;
         self.rdram_read_epoch = state.rdram_read_epoch;
         self.rdram_before_images = state.rdram_before_images;
-        self.rdram_before_image_bytes = state.rdram_before_image_bytes;
     }
 
     /// Capture complete non-memory state, including diagnostic accounting.
@@ -1222,22 +1277,21 @@ impl<'a> RspMachine<'a> {
             "RSP DMA requires at least one admitted RDRAM range"
         );
         ranges.sort_unstable_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-        for range in ranges {
+        for range in &ranges {
             assert!(
                 range.start < range.end && range.end <= self.rdram.len(),
                 "RSP DMA admitted range {range:?} is invalid for backing length {:#x}",
                 self.rdram.len()
             );
-            if let Some(last) = merged.last_mut() {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
-            }
-            merged.push(range);
         }
-        self.dma_rdram_ranges = merged;
+        ranges.dedup_by(|next, previous| {
+            if next.start > previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(next.end);
+            true
+        });
+        self.dma_rdram_ranges = ranges;
     }
 
     /// Replace DMEM from an architectural, big-endian byte image.
@@ -1336,15 +1390,12 @@ impl<'a> RspMachine<'a> {
     /// Drain DPC ranges together with their move-only historical-read authority.
     pub fn take_deferred_dpc_history(&mut self) -> RspDeferredDpcHistory {
         self.finish_release(self.pipeline.last_issue_end());
-        let history = RspDeferredDpcHistory {
+        RspDeferredDpcHistory {
             submissions: core::mem::take(&mut self.dp_submissions),
             storage_identity: self.rdram_storage_identity,
             current_epoch: self.rdram_read_epoch,
             before_images: core::mem::take(&mut self.rdram_before_images),
-            before_image_bytes: self.rdram_before_image_bytes,
-        };
-        self.rdram_before_image_bytes = 0;
-        history
+        }
     }
 
     // -- Scalar register access (r0 hardwired zero) --
@@ -2355,27 +2406,16 @@ impl<'a> RspMachine<'a> {
             }
             let after_epoch = self.rdram_read_epoch.checked_next();
             if !self.dp_submissions.is_empty() {
-                let next_bytes = checked_temporal_history_growth(
-                    self.rdram_before_images.len(),
-                    self.rdram_before_image_bytes,
-                    populated,
-                )
-                .unwrap_or_else(|error| match error {
-                    TemporalHistoryCapacityError::EntryLimit { current, added, limit } => panic!(
-                        "RSP temporal RDRAM before-image entry limit before SP DMA mutation: current={current} added={added} limit={limit}"
-                    ),
-                    TemporalHistoryCapacityError::ByteLimit { current, added, limit } => panic!(
-                        "RSP temporal RDRAM before-image byte limit before SP DMA mutation: current={current} added={added} limit={limit}"
-                    ),
-                });
-                self.rdram_before_images.push(RspRdramBeforeImage {
-                    after_epoch,
-                    start: dram,
-                    bytes: self.rdram[dram..dram + populated]
-                        .to_vec()
-                        .into_boxed_slice(),
-                });
-                self.rdram_before_image_bytes = next_bytes;
+                self.rdram_before_images
+                    .record(after_epoch, dram, &self.rdram[dram..dram + populated])
+                    .unwrap_or_else(|error| match error {
+                        TemporalHistoryCapacityError::EntryLimit { current, added, limit } => panic!(
+                            "RSP temporal RDRAM before-image entry limit before SP DMA mutation: current={current} added={added} limit={limit}"
+                        ),
+                        TemporalHistoryCapacityError::ByteLimit { current, added, limit } => panic!(
+                            "RSP temporal RDRAM before-image byte limit before SP DMA mutation: current={current} added={added} limit={limit}"
+                        ),
+                    });
             }
             let source = imem_backing.unwrap_or(self.dmem.as_bytes());
             let first = populated.min(DMEM_SIZE - mem);
@@ -2542,9 +2582,10 @@ fn check_dma_rdram_range(
         }
         let populated_end = line_start + populated;
         assert!(
-            admitted_ranges
-                .iter()
-                .any(|range| line_start >= range.start && populated_end <= range.end),
+            admitted_ranges.is_empty()
+                || admitted_ranges
+                    .iter()
+                    .any(|range| line_start >= range.start && populated_end <= range.end),
             "RSP DMA {direction} line {line} range [{line_start:#08x}, {line_end:#08x}) is outside \
              admitted RDRAM ranges {admitted_ranges:?} (backing length {rdram_len:#x}): descriptor \
              {descriptor:#010x}, line_len {line_len}, lines {lines}, skip {skip}"
@@ -2873,3 +2914,84 @@ fn bytes_to_vec(b: &[u8; 16]) -> Vec8 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn steady_state_dma_rows_and_ranges_reuse_storage() {
+        let mut storage = [0u8; 4096];
+        let mut machine = RspMachine::new(&mut storage);
+        machine.write_cp0(8, 2048);
+        machine.write_cp0(9, 2056);
+        let mut ranges = Vec::with_capacity(4);
+        let mut previous = None;
+        for task in 0..=128u8 {
+            ranges.clear();
+            ranges.extend([512..1024, 0..256, 128..512, 1536..2048]);
+            let allocation = ranges.as_ptr();
+            machine.set_dma_rdram_ranges(ranges);
+            assert_eq!(machine.dma_rdram_ranges.as_ptr(), allocation);
+            assert_eq!(machine.dma_rdram_ranges, [0..1024, 1536..2048]);
+
+            let epoch = machine.rdram_read_epoch;
+            machine.dmem.as_bytes_mut()[..1024].fill(task + 1);
+            machine.set_dma_dram(0);
+            machine.set_dma_mem(0);
+            machine.dma_write(31 | (31 << 12));
+            let mut history = machine.take_deferred_dpc_history();
+            let BeforeImages { rows, bytes } = &history.before_images;
+            let buffers = (
+                rows.as_ptr(),
+                rows.capacity(),
+                bytes.as_ptr(),
+                bytes.capacity(),
+            );
+            if let Some(expected) = previous.replace(buffers) {
+                assert_eq!(buffers, expected);
+            }
+            assert_eq!((rows.len(), bytes.len()), (32, 1024));
+            let mut before = [0; 1024];
+            history
+                .copy_storage_at(epoch, machine.rdram, 0, &mut before)
+                .unwrap();
+            assert_eq!(before, [task; 1024]);
+            assert_eq!(machine.rdram[..1024], [task + 1; 1024]);
+            machine.dp_submissions = history.take_submissions();
+            machine.dma_journal.clear();
+            ranges = std::mem::take(&mut machine.dma_rdram_ranges);
+        }
+    }
+
+    #[test]
+    fn temporal_storage_keeps_live_histories_separate_and_discards_spikes() {
+        let mut storage = [0x55; 256];
+        let mut machine = RspMachine::new(&mut storage);
+        let epoch = machine.rdram_read_epoch;
+        machine.write_cp0(8, 128);
+        machine.write_cp0(9, 136);
+        machine.dma_write(7);
+        let saved = machine.snapshot_state();
+        let first = machine.take_deferred_dpc_history();
+        machine.restore_state(saved);
+        let restored = machine.take_deferred_dpc_history();
+        assert_eq!(first, restored);
+        assert_ne!(
+            first.before_images.bytes.as_ptr(),
+            restored.before_images.bytes.as_ptr()
+        );
+        let mut out = [0; 8];
+        first
+            .copy_storage_at(epoch, machine.rdram, 0, &mut out)
+            .unwrap();
+        assert_eq!(out, [0x55; 8]);
+        assert_eq!(machine.take_deferred_dpc_history().before_image_count(), 0);
+        let mut large = BeforeImages::default();
+        large.record(epoch, 0, &[1; 8]).unwrap();
+        large.bytes.reserve(BeforeImages::MAX_CACHED_BYTES);
+        drop(large);
+        let cached = BEFORE_IMAGE_STORAGE.take();
+        assert_eq!((cached.0.capacity(), cached.1.capacity()), (0, 0));
+    }
+}
