@@ -1474,11 +1474,13 @@ pub(super) struct Lineage;
 
 /// Tracks a depth-free suffix of `Bank::ops` starting at `first` whose opaque,
 /// destination-independent fills/rectangles are overwriting the framebuffer.
-/// Once `covered` contains `Rect::of(bank.key)`, every earlier op in `..first`
-/// and any prior guest seed are dead and can be truncated safely.
-#[derive(Clone, Debug, Default)]
+/// Once `covered` contains `Rect::of(bank.key)` (or `prior_touched`, every
+/// pixel ever modified by `ops[..first]`), every earlier op in `..first` is
+/// dead and can be truncated without losing any 4x pixel fidelity or depth.
+#[derive(Clone, Debug)]
 struct OpaqueOverwrite {
     first: usize,
+    prior_touched: Rect,
     covered: DepthRegion,
     saturated: bool,
 }
@@ -1501,12 +1503,14 @@ pub(super) struct Bank {
     /// The Z image and lineage version the depth attachment holds.
     depth: Option<(u32, u64)>,
     scene: Option<Scene>,
-    /// Start-of-commit cut point armed when an unpresented bank accumulates
-    /// past `MAX_DRAWS / 2` across separate commits (e.g. while 16:9 HLE
-    /// serves consecutive frames without touching `bank.presented`), so a
-    /// fresh Z-clear or imminent `MAX_DRAWS` overflow prunes stale frames
-    /// instead of dropping the fallback bank to 1x SD.
-    commit_boundary: Option<Scene>,
+    /// Start-of-commit overflow cut point armed for an unpresented bank.
+    /// Never fires while the bank fits within `MAX_DRAWS` (preserving Classic
+    /// persistent 4x color), and is disarmed immediately by any draw that
+    /// depends on inherited depth from before `scene.first` (preventing any
+    /// retained draw from losing prerequisite depth). Only cuts on imminent
+    /// `MAX_DRAWS` overflow once the current commit has established a fresh
+    /// full depth clear (`fresh_depth_since_boundary`).
+    commit_boundary: Option<CommitBoundary>,
     opaque_overwrite: Option<OpaqueOverwrite>,
 }
 
@@ -1515,6 +1519,16 @@ struct Scene {
     seed: Arc<Vec<u8>>,
     first: usize,
     count: usize,
+}
+
+/// Start-of-commit overflow boundary for an unpresented bank.
+struct CommitBoundary {
+    scene: Scene,
+    /// True once an op at or after `scene.first` performed a full (non-incremental)
+    /// replay of an all-`DepthFill` lineage, guaranteeing `bank.depth` and every
+    /// subsequent depth-using op in `scene.first..` have zero dependency on ops
+    /// before `scene.first`.
+    fresh_depth_since_boundary: bool,
 }
 
 /// A target's latest published guest bytes.
@@ -1635,12 +1649,14 @@ impl Histories {
                 && bank.scene.is_none()
                 && bank.generation > 0
                 && !bank.ops.is_empty()
-                && bank.count > MAX_DRAWS / 2
             {
-                self.published.get(&bank.key).map(|last| Scene {
-                    seed: Arc::clone(&last.bytes),
-                    first: bank.ops.len(),
-                    count: bank.count,
+                self.published.get(&bank.key).map(|last| CommitBoundary {
+                    scene: Scene {
+                        seed: Arc::clone(&last.bytes),
+                        first: bank.ops.len(),
+                        count: bank.count,
+                    },
+                    fresh_depth_since_boundary: false,
                 })
             } else {
                 None
@@ -2164,15 +2180,21 @@ impl Histories {
         if rect.contains(bank.touched) {
             *bank = Bank::new(key, Arc::clone(&bank.seed));
         }
-        if bank.count + op.draws() > MAX_DRAWS {
+        if bank.count + op.draws() > MAX_DRAWS
+            && bank
+                .commit_boundary
+                .as_ref()
+                .is_some_and(|b| b.fresh_depth_since_boundary)
+        {
             if let Some(boundary) = bank.commit_boundary.take() {
-                bank.cut(boundary);
+                bank.cut_preserving_depth(boundary.scene);
             }
         }
         let op_index = bank.ops.len();
+        let prior_touched = bank.touched;
         bank.push(op);
         bank.touched = bank.touched.union(rect);
-        bank.note_opaque_fill(op_index, rect);
+        bank.note_opaque_fill(op_index, rect, prior_touched);
         bank.within_limit()
     }
 
@@ -2401,6 +2423,7 @@ impl Histories {
         } else {
             bank.opaque_overwrite = Some(OpaqueOverwrite {
                 first: bank.ops.len(),
+                prior_touched: bank.touched,
                 covered: DepthRegion::default(),
                 saturated: false,
             });
@@ -2469,21 +2492,69 @@ impl Histories {
         };
         self.begin_scene(step.key);
         if let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == step.key) {
-            if let Some((used, _, version, all_depth_fills)) = lineage {
+            if let Some((used, base_version, version, all_depth_fills)) = lineage {
                 let new_depth = bank.depth != Some((used.address, version)) && all_depth_fills;
                 match bank.scene.take() {
                     Some(scene) if new_depth => bank.cut(scene),
-                    _ if new_depth => {
-                        if let Some(boundary) = bank.commit_boundary.take() {
-                            bank.cut(boundary);
-                        }
-                    }
                     _ => {}
                 }
-            }
-            if bank.count + op.draws() > MAX_DRAWS {
+                let fresh_full_depth = new_depth
+                    && bank
+                        .depth
+                        .is_none_or(|(addr, bank_ver)| addr != used.address || bank_ver < base_version);
+                if fresh_full_depth {
+                    let depth_draws = self.depth[&used.address].count;
+                    if bank.count + depth_draws + op.draws() > MAX_DRAWS {
+                        if let Some(boundary) = bank.commit_boundary.take() {
+                            bank.cut(boundary.scene);
+                        }
+                    } else if let Some(boundary) = bank.commit_boundary.as_mut() {
+                        boundary.fresh_depth_since_boundary = true;
+                    }
+                } else if bank
+                    .commit_boundary
+                    .as_ref()
+                    .is_some_and(|b| !b.fresh_depth_since_boundary)
+                {
+                    // Retained ops in this packet depend on inherited depth from
+                    // before `commit_boundary.scene.first`: disarm immediately so
+                    // overflow fails closed instead of losing prerequisite depth.
+                    bank.commit_boundary = None;
+                } else if bank
+                    .commit_boundary
+                    .as_ref()
+                    .is_some_and(|b| b.fresh_depth_since_boundary)
+                {
+                    let depth_draws = match bank.depth {
+                        Some((addr, bank_ver)) if addr == used.address && bank_ver == version => 0,
+                        Some((addr, bank_ver))
+                            if addr == used.address
+                                && bank_ver >= base_version
+                                && bank_ver < version =>
+                        {
+                            self.depth[&used.address]
+                                .ops
+                                .iter()
+                                .filter(|entry| entry.version > bank_ver)
+                                .map(|entry| entry.op.draws())
+                                .sum()
+                        }
+                        _ => self.depth[&used.address].count,
+                    };
+                    if bank.count + depth_draws + op.draws() > MAX_DRAWS {
+                        if let Some(boundary) = bank.commit_boundary.take() {
+                            bank.cut_preserving_depth(boundary.scene);
+                        }
+                    }
+                }
+            } else if bank.count + op.draws() > MAX_DRAWS
+                && bank
+                    .commit_boundary
+                    .as_ref()
+                    .is_some_and(|b| b.fresh_depth_since_boundary)
+            {
                 if let Some(boundary) = bank.commit_boundary.take() {
-                    bank.cut(boundary);
+                    bank.cut_preserving_depth(boundary.scene);
                 }
             }
         }
@@ -2539,12 +2610,13 @@ impl Histories {
             }
         }
         let op_index = bank.ops.len();
+        let prior_touched = bank.touched;
         bank.push(op.clone());
         bank.touched = bank.touched.union(step.covers);
         if step.depth.is_some() {
             bank.opaque_overwrite = None;
         } else {
-            bank.note_depth_free_draw(op_index, &op, step.covers);
+            bank.note_depth_free_draw(op_index, &op, step.covers, prior_touched);
         }
         let fits = bank.within_limit();
         if let Some(used) = step.depth.filter(|used| used.updates) {
@@ -2643,12 +2715,21 @@ impl Bank {
         self.opaque_overwrite = None;
     }
 
-    fn note_opaque_fill(&mut self, op_index: usize, rect: Rect) {
+    /// Forget everything drawn before `scene` while preserving `self.depth`,
+    /// which was fully initialized by ops inside `scene.first..`.
+    fn cut_preserving_depth(&mut self, scene: Scene) {
+        let kept_depth = self.depth;
+        self.cut(scene);
+        self.depth = kept_depth;
+    }
+
+    fn note_opaque_fill(&mut self, op_index: usize, rect: Rect, prior_touched: Rect) {
         if rect.is_empty() {
             return;
         }
         let tracker = self.opaque_overwrite.get_or_insert(OpaqueOverwrite {
             first: op_index,
+            prior_touched,
             covered: DepthRegion::default(),
             saturated: false,
         });
@@ -2658,7 +2739,13 @@ impl Bank {
         self.try_cut_opaque_overwrite();
     }
 
-    fn note_depth_free_draw(&mut self, op_index: usize, op: &Op, step_covers: Rect) {
+    fn note_depth_free_draw(
+        &mut self,
+        op_index: usize,
+        op: &Op,
+        step_covers: Rect,
+        prior_touched: Rect,
+    ) {
         let Op::Draws {
             inputs,
             first,
@@ -2679,6 +2766,7 @@ impl Bank {
                 if tracker.is_none() && offset == 0 {
                     tracker = Some(OpaqueOverwrite {
                         first: op_index,
+                        prior_touched,
                         covered: DepthRegion::default(),
                         saturated: false,
                     });
@@ -2701,24 +2789,29 @@ impl Bank {
 
     fn try_cut_opaque_overwrite(&mut self) {
         let whole = Rect::of(self.key);
-        let Some(first) = self
-            .opaque_overwrite
-            .as_ref()
-            .filter(|t| t.covered.contains_rect(whole))
-            .map(|t| t.first)
-        else {
+        let Some((first, covers_whole)) = self.opaque_overwrite.as_ref().and_then(|t| {
+            if t.covered.contains_rect(whole) {
+                Some((t.first, true))
+            } else if !t.prior_touched.is_empty() && t.covered.contains_rect(t.prior_touched) {
+                Some((t.first, false))
+            } else {
+                None
+            }
+        }) else {
             return;
         };
         if first > 0 {
             self.lineage = Arc::default();
-            self.seed = Arc::new(vec![0u8; self.seed.len()]);
+            if covers_whole {
+                self.seed = Arc::new(vec![0u8; self.seed.len()]);
+                self.touched = whole;
+            }
             Arc::make_mut(&mut self.ops).drain(..first);
             self.count = self.ops.iter().map(Op::draws).sum();
-            self.touched = whole;
             self.depth = None;
             self.scene = None;
             self.commit_boundary = None;
-        } else if !is_uniform_seed_bytes(self.key, &self.seed) {
+        } else if covers_whole && !is_uniform_seed_bytes(self.key, &self.seed) {
             self.lineage = Arc::default();
             self.seed = Arc::new(vec![0u8; self.seed.len()]);
         }
@@ -5388,7 +5481,7 @@ mod tests {
             depth_only: false,
         };
         bank.push(op0.clone());
-        bank.note_depth_free_draw(0, &op0, Rect::of(key));
+        bank.note_depth_free_draw(0, &op0, Rect::of(key), Rect::EMPTY);
         assert_eq!(bank.ops.len(), 1);
         assert!(!is_uniform_seed_bytes(key, &bank.seed));
 
@@ -5408,7 +5501,7 @@ mod tests {
         };
         let op1_idx = bank.ops.len();
         bank.push(op1.clone());
-        bank.note_depth_free_draw(op1_idx, &op1, Rect::of(key));
+        bank.note_depth_free_draw(op1_idx, &op1, Rect::of(key), Rect::of(key));
         assert_eq!(
             bank.ops.len(),
             1,
@@ -5433,7 +5526,7 @@ mod tests {
             depth_only: false,
         };
         uniform_bank.push(full_op.clone());
-        uniform_bank.note_depth_free_draw(0, &full_op, Rect::of(key));
+        uniform_bank.note_depth_free_draw(0, &full_op, Rect::of(key), Rect::EMPTY);
         assert!(
             uniform_bank.opaque_overwrite.is_none(),
             "completed first == 0 overwrite on an already-uniform seed must clear the tracker"
@@ -5482,7 +5575,7 @@ mod tests {
             };
             let idx = probe.ops.len();
             probe.push(neg_op.clone());
-            probe.note_depth_free_draw(idx, &neg_op, Rect::of(key));
+            probe.note_depth_free_draw(idx, &neg_op, Rect::of(key), Rect::of(key));
             assert_eq!(
                 probe.ops.len(),
                 2,
@@ -5969,7 +6062,7 @@ mod tests {
     }
 
     #[test]
-    fn unpresented_multi_commit_bank_prunes_stale_frames_without_too_many_draws() {
+    fn unpresented_multi_commit_bank_prunes_proven_overwrites_and_fails_closed_otherwise() {
         let mut histories = Histories::default();
         let z_key = image(0x1000);
         let fb = image(0x2000);
@@ -5979,6 +6072,18 @@ mod tests {
             y0: 0,
             x1: whole.x1,
             y1: whole.y1 - 1,
+        };
+        let top_half = Rect {
+            x0: 0,
+            y0: 0,
+            x1: whole.x1,
+            y1: inner.y1 / 2,
+        };
+        let bot_half = Rect {
+            x0: 0,
+            y0: inner.y1 / 2,
+            x1: whole.x1,
+            y1: inner.y1,
         };
         let bytes = Arc::new(vec![0u8; 256]);
         let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
@@ -6015,8 +6120,6 @@ mod tests {
         });
         let inputs = Arc::new(DrawInputs::untextured(Vec::new()));
 
-        // Seed published bytes and touch the full target once so subsequent
-        // overscan-inset fills (`inner`) do not trigger `rect.contains(touched)`.
         for key in [z_key, fb] {
             histories.published.insert(
                 key,
@@ -6028,10 +6131,9 @@ mod tests {
             );
         }
 
-        // Simulate 14 consecutive commits x 2,000 draws (28,000 total > MAX_DRAWS)
-        // while `bank.presented` remains `false` (as happens while 16:9 HLE serves
-        // consecutive frames). Each frame clears Z, clears color on `inner`, and
-        // draws 2,000 3D triangles covering `whole`.
+        // 1. Multi-strip opaque overwrite of `prior_touched` (`inner`, strictly
+        //    smaller than `whole`) across 14 unpresented commits x 2,000 draws
+        //    prunes prior ops cleanly with zero loss of 4x fidelity or depth.
         for frame in 1u64..=14 {
             let mut plan = MemberPlan {
                 stamp: frame,
@@ -6053,9 +6155,18 @@ mod tests {
             plan.push(
                 fb,
                 None,
-                inner,
+                top_half,
                 StepKind::Fill {
-                    rect: inner,
+                    rect: top_half,
+                    color: FillColor::from_wire(0x0001_0001),
+                },
+            );
+            plan.push(
+                fb,
+                None,
+                bot_half,
+                StepKind::Fill {
+                    rect: bot_half,
                     color: FillColor::from_wire(0x0001_0001),
                 },
             );
@@ -6066,7 +6177,7 @@ mod tests {
                     preserves_zero_depth: true,
                     updates: true,
                 }),
-                whole,
+                inner,
                 StepKind::Draw {
                     first: 0,
                     tiles: vec![Arc::clone(&t); 2_000],
@@ -6083,61 +6194,110 @@ mod tests {
             assert_eq!(
                 res,
                 Ok(()),
-                "unpresented multi-commit frame {frame} must cut cleanly without TooManyDraws"
+                "proven opaque overwrite of prior_touched must prune cleanly on frame {frame}"
             );
         }
         let bank = histories
             .banks
             .iter()
             .find(|b| b.key == fb)
-            .expect("color bank must stay alive for seamless 4:3 fallback");
+            .expect("color bank must stay alive after proven opaque overwrite");
         assert!(bank.count <= MAX_DRAWS);
-        // Latest commit's pre-3D inset fill + 2,000 3D draws were preserved!
-        assert!(bank.count >= 2_002);
+        assert!(bank.count >= 2_004);
 
-        // Single-commit overflow (> MAX_DRAWS in one packet) must STILL fail closed!
-        let mut huge_plan = MemberPlan {
-            stamp: 15,
-            steps: Vec::new(),
-            triangles: MAX_DRAWS + 1,
-            raw_triangles: vec![None; MAX_DRAWS + 1],
-            written_rects: Vec::new(),
-            backgrounds: Vec::new(),
-        };
-        huge_plan.push(
-            z_key,
-            None,
-            whole,
-            StepKind::Fill {
-                rect: whole,
-                color: FillColor::from_wire(0xfffc_fffc),
-            },
-        );
-        huge_plan.push(
-            fb,
-            Some(DepthUse {
-                address: z_key.address().get(),
-                preserves_zero_depth: true,
-                updates: true,
-            }),
-            whole,
-            StepKind::Draw {
-                first: 0,
-                tiles: vec![Arc::clone(&t); MAX_DRAWS + 1],
-            },
-        );
-        let res = histories.commit(
-            &submission,
-            Some((&huge_plan, &inputs)),
-            vec![
-                (z_key, 15, 1, Arc::clone(&bytes)),
-                (fb, 15, 1, Arc::clone(&bytes)),
-            ],
-        );
-        assert_eq!(
-            res,
-            Err(Some(Loss::TooManyDraws)),
-            "single-packet draw overflow must still fail closed"
+        // 2. Without proven overwrite (unpresented partial writes + fresh Z clear),
+        //    persistent 4x color MUST NOT be silently cut while fitting inside
+        //    MAX_DRAWS, and once a fresh-Z-clear frame actually hits MAX_DRAWS
+        //    overflow it prunes cleanly at commit_boundary instead of dropping to
+        //    1x SD, while inherited-depth overflow MUST still fail closed!
+        let mut gen = 14u64;
+        for _ in 0..12 {
+            gen += 1;
+            let mut plan = MemberPlan {
+                stamp: gen,
+                steps: Vec::new(),
+                triangles: 2_000,
+                raw_triangles: vec![None; 2_000],
+                written_rects: Vec::new(),
+                backgrounds: Vec::new(),
+            };
+            plan.push(
+                z_key,
+                None,
+                whole,
+                StepKind::Fill {
+                    rect: whole,
+                    color: FillColor::from_wire(0xfffc_fffc),
+                },
+            );
+            plan.push(
+                fb,
+                Some(DepthUse {
+                    address: z_key.address().get(),
+                    preserves_zero_depth: true,
+                    updates: true,
+                }),
+                top_half,
+                StepKind::Draw {
+                    first: 0,
+                    tiles: vec![Arc::clone(&t); 2_000],
+                },
+            );
+            let res = histories.commit(
+                &submission,
+                Some((&plan, &inputs)),
+                vec![
+                    (z_key, gen, 1, Arc::clone(&bytes)),
+                    (fb, gen, 1, Arc::clone(&bytes)),
+                ],
+            );
+            assert_eq!(
+                res,
+                Ok(()),
+                "fresh-Z-clear unpresented overflow must prune safely at commit_boundary"
+            );
+        }
+
+        // 3. Inherited-depth overflow (no fresh Z clear in the overflowing commit)
+        //    MUST disarm commit_boundary and fail closed with `Loss::TooManyDraws`!
+        let mut hit_inherited_overflow = false;
+        for _ in 0..12 {
+            gen += 1;
+            let mut plan = MemberPlan {
+                stamp: gen,
+                steps: Vec::new(),
+                triangles: 2_000,
+                raw_triangles: vec![None; 2_000],
+                written_rects: Vec::new(),
+                backgrounds: Vec::new(),
+            };
+            plan.push(
+                fb,
+                Some(DepthUse {
+                    address: z_key.address().get(),
+                    preserves_zero_depth: true,
+                    updates: false,
+                }),
+                top_half,
+                StepKind::Draw {
+                    first: 0,
+                    tiles: vec![Arc::clone(&t); 2_000],
+                },
+            );
+            let res = histories.commit(
+                &submission,
+                Some((&plan, &inputs)),
+                vec![(fb, gen, 1, Arc::clone(&bytes))],
+            );
+            if res == Err(Some(Loss::TooManyDraws)) {
+                hit_inherited_overflow = true;
+                break;
+            }
+            assert_eq!(res, Ok(()));
+        }
+        assert!(
+            hit_inherited_overflow,
+            "inherited-depth overflow without fresh Z clear must fail closed with TooManyDraws"
         );
     }
 }

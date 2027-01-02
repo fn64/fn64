@@ -1849,3 +1849,515 @@ fn shadow_hle_widescreen_fallback_keeps_4x_hd_without_sd_drops() {
     });
     assert_eq!((g2.width(), g2.height()), (640, 480));
 }
+
+#[cfg(feature = "host-gpu-tests")]
+fn make_depth_raw_tri_words(
+    left_major: bool,
+    yh_px: i16,
+    ym_px: i16,
+    yl_px: i16,
+    xh_px: i32,
+    xm_px: i32,
+    xl_px: i32,
+    dxhdy_q16: i32,
+    dxmdy_q16: i32,
+    dxldy_q16: i32,
+    z_int: i32,
+) -> Vec<u32> {
+    let edges = crate::wire_words::EdgeWords {
+        lft: left_major,
+        yl: crate::wire_words::line(yl_px),
+        ym: crate::wire_words::line(ym_px),
+        yh: crate::wire_words::line(yh_px),
+        xh: crate::wire_words::px(xh_px),
+        dxhdy: dxhdy_q16,
+        xm: crate::wire_words::px(xm_px),
+        dxmdy: dxmdy_q16,
+        xl: crate::wire_words::px(xl_px),
+        dxldy: dxldy_q16,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    let mut words = edges.words(0, 0x09).to_vec();
+    words.extend([(z_int << 16) as u32, 0, 0, 0]);
+    words
+}
+
+/// B1 regression: in Classic 4x mode, an unpresented bank accumulating past
+/// `MAX_DRAWS / 2` outside a persistent 4x diagonal triangle followed by a
+/// fresh Z-clear + disjoint draw MUST NOT cut the bank and degrade the
+/// persistent 4x diagonal triangle to a 1x guest seed (0 changed 4x pixels vs
+/// the short-history single-fill reference).
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn classic_fresh_z_clear_preserves_persistent_4x_color_without_seed_degradation() {
+    let run_case = |extra_fill_packets: usize, fills_per_packet: usize| -> Vec<u8> {
+        let (mut backend, mut session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+        let _ = backend.create(&RenderConfig {
+            width: 320,
+            height: 240,
+            tv_type: TvType::Ntsc,
+        });
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let control = backend.presentation_geometry_control();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        control.set_msaa(PresentationMsaa::Off);
+        control.set_widescreen_mode(PresentationWidescreenMode::Classic);
+
+        let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        let set_scissor_full = || -> [u32; 2] { [0x2d00_0000, ((320 * 4) << 12) | (240 * 4)] };
+        let set_img = |addr: u32| -> [u32; 2] { [(0x3f << 24) | (2 << 19) | 319, addr] };
+        let set_fill_mode = || -> [u32; 2] { [(0x2f << 24) | (3 << 20), 0] };
+        let set_fill_col = |word: u32| -> [u32; 2] { [0x3700_0000, word] };
+        let fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| -> [u32; 2] {
+            [
+                (0x36 << 24) | ((x1 * 4) << 12) | (y1 * 4),
+                ((x0 * 4) << 12) | (y0 * 4),
+            ]
+        };
+        let set_prim_solid_z = |rgba: u32| -> Vec<u32> {
+            vec![
+                0x3e00_0000,
+                Z_ADDR,
+                (0x3f << 24) | (2 << 19) | 319,
+                FB_ADDR,
+                0x2f00_0000,
+                0x0000_0030, // Z_CMP | Z_UPD, 1-cycle opaque
+                0x3cff_ffff,
+                0xfffd_f6db, // G_CC_PRIMITIVE in both cycles
+                0x3a00_0000,
+                rgba,
+            ]
+        };
+
+        // Packet 1: clear Z + color, then draw a persistent red diagonal triangle
+        // spanning x in [16..144], y in [16..208] (`dx/dy = 128/192 = 2/3`).
+        let mut p1: Vec<u32> = Vec::new();
+        p1.extend(set_scissor_full());
+        p1.extend(set_img(Z_ADDR));
+        p1.extend(set_fill_mode());
+        p1.extend(set_fill_col(0xfffc_fffc));
+        p1.extend(fill_rect(0, 0, 319, 239));
+        p1.extend(set_img(FB_ADDR));
+        p1.extend(set_fill_col(0x0001_0001));
+        p1.extend(fill_rect(0, 0, 319, 239));
+        p1.extend(set_prim_solid_z(0xff00_00ff));
+        let diag_slope = (128i32 << 16) / 192;
+        p1.extend(make_depth_raw_tri_words(
+            true, 16, 208, 208, 16, 16, 144, 0, diag_slope, 0, 0x1000,
+        ));
+        p1.extend([0x2900_0000, 0]);
+        submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, p1);
+
+        // Packets 2..(2 + extra_fill_packets): small 4x4 fills OUTSIDE the red
+        // diagonal triangle (`[176..180, 16..20]`) pushing count past MAX_DRAWS / 2.
+        let mut fill_pkt: Vec<u32> = Vec::new();
+        fill_pkt.extend(set_scissor_full());
+        fill_pkt.extend(set_img(FB_ADDR));
+        fill_pkt.extend(set_fill_mode());
+        fill_pkt.extend(set_fill_col(0x003f_003f));
+        for _ in 0..fills_per_packet {
+            fill_pkt.extend(fill_rect(176, 16, 179, 19));
+        }
+        fill_pkt.extend([0x2900_0000, 0]);
+        for _ in 0..extra_fill_packets {
+            submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, fill_pkt.clone());
+        }
+
+        // Final packet: fresh Z-clear + green triangle ONLY over the right
+        // quarter (`x in [240..312], y in [16..208]`), never touching the red
+        // diagonal triangle on the left.
+        let mut p_last: Vec<u32> = Vec::new();
+        p_last.extend(set_scissor_full());
+        p_last.extend(set_img(Z_ADDR));
+        p_last.extend(set_fill_mode());
+        p_last.extend(set_fill_col(0xfffc_fffc));
+        p_last.extend(fill_rect(0, 0, 319, 239));
+        p_last.extend(set_prim_solid_z(0x00ff_00ff));
+        let right_slope = (72i32 << 16) / 192;
+        p_last.extend(make_depth_raw_tri_words(
+            true, 16, 208, 208, 240, 240, 312, 0, right_slope, 0, 0x1000,
+        ));
+        p_last.extend([0x2900_0000, 0]);
+        submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, p_last);
+
+        let field = present_and_wait_geometry(&mut backend, &rdram, 100);
+        let geom = field
+            .presentation_geometry()
+            .expect("Classic 4x scene must render HD");
+        assert_eq!((geom.width(), geom.height()), (1280, 960));
+        geom.rgba8().to_vec()
+    };
+
+    let ref_rgba = run_case(1, 1);
+    let long_rgba = run_case(17, 250); // 4,250 fills = 8,500 draws > MAX_DRAWS / 2
+    let changed_pixels = ref_rgba
+        .chunks_exact(4)
+        .zip(long_rgba.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        changed_pixels, 0,
+        "fresh Z-clear must NOT silently degrade persistent Classic 4x diagonal color to 1x seed"
+    );
+}
+
+/// B2 regression: when a bank nears `MAX_DRAWS` and a packet draws a farther
+/// surface relying on inherited depth before an overflow fill pushes past
+/// `MAX_DRAWS`, the replay MUST fail closed rather than cutting away the
+/// prerequisite depth op and returning a silently corrupted HD image.
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn overflow_after_inherited_depth_draw_fails_closed_never_wrong_hd() {
+    let run_case = |extra_fill_packets: usize, fills_per_packet: usize, tail_fills: usize| {
+        let (mut backend, mut session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+        let _ = backend.create(&RenderConfig {
+            width: 320,
+            height: 240,
+            tv_type: TvType::Ntsc,
+        });
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let control = backend.presentation_geometry_control();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        control.set_msaa(PresentationMsaa::Off);
+        control.set_widescreen_mode(PresentationWidescreenMode::Classic);
+
+        let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        let set_scissor_full = || -> [u32; 2] { [0x2d00_0000, ((320 * 4) << 12) | (240 * 4)] };
+        let set_img = |addr: u32| -> [u32; 2] { [(0x3f << 24) | (2 << 19) | 319, addr] };
+        let set_fill_mode = || -> [u32; 2] { [(0x2f << 24) | (3 << 20), 0] };
+        let set_fill_col = |word: u32| -> [u32; 2] { [0x3700_0000, word] };
+        let fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| -> [u32; 2] {
+            [
+                (0x36 << 24) | ((x1 * 4) << 12) | (y1 * 4),
+                ((x0 * 4) << 12) | (y0 * 4),
+            ]
+        };
+        let set_prim_solid_z = |rgba: u32| -> Vec<u32> {
+            vec![
+                0x3e00_0000,
+                Z_ADDR,
+                (0x3f << 24) | (2 << 19) | 319,
+                FB_ADDR,
+                0x2f00_0000,
+                0x0000_0030, // Z_CMP | Z_UPD
+                0x3cff_ffff,
+                0xfffd_f6db, // G_CC_PRIMITIVE
+                0x3a00_0000,
+                rgba,
+            ]
+        };
+
+        // Packet 1: clear Z + color, draw near red foreground triangle at z = 0x1000.
+        let mut p1: Vec<u32> = Vec::new();
+        p1.extend(set_scissor_full());
+        p1.extend(set_img(Z_ADDR));
+        p1.extend(set_fill_mode());
+        p1.extend(set_fill_col(0xfffc_fffc));
+        p1.extend(fill_rect(0, 0, 319, 239));
+        p1.extend(set_img(FB_ADDR));
+        p1.extend(set_fill_col(0x0001_0001));
+        p1.extend(fill_rect(0, 0, 319, 239));
+        p1.extend(set_prim_solid_z(0xff00_00ff));
+        let slope = (160i32 << 16) / 160;
+        p1.extend(make_depth_raw_tri_words(
+            true, 40, 200, 200, 40, 40, 200, 0, slope, 0, 0x1000,
+        ));
+        p1.extend([0x2900_0000, 0]);
+        submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, p1);
+
+        // Middle packets: repeated small fills outside the triangle bringing
+        // `bank.count` right below `MAX_DRAWS` (16,384).
+        if extra_fill_packets > 0 && fills_per_packet > 0 {
+            let mut fill_pkt: Vec<u32> = Vec::new();
+            fill_pkt.extend(set_scissor_full());
+            fill_pkt.extend(set_img(FB_ADDR));
+            fill_pkt.extend(set_fill_mode());
+            fill_pkt.extend(set_fill_col(0x003f_003f));
+            for _ in 0..fills_per_packet {
+                fill_pkt.extend(fill_rect(4, 4, 7, 7));
+            }
+            fill_pkt.extend([0x2900_0000, 0]);
+            for _ in 0..extra_fill_packets {
+                submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, fill_pkt.clone());
+            }
+        }
+
+        // Final packet: farther green surface at z = 0x4000 covering the red
+        // triangle (depends on inherited depth z = 0x1000!) followed by tail fills.
+        let mut p_last: Vec<u32> = Vec::new();
+        p_last.extend(set_scissor_full());
+        p_last.extend(set_prim_solid_z(0x00ff_00ff));
+        p_last.extend(make_depth_raw_tri_words(
+            true, 40, 200, 200, 40, 40, 200, 0, slope, 0, 0x4000,
+        ));
+        p_last.extend(set_img(FB_ADDR));
+        p_last.extend(set_fill_mode());
+        p_last.extend(set_fill_col(0x003f_003f));
+        for _ in 0..tail_fills {
+            p_last.extend(fill_rect(4, 4, 7, 7));
+        }
+        p_last.extend([0x2900_0000, 0]);
+        submit_raw_dpc_words(&mut backend, &mut session, &mut rdram, p_last);
+
+        let regs = make_vi_registers(FB_ADDR);
+        let vi = ViPresentation {
+            blanked: false,
+            fade: None,
+            repeat_line: false,
+            noise_seed: 200,
+            scanout: ViScanoutState::Registers(regs),
+        };
+        backend
+            .present(PresentRequest::live(
+                vi,
+                PhysicalRdramRead::from_storage(&rdram),
+            ))
+            .expect("present ok");
+        let PresentedPostViFieldAvailability::Ready(raw_field) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("expected Ready post-VI field");
+        };
+        let Ok(field) = backend.presentation_geometry_control().wait_for_field(
+            &raw_field,
+            backend.diagnostic_wait_timeout(std::time::Duration::from_secs(15)),
+        ) else {
+            return None;
+        };
+        field
+            .presentation_geometry()
+            .ok()
+            .map(|g| (g.width(), g.height(), g.rgba8().to_vec()))
+    };
+
+    // Short-history reference: near red triangle occludes farther green triangle.
+    let (rw, rh, ref_rgba) = run_case(1, 1, 1).expect("short-history scene must render 4x HD");
+    let is_red = |p: [u8; 4]| p[0] > 200 && p[1] < 32 && p[2] < 32;
+    let is_green = |p: [u8; 4]| p[0] < 32 && p[1] > 200 && p[2] < 32;
+    let ref_red = (0..rh)
+        .flat_map(|y| (0..rw).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_red(pixel_at(&ref_rgba, rw, x, y)))
+        .count();
+    let ref_green = (0..rh)
+        .flat_map(|y| (0..rw).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_green(pixel_at(&ref_rgba, rw, x, y)))
+        .count();
+    assert!(ref_red > 150_000, "expected large red foreground, got {ref_red}");
+    assert_eq!(ref_green, 0, "farther green surface must be depth-occluded");
+
+    // Overflow case: Packet 1 (`count = 3`) + 32 packets x 255 fills (`+16,320`,
+    // `count = 16,323 <= 16,384`) + final packet with farther green surface
+    // (`count = 16,324`, relies on inherited depth z = 0x1000!) followed by 40
+    // tail fills (`+80` -> `16,404 > MAX_DRAWS = 16,384`) MUST fail closed
+    // (never cut away red's prerequisite depth and paint green over red!).
+    assert!(
+        run_case(32, 255, 40).is_none(),
+        "overflow after an inherited-depth draw MUST fail closed (never return corrupted HD)"
+    );
+    // Just below MAX_DRAWS (`16,323 + 1 + 2 = 16,326 <= 16,384`) still renders
+    // exact 4x HD with the near red foreground occluding the farther green surface.
+    let (nw, nh, near_rgba) =
+        run_case(32, 255, 1).expect("near-limit inherited-depth scene must stay 4x HD");
+    let near_red = (0..nh)
+        .flat_map(|y| (0..nw).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_red(pixel_at(&near_rgba, nw, x, y)))
+        .count();
+    let near_green = (0..nh)
+        .flat_map(|y| (0..nw).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_green(pixel_at(&near_rgba, nw, x, y)))
+        .count();
+    assert_eq!(
+        (near_red, near_green),
+        (ref_red, 0),
+        "near-limit inherited-depth scene must preserve exact red foreground occlusion"
+    );
+}
+
+/// B3 regression: packed RGBA16 `SetFillColor(even << 16 | odd)` fills MUST
+/// preserve exact guest even/odd column parity on 16:9 (odd `pad_left = 53`)
+/// as well as 21:9 (even `pad_left = 120`), for both centered and full-width
+/// widened packed fills.
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn widescreen_packed_rgba16_fill_preserves_even_odd_column_parity() {
+    let imem_bytes = [0x8bu8; RSP_MEMORY_BANK_SIZE];
+    let mut sdk_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+    let banner = b"RSP Gfx ucode F3DEX         fifo 2.08  Nintendo.\0";
+    sdk_dmem[0x138..0x138 + banner.len()].copy_from_slice(banner);
+    let rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        sdk_dmem,
+        imem_bytes,
+        1,
+    ));
+
+    let (mut backend, mut session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    let control = backend.presentation_geometry_control();
+    control.set_scale(Some(PresentationGeometryScale::X2));
+    control.set_msaa(PresentationMsaa::Off);
+
+    let build_packed_scene = |rdram: &mut [u8]| {
+        rdram.fill(0);
+        write_viewport(rdram, VP_ADDR, 320, 240);
+        let persp_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, -1.0],
+            [0.0, 0.0, -2.0, 0.0],
+        ];
+        let identity_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        write_n64_mtx(rdram, MTX_PERSP_ADDR, persp_row);
+        write_n64_mtx(rdram, MTX_ID_ADDR, identity_row);
+        write_vtx(rdram, VTX_PERSP_ADDR, [0, 25, -100], [200, 200, 200, 255]);
+        write_vtx(rdram, VTX_PERSP_ADDR + 16, [-25, -25, -100], [200, 200, 200, 255]);
+        write_vtx(rdram, VTX_PERSP_ADDR + 32, [25, -25, -100], [200, 200, 200, 255]);
+
+        let mut dl: Vec<(u32, u32)> = Vec::new();
+        push_cmd(&mut dl, 0xed << 24, ((320 * 4) << 12) | (240 * 4));
+        push_cmd(&mut dl, (0xef << 24) | (3 << 20), 0);
+        push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, FB_ADDR);
+        push_cmd(&mut dl, 0xf7 << 24, 0x0001_0001);
+        push_cmd(&mut dl, (0xf6 << 24) | ((319 * 4) << 12) | (239 * 4), 0);
+
+        // One perspective triangle so widescreen activates.
+        push_cmd(&mut dl, (0xdc << 24) | (1 << 19) | 0x08, VP_ADDR);
+        let shade_w0: u32 =
+            (0xfc << 24) | (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+        let shade_w1: u32 = (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (4 << 15)
+            | (4 << 12)
+            | (7 << 9)
+            | (4 << 6)
+            | (4 << 3)
+            | 4;
+        push_cmd(&mut dl, shade_w0, shade_w1);
+        push_cmd(&mut dl, 0xef << 24, 0x0040_0000);
+        push_cmd(&mut dl, 0xd9 << 24, 0x0020_0004);
+        push_cmd(&mut dl, (0xda << 24) | 0x03, MTX_ID_ADDR);
+        push_cmd(&mut dl, (0xda << 24) | 0x07, MTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x01 << 24) | (3 << 12) | (3 * 2), VTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x05 << 24) | (2 << 8) | 4, 0);
+
+        // 1. Centered packed RGBA16 fill on guest columns [24..40), y in [160..176):
+        //    even = 0xf801 (red [255,0,0]), odd = 0x003f (blue [0,0,255]).
+        push_cmd(&mut dl, (0xef << 24) | (3 << 20), 0);
+        push_cmd(&mut dl, 0xf7 << 24, 0xf801_003f);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((39 * 4) << 12) | (175 * 4),
+            ((24 * 4) << 12) | (160 * 4),
+        );
+
+        // 2. Full-width widened packed RGBA16 fill on guest [0..320), y in [200..216):
+        //    even = 0x07c1 (green [0,255,0]), odd = 0xffc1 (yellow [255,255,0]).
+        push_cmd(&mut dl, 0xf7 << 24, 0x07c1_ffc1);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((319 * 4) << 12) | (215 * 4),
+            200 * 4,
+        );
+
+        push_cmd(&mut dl, 0xe9 << 24, 0);
+        push_cmd(&mut dl, 0xdf << 24, 0);
+
+        let mut view = RdramViewMut::from_storage(rdram);
+        for (i, (w0, w1)) in dl.into_iter().enumerate() {
+            let off = DL_ADDR + (i as u32) * 8;
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+        }
+    };
+
+    let is_red = |p: [u8; 4]| p[0] > 230 && p[1] < 16 && p[2] < 16;
+    let is_blue = |p: [u8; 4]| p[0] < 16 && p[1] < 16 && p[2] > 230;
+    let is_green = |p: [u8; 4]| p[0] < 16 && p[1] > 230 && p[2] < 16;
+    let is_yellow = |p: [u8; 4]| p[0] > 230 && p[1] > 230 && p[2] < 16;
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    for (idx, (mode, pad_left, wide_w)) in [
+        (PresentationWidescreenMode::Wide16x9, 53u32, 426u32),
+        (PresentationWidescreenMode::Ultra21x9, 120u32, 560u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        backend
+            .presentation_geometry_control()
+            .set_widescreen_mode(mode);
+        build_packed_scene(&mut rdram);
+        let lowered = crate::hle::lower_display_list_with_presentation_hooks(
+            KnownGraphicsUcode::F3dEx2,
+            &rdram,
+            &make_task(DL_ADDR),
+            crate::OtherMode::POWER_ON,
+            None,
+            None,
+        )
+        .expect("lower packed fill scene");
+        backend.observe_raw_gfx_task(&rdram, &rsp_mem, &make_task(DL_ADDR));
+        submit_raw_dpc_words(
+            &mut backend,
+            &mut session,
+            &mut rdram,
+            lowered.rdp_words().to_vec(),
+        );
+        let field = present_and_wait_geometry(&mut backend, &rdram, (idx as u64 + 1) * 300);
+        let geom = field
+            .presentation_geometry()
+            .expect("widescreen packed RGBA16 fill scene must render HD");
+        assert_eq!((geom.width(), geom.height()), (wide_w * 2, 480));
+        let rgba = geom.rgba8();
+
+        // Centered packed fill: guest col 24 (even) = red, guest col 25 (odd) = blue!
+        let p_even = pixel_at(rgba, wide_w * 2, (24 + pad_left) * 2, 168 * 2);
+        let p_odd = pixel_at(rgba, wide_w * 2, (25 + pad_left) * 2, 168 * 2);
+        assert!(
+            is_red(p_even),
+            "{mode:?}: guest even col 24 must be red (0xf801), got {p_even:?}"
+        );
+        assert!(
+            is_blue(p_odd),
+            "{mode:?}: guest odd col 25 must be blue (0x003f), got {p_odd:?}"
+        );
+
+        // Widened packed fill: guest col 0 (even) = green, guest col 1 (odd) = yellow!
+        let w_even = pixel_at(rgba, wide_w * 2, pad_left * 2, 208 * 2);
+        let w_odd = pixel_at(rgba, wide_w * 2, (pad_left + 1) * 2, 208 * 2);
+        assert!(
+            is_green(w_even),
+            "{mode:?}: widened guest even col 0 must be green (0x07c1), got {w_even:?}"
+        );
+        assert!(
+            is_yellow(w_odd),
+            "{mode:?}: widened guest odd col 1 must be yellow (0xffc1), got {w_odd:?}"
+        );
+
+        // Expanded wing col 0 continues exact alternating parity (`wx = 0` ->
+        // guest col `-pad_left`: odd when pad_left=53 => yellow, even when pad_left=120 => green).
+        let wing_0 = pixel_at(rgba, wide_w * 2, 0, 208 * 2);
+        if pad_left & 1 != 0 {
+            assert!(
+                is_yellow(wing_0),
+                "{mode:?}: expanded left-wing col 0 (odd relative to guest col 0) must be yellow, got {wing_0:?}"
+            );
+        } else {
+            assert!(
+                is_green(wing_0),
+                "{mode:?}: expanded left-wing col 0 (even relative to guest col 0) must be green, got {wing_0:?}"
+            );
+        }
+    }
+}

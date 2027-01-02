@@ -541,6 +541,32 @@ impl HleWidescreenStore {
         // pass to VI, never append across frames so a subsequent pure-2D frame
         // drops the stale 3D scene instead of retaining it in the side wings.
         if self.can_append_overlay(&pending) {
+            let union_range = {
+                let existing = self
+                    .passes
+                    .get(&key)
+                    .expect("can_append_overlay verified resident target entry");
+                let union_start = existing
+                    .active_range
+                    .start()
+                    .get()
+                    .min(pending.active_range.start().get());
+                let union_end = existing
+                    .active_range
+                    .end()
+                    .max(pending.active_range.end());
+                key.address()
+                    .layout()
+                    .range(union_start, union_end)
+                    .unwrap_or(existing.active_range)
+            };
+            // Evict any OTHER resident pass whose active range overlaps the
+            // extended union height so an adjacent framebuffer overwritten by
+            // the overlay cannot stay resident and win VI lookup.
+            self.passes.retain(|other_key, pass| {
+                *other_key == key
+                    || !crate::targets::physical_ranges_overlap(pass.active_range, union_range)
+            });
             let existing = self
                 .passes
                 .get_mut(&key)
@@ -551,18 +577,7 @@ impl HleWidescreenStore {
             existing.replay_pass = Arc::new(merged);
             existing.committed_target_bytes = committed_target_bytes;
             existing.write_generation = generation;
-            let union_start = existing
-                .active_range
-                .start()
-                .get()
-                .min(pending.active_range.start().get());
-            let union_end = existing
-                .active_range
-                .end()
-                .max(pending.active_range.end());
-            if let Ok(union_range) = key.address().layout().range(union_start, union_end) {
-                existing.active_range = union_range;
-            }
+            existing.active_range = union_range;
             for r in pending.touched_ranges {
                 if !existing.touched_ranges.contains(&r) {
                     existing.touched_ranges.push(r);
@@ -623,6 +638,7 @@ impl HleWidescreenStore {
 pub(crate) struct WidescreenBatchJoiner<'a> {
     lowered: &'a LoweredWidescreenGeometry,
     configured_height: u32,
+    record_touched_ranges: bool,
     next_tri: usize,
     primary_target: Option<ColorTargetKey>,
     primary_z_addr: Option<u32>,
@@ -639,14 +655,20 @@ pub(crate) struct WidescreenBatchJoiner<'a> {
     has_perspective_3d: bool,
     complete: bool,
     cached_tmem: Option<Arc<TmemGpuProjection>>,
+    cached_tile_table: Option<[TileBindingParams; 8]>,
     zero_tmem: Arc<TmemGpuProjection>,
 }
 
 impl<'a> WidescreenBatchJoiner<'a> {
-    pub(crate) fn new(lowered: &'a LoweredWidescreenGeometry, configured_height: u32) -> Self {
+    pub(crate) fn new(
+        lowered: &'a LoweredWidescreenGeometry,
+        configured_height: u32,
+        record_touched_ranges: bool,
+    ) -> Self {
         Self {
             lowered,
             configured_height,
+            record_touched_ranges,
             next_tri: 0,
             primary_target: None,
             primary_z_addr: None,
@@ -657,11 +679,12 @@ impl<'a> WidescreenBatchJoiner<'a> {
             single_non3d_target: None,
             multiple_non3d_targets: false,
             clear_rgba: None,
-            ops: Vec::new(),
+            ops: Vec::with_capacity(lowered.triangles.len().min(MAX_WIDESCREEN_OPS)),
             touched_ranges: Vec::new(),
             has_perspective_3d: false,
             complete: !lowered.cap_hit,
             cached_tmem: None,
+            cached_tile_table: None,
             zero_tmem: Arc::new(TmemGpuProjection {
                 bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
                 validity_words: [0; crate::tmem::TMEM_VALIDITY_WORDS],
@@ -711,6 +734,21 @@ impl<'a> WidescreenBatchJoiner<'a> {
         self.cached_tmem = None;
     }
 
+    pub(crate) fn invalidate_tiles_cache(&mut self) {
+        self.cached_tile_table = None;
+    }
+
+    fn current_tiles(&mut self, state: &RdpState, base: u8, max_level: u8) -> HleDrawTiles {
+        let table = *self
+            .cached_tile_table
+            .get_or_insert_with(|| snapshot_tile_table(state));
+        HleDrawTiles {
+            table,
+            base,
+            max_level,
+        }
+    }
+
     fn current_tmem(&mut self, tmem_shadow: &HlePhysicalTmemShadow) -> Arc<TmemGpuProjection> {
         if let Some(tmem) = &self.cached_tmem {
             return Arc::clone(tmem);
@@ -721,7 +759,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
     }
 
     fn record_touched_range(&mut self, range: PhysicalRange) {
-        if !self.touched_ranges.contains(&range) {
+        if self.record_touched_ranges && !self.touched_ranges.contains(&range) {
             self.touched_ranges.push(range);
         }
     }
@@ -885,7 +923,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
             key.address().get(),
             u32::from(scissor.lower_right_y()).div_ceil(4),
         );
-        let tiles = snapshot_draw_tiles(state, tri.tile, tri.max_level);
+        let tiles = self.current_tiles(state, tri.tile, tri.max_level);
         // Always match `tile_binding` to `tiles.table[tile & 7]` whenever
         // `tiles: Some(tiles)` is supplied: on N64 RDP hardware, `gSPTexture`
         // disable does not detach `TEXEL0` from `CombineParams`, so passing
@@ -926,7 +964,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
         if project_ortho_gbi_screen_pts(&tri).is_none() {
             return;
         }
-        let tiles = snapshot_draw_tiles(state, tri.tile, tri.max_level);
+        let tiles = self.current_tiles(state, tri.tile, tri.max_level);
         let tile_binding = tiles.table[usize::from(tri.tile & 7)];
         let tmem = self.current_tmem(tmem_shadow);
         let combiner_constants = CombinerConstantRegisters {
@@ -1027,7 +1065,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
             let two_cycle = mode.cycle_type() == CycleType::TwoCycle;
             let reads_texels = combine_reads_texels(combine, two_cycle);
             let (tiles, tile_binding, tmem) = if reads_texels {
-                let tiles = snapshot_draw_tiles(state, 0, 0);
+                let tiles = self.current_tiles(state, 0, 0);
                 let tile_binding = tiles.table[0];
                 (Some(tiles), tile_binding, self.current_tmem(tmem_shadow))
             } else {
@@ -1189,6 +1227,67 @@ impl<'a> WidescreenBatchJoiner<'a> {
         }
     }
 
+    /// Fast-path consumption of a captured GBI triangle (`Perspective` or exact
+    /// `OrthographicOr2d`) without needing a decoded `RawTriangle`. Returns
+    /// `true` when this word range was fully handled (including subsequent fan
+    /// pieces of an already-emitted GBI triangle).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_consume_gbi_triangle(
+        &mut self,
+        cmd_start: usize,
+        cmd_end: usize,
+        key: ColorTargetKey,
+        cmd_z_key: Option<ZBufferKey>,
+        state: &RdpState,
+        tmem_shadow: &HlePhysicalTmemShadow,
+        scissor: RdpScissorRect,
+    ) -> bool {
+        self.record_touched_range(key.range());
+
+        while self.next_tri < self.lowered.triangles.len()
+            && self.lowered.triangles[self.next_tri].rdp_word_end <= cmd_start
+        {
+            self.next_tri += 1;
+        }
+        let Some(gbi_tri) = self.lowered.triangles.get(self.next_tri) else {
+            return false;
+        };
+        if !(gbi_tri.rdp_word_start <= cmd_start && cmd_end <= gbi_tri.rdp_word_end) {
+            return false;
+        }
+        if gbi_tri.projection_class == WidescreenProjectionClass::Perspective {
+            if cmd_start == gbi_tri.rdp_word_start {
+                let tri_clone = gbi_tri.clone();
+                self.emit_perspective_triangle(
+                    tri_clone,
+                    key,
+                    cmd_z_key,
+                    state,
+                    tmem_shadow,
+                    scissor,
+                );
+            }
+            if cmd_end == gbi_tri.rdp_word_end {
+                self.next_tri += 1;
+            }
+            return true;
+        }
+        if can_emit_exact_ortho_gbi(gbi_tri) {
+            if cmd_start == gbi_tri.rdp_word_start {
+                let tri_clone = gbi_tri.clone();
+                self.emit_ortho_gbi_triangle(tri_clone, key, state, tmem_shadow, scissor);
+            }
+            if cmd_end == gbi_tri.rdp_word_end {
+                self.next_tri += 1;
+            }
+            return true;
+        }
+        if cmd_end == gbi_tri.rdp_word_end {
+            self.next_tri += 1;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_raw_triangle(
         &mut self,
@@ -1202,62 +1301,30 @@ impl<'a> WidescreenBatchJoiner<'a> {
         scissor: RdpScissorRect,
         was_skipped_empty: bool,
     ) {
-        self.record_touched_range(key.range());
-
-        // Check whether this guest `RawTriangle` belongs to a captured GBI
-        // source triangle (`rdp_word_start <= cmd_start < rdp_word_end`).
-        while self.next_tri < self.lowered.triangles.len()
-            && self.lowered.triangles[self.next_tri].rdp_word_end <= cmd_start
-        {
-            self.next_tri += 1;
+        if self.try_consume_gbi_triangle(
+            cmd_start,
+            cmd_end,
+            key,
+            cmd_z_key,
+            state,
+            tmem_shadow,
+            scissor,
+        ) {
+            return;
         }
-        if let Some(gbi_tri) = self.lowered.triangles.get(self.next_tri) {
-            if gbi_tri.rdp_word_start <= cmd_start && cmd_end <= gbi_tri.rdp_word_end {
-                if gbi_tri.projection_class == WidescreenProjectionClass::Perspective {
-                    if cmd_start == gbi_tri.rdp_word_start {
-                        // Emit the single unclipped source perspective triangle
-                        // once at the start of its guest word range (even if
-                        // guest 4:3 scissor skipped it as empty!).
-                        let tri_clone = gbi_tri.clone();
-                        self.emit_perspective_triangle(
-                            tri_clone,
-                            key,
-                            cmd_z_key,
-                            state,
-                            tmem_shadow,
-                            scissor,
-                        );
-                    }
-                    if cmd_end == gbi_tri.rdp_word_end {
-                        self.next_tri += 1;
-                    }
-                    return;
-                }
-                // Orthographic / 2D GBI triangle: preserve exact unclipped
-                // source floats when no near/far Z-clipping occurred so tiled
-                // 2D skyboxes and HUD quads keep bit-identical shared edges.
-                if can_emit_exact_ortho_gbi(gbi_tri) {
-                    if cmd_start == gbi_tri.rdp_word_start {
-                        let tri_clone = gbi_tri.clone();
-                        self.emit_ortho_gbi_triangle(
-                            tri_clone,
-                            key,
-                            state,
-                            tmem_shadow,
-                            scissor,
-                        );
-                    }
-                    if cmd_end == gbi_tri.rdp_word_end {
-                        self.next_tri += 1;
-                    }
-                    return;
-                }
-                if cmd_end == gbi_tri.rdp_word_end {
-                    self.next_tri += 1;
-                }
-            }
-        }
+        self.on_fallback_raw_triangle(triangle, key, state, tmem_shadow, scissor, was_skipped_empty);
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_fallback_raw_triangle(
+        &mut self,
+        triangle: &RawTriangle,
+        key: ColorTargetKey,
+        state: &RdpState,
+        tmem_shadow: &HlePhysicalTmemShadow,
+        scissor: RdpScissorRect,
+        was_skipped_empty: bool,
+    ) {
         if was_skipped_empty {
             return;
         }
@@ -1304,7 +1371,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
             return;
         };
         let tmem = self.current_tmem(tmem_shadow);
-        let tiles = snapshot_draw_tiles(state, raw_rect.tile(), 0);
+        let tiles = self.current_tiles(state, raw_rect.tile(), 0);
         let tile_binding = tiles.table[usize::from(raw_rect.tile() & 7)];
         let combiner_constants = CombinerConstantRegisters {
             convert: state.convert(),
@@ -1398,7 +1465,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
         };
         let vertices = [to_neutral(0), to_neutral(1), to_neutral(2)];
         let tile_idx = triangle.tile().array_index() as u8;
-        let tiles = snapshot_draw_tiles(state, tile_idx, triangle.level());
+        let tiles = self.current_tiles(state, tile_idx, triangle.level());
         // Keep `tile_binding` and `tmem` consistent with `tiles: Some(tiles)`
         // even when `triangle.flags().textured()` is false (see
         // `emit_perspective_triangle`).
@@ -1553,17 +1620,30 @@ impl ClipVert {
 /// ZERO horizontal stretch (`screen_x = pad_left + vp.tx + ndc_x * vp.sx`),
 /// apply face culling and fog, and return the resulting fan of host
 /// [`RasterVertex`] triples.
+#[cfg(test)]
 pub(crate) fn widen_clip_and_project_triangle(
     tri: &WidescreenGbiTriangle,
     layout: WidescreenCanvasLayout,
     widen_frustum: bool,
 ) -> Vec<[RasterVertex; 3]> {
+    let mut out = Vec::new();
+    widen_clip_and_project_triangle_into(tri, layout, widen_frustum, &mut out);
+    out
+}
+
+fn widen_clip_and_project_triangle_into(
+    tri: &WidescreenGbiTriangle,
+    layout: WidescreenCanvasLayout,
+    widen_frustum: bool,
+    out: &mut Vec<[RasterVertex; 3]>,
+) {
+    out.clear();
     if tri
         .verts
         .iter()
         .any(|v| !v.clip.iter().all(|c| c.is_finite()))
     {
-        return Vec::new();
+        return;
     }
     let vp = tri.viewport;
     let clip_x = if widen_frustum {
@@ -1576,18 +1656,6 @@ pub(crate) fn widen_clip_and_project_triangle(
     let neg_y = 2.0f32;
     let pos_y = 2.0f32;
 
-    let signed_dist = |plane: usize, c: [f32; 4]| -> f32 {
-        match plane {
-            0 => neg_x * c[3] + c[0],
-            1 => pos_x * c[3] - c[0],
-            2 => neg_y * c[3] + c[1],
-            3 => pos_y * c[3] - c[1],
-            4 => c[3] + c[2],
-            5 => c[3] - c[2],
-            _ => unreachable!(),
-        }
-    };
-
     const MAX_POLY: usize = 10;
     let zero = ClipVert {
         clip: [0.0; 4],
@@ -1596,57 +1664,82 @@ pub(crate) fn widen_clip_and_project_triangle(
         rgba: [0.0; 4],
     };
     let mut poly = [zero; MAX_POLY];
+    let mut all_inside = true;
     for i in 0..3 {
+        let c = tri.verts[i].clip;
+        if !(c[3] > 1e-6
+            && c[0] >= -neg_x * c[3]
+            && c[0] <= pos_x * c[3]
+            && c[1] >= -neg_y * c[3]
+            && c[1] <= pos_y * c[3]
+            && c[2] >= -c[3]
+            && c[2] <= c[3])
+        {
+            all_inside = false;
+        }
         poly[i] = ClipVert {
-            clip: tri.verts[i].clip,
+            clip: c,
             s_texel_q5: tri.verts[i].s_texel_q5,
             t_texel_q5: tri.verts[i].t_texel_q5,
             rgba: tri.verts[i].rgba,
         };
     }
     let mut count = 3usize;
-    let mut next = [zero; MAX_POLY];
 
-    for plane in 0..6 {
-        if count < 3 {
-            return Vec::new();
-        }
-        let mut next_count = 0usize;
-        for i in 0..count {
-            let a = poly[i];
-            let b = poly[(i + 1) % count];
-            let da = signed_dist(plane, a.clip);
-            let db = signed_dist(plane, b.clip);
-            let a_in = da >= 0.0;
-            let b_in = db >= 0.0;
-            if a_in {
-                if next_count >= MAX_POLY {
-                    return Vec::new();
-                }
-                next[next_count] = a;
-                next_count += 1;
+    if !all_inside {
+        let signed_dist = |plane: usize, c: [f32; 4]| -> f32 {
+            match plane {
+                0 => neg_x * c[3] + c[0],
+                1 => pos_x * c[3] - c[0],
+                2 => neg_y * c[3] + c[1],
+                3 => pos_y * c[3] - c[1],
+                4 => c[3] + c[2],
+                5 => c[3] - c[2],
+                _ => unreachable!(),
             }
-            if a_in != b_in {
-                let denom = da - db;
-                if denom.abs() > 1e-12 {
-                    let t = (da / denom).clamp(0.0, 1.0);
+        };
+        let mut next = [zero; MAX_POLY];
+        for plane in 0..6 {
+            if count < 3 {
+                return;
+            }
+            let mut next_count = 0usize;
+            for i in 0..count {
+                let a = poly[i];
+                let b = poly[(i + 1) % count];
+                let da = signed_dist(plane, a.clip);
+                let db = signed_dist(plane, b.clip);
+                let a_in = da >= 0.0;
+                let b_in = db >= 0.0;
+                if a_in {
                     if next_count >= MAX_POLY {
-                        return Vec::new();
+                        return;
                     }
-                    next[next_count] = ClipVert::lerp(a, b, t);
+                    next[next_count] = a;
                     next_count += 1;
                 }
+                if a_in != b_in {
+                    let denom = da - db;
+                    if denom.abs() > 1e-12 {
+                        let t = (da / denom).clamp(0.0, 1.0);
+                        if next_count >= MAX_POLY {
+                            return;
+                        }
+                        next[next_count] = ClipVert::lerp(a, b, t);
+                        next_count += 1;
+                    }
+                }
             }
+            poly[..next_count].copy_from_slice(&next[..next_count]);
+            count = next_count;
         }
-        poly[..next_count].copy_from_slice(&next[..next_count]);
-        count = next_count;
-    }
-
-    if count < 3 {
-        return Vec::new();
+        if count < 3 {
+            return;
+        }
     }
 
     let pad_x = layout.pad_left as f32;
+    #[derive(Clone, Copy)]
     struct ProjVert {
         sx: f32,
         sy: f32,
@@ -1656,18 +1749,26 @@ pub(crate) fn widen_clip_and_project_triangle(
         color: [f32; 4],
     }
 
-    let mut proj: Vec<ProjVert> = Vec::with_capacity(count);
-    for cv in &poly[..count] {
+    let zero_pv = ProjVert {
+        sx: 0.0,
+        sy: 0.0,
+        sz_norm: 0.0,
+        w_abs: 1.0,
+        uv: [0.0; 2],
+        color: [0.0; 4],
+    };
+    let mut proj = [zero_pv; MAX_POLY];
+    for (dst, cv) in proj[..count].iter_mut().zip(&poly[..count]) {
         let w = cv.clip[3];
         if !w.is_finite() || w <= 1e-6 {
-            return Vec::new();
+            return;
         }
         let inv_w = 1.0 / w;
         let ndc_x = cv.clip[0] * inv_w;
         let ndc_y = cv.clip[1] * inv_w;
         let ndc_z = cv.clip[2] * inv_w;
         if !ndc_x.is_finite() || !ndc_y.is_finite() || !ndc_z.is_finite() {
-            return Vec::new();
+            return;
         }
         let sx = pad_x + vp.tx + ndc_x * vp.sx;
         let sy = vp.ty - ndc_y * vp.sy;
@@ -1677,7 +1778,7 @@ pub(crate) fn widen_clip_and_project_triangle(
         if tri.fog_enabled {
             rgba[3] = tri.fog.alpha_for_ndc_z(ndc_z);
         }
-        proj.push(ProjVert {
+        *dst = ProjVert {
             sx,
             sy,
             sz_norm,
@@ -1692,10 +1793,9 @@ pub(crate) fn widen_clip_and_project_triangle(
                 rgba[2] / 255.0,
                 rgba[3] / 255.0,
             ],
-        });
+        };
     }
 
-    let mut out = Vec::with_capacity(count - 2);
     for i in 1..(count - 1) {
         let tri_verts = [&proj[0], &proj[i], &proj[i + 1]];
         let area = (tri_verts[1].sx - tri_verts[0].sx) * (tri_verts[2].sy - tri_verts[0].sy)
@@ -1735,7 +1835,6 @@ pub(crate) fn widen_clip_and_project_triangle(
             out.push(rv);
         }
     }
-    out
 }
 
 /// Offset a non-3D draw (`TextureRectangle` or orthographic 2D triangle) into
@@ -2378,12 +2477,12 @@ fn transform_non3d_draw(
                 v.texcoord[1] += dt_dx * delta;
             }
             // Shift wrapped coordinates by an exact integer multiple of the
-            // tile wrap period so extrapolated wing texcoords stay non-negative.
+            // tile's unshifted wrap period (accounting for `shift_s` / `shift_t`)
+            // so extrapolated wing texcoords stay non-negative with exact phase.
             let tile = widened.tile_binding;
             if ds_dx.abs() > 1e-6 && tile.mask_s > 0 && tile.mode_s_clamp == 0 {
-                let period = (1u32 << tile.mask_s.min(15))
-                    .saturating_mul(if tile.mode_s_mirror != 0 { 2 } else { 1 })
-                    as f32;
+                let period =
+                    tile_wrap_unshifted_period(tile.mask_s, tile.shift_s, tile.mode_s_mirror);
                 let min_s = widened
                     .vertices
                     .iter()
@@ -2397,9 +2496,8 @@ fn transform_non3d_draw(
                 }
             }
             if dt_dx.abs() > 1e-6 && tile.mask_t > 0 && tile.mode_t_clamp == 0 {
-                let period = (1u32 << tile.mask_t.min(15))
-                    .saturating_mul(if tile.mode_t_mirror != 0 { 2 } else { 1 })
-                    as f32;
+                let period =
+                    tile_wrap_unshifted_period(tile.mask_t, tile.shift_t, tile.mode_t_mirror);
                 let min_t = widened
                     .vertices
                     .iter()
@@ -2420,6 +2518,19 @@ fn transform_non3d_draw(
     }
 }
 
+/// Unshifted texel period whose post-`G_SETTILE` shift value equals one exact
+/// wrap/mirror cycle (`(1 << mask) * (mirror ? 2 : 1)` shifted texels).
+fn tile_wrap_unshifted_period(mask: u32, shift: u32, mirror: u32) -> f32 {
+    let base = (1u64 << mask.min(15)) * if mirror != 0 { 2 } else { 1 };
+    let unshifted = match shift {
+        0 => base as f64,
+        1..=10 => (base as f64) * (1u64 << shift) as f64,
+        11..=15 => (base as f64) / (1u64 << (16 - shift)) as f64,
+        _ => base as f64,
+    };
+    unshifted as f32
+}
+
 /// Lower a committed [`WidescreenReplayPass`] into a [`HostReplay`] targeting
 /// the expanded widescreen raster `layout.wide_extent() * scale`.
 pub(crate) fn build_widescreen_host_replay(
@@ -2433,6 +2544,7 @@ pub(crate) fn build_widescreen_host_replay(
     let wide_guest = layout.wide_extent();
     let mut out = HostReplay::default();
     let non3d_policies = classify_non3d_widening(&pass.ops, layout);
+    let mut fan_scratch: Vec<[RasterVertex; 3]> = Vec::with_capacity(8);
 
     for (op_idx, op) in pass.ops.iter().enumerate() {
         match op {
@@ -2483,13 +2595,22 @@ pub(crate) fn build_widescreen_host_replay(
                         y1: rect.y1,
                     }
                 };
+                // On an expanded canvas with odd `pad_left` (e.g. 320-wide 16:9
+                // has `pad_left = 53`), guest column `gx` lands at expanded
+                // column `gx + pad_left` of opposite parity. Swap the packed
+                // halfwords so guest even/odd columns keep exact hardware parity.
+                let (even_rgba16, odd_rgba16) = if layout.pad_left & 1 != 0 {
+                    (*odd_rgba16, *even_rgba16)
+                } else {
+                    (*even_rgba16, *odd_rgba16)
+                };
                 append_packed_fill(
                     &mut out,
                     wide_guest,
                     scale,
                     mapped,
-                    *even_rgba16,
-                    *odd_rgba16,
+                    even_rgba16,
+                    odd_rgba16,
                 );
             }
             WidescreenReplayOp::DepthFill {
@@ -2593,8 +2714,8 @@ pub(crate) fn build_widescreen_host_replay(
             } => {
                 let full_width = tri.viewport.is_full_width(layout.guest_width);
                 let expanded_scissor = expand_scissor_for_widescreen(*scissor, layout, full_width);
-                let fans = widen_clip_and_project_triangle(tri, layout, full_width);
-                if fans.is_empty() {
+                widen_clip_and_project_triangle_into(tri, layout, full_width, &mut fan_scratch);
+                if fan_scratch.is_empty() {
                     continue;
                 }
                 let draw_tiles = tiles.map(|t| DrawTiles {
@@ -2624,7 +2745,7 @@ pub(crate) fn build_widescreen_host_replay(
                     prim_depth: *prim_depth,
                     combiner_constants: *combiner_constants,
                 };
-                for verts in fans {
+                for &verts in &fan_scratch {
                     append_triangle_draw(
                         &mut out,
                         wide_guest,
@@ -2738,8 +2859,8 @@ fn full_target_scissor(key: ColorTargetKey) -> RdpScissorRect {
     RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, lrx, lry)
 }
 
-fn snapshot_draw_tiles(state: &RdpState, base: u8, max_level: u8) -> HleDrawTiles {
-    let table = core::array::from_fn(|idx| {
+fn snapshot_tile_table(state: &RdpState) -> [TileBindingParams; 8] {
+    core::array::from_fn(|idx| {
         let Some(tile_idx) = TileIndex::try_new(idx as u8).ok() else {
             return TileBindingParams::unbound();
         };
@@ -2748,12 +2869,7 @@ fn snapshot_draw_tiles(state: &RdpState, base: u8, max_level: u8) -> HleDrawTile
             (Some(desc), Some(size)) => TileBindingParams::bound(desc, size),
             _ => TileBindingParams::unbound(),
         }
-    });
-    HleDrawTiles {
-        table,
-        base,
-        max_level,
-    }
+    })
 }
 
 fn resolve_fill_rect(
@@ -3301,5 +3417,130 @@ mod tests {
             classify_non3d_widening(&sparse_ops, layout),
             vec![Non3dWidenPolicy::Center; 2]
         );
+    }
+
+    #[test]
+    fn overlay_extension_evicts_overlapping_sibling_framebuffer() {
+        use fn64_render_ir::PhysicalAddress;
+
+        let fb_a = ColorTargetKey::try_new(
+            PhysicalAddress::try_new(0x0010_0000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 480).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let fb_b = ColorTargetKey::try_new(
+            PhysicalAddress::try_new(0x0012_5800).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let fb_a_initial = fb_a
+            .address()
+            .layout()
+            .range(0x0010_0000, 0x0012_5800)
+            .unwrap();
+        let fb_a_extended = fb_a
+            .address()
+            .layout()
+            .range(0x0010_0000, 0x0014_b000)
+            .unwrap();
+        let bytes_a = Arc::new(vec![0u8; 320 * 480 * 2]);
+        let bytes_b = Arc::new(vec![0u8; 320 * 240 * 2]);
+
+        let mut store = HleWidescreenStore::new();
+        // Publish FB A (rows 0..240) and adjacent FB B (0x125800..0x14b000).
+        store.publish_committed(
+            PendingWidescreenPass {
+                target_key: fb_a,
+                active_range: fb_a_initial,
+                touched_ranges: Vec::new(),
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba: Some([0, 0, 0, 255]),
+                    ops: Vec::new(),
+                    has_perspective_3d: true,
+                    complete: true,
+                },
+            },
+            Arc::clone(&bytes_a),
+        );
+        store.publish_committed(
+            PendingWidescreenPass {
+                target_key: fb_b,
+                active_range: fb_b.range(),
+                touched_ranges: Vec::new(),
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba: Some([0, 0, 0, 255]),
+                    ops: Vec::new(),
+                    has_perspective_3d: true,
+                    complete: true,
+                },
+            },
+            Arc::clone(&bytes_b),
+        );
+
+        // Append an unpresented overlay onto FB A whose active height extends
+        // into FB B's address range: FB B MUST be evicted so it cannot win VI.
+        store.publish_committed(
+            PendingWidescreenPass {
+                target_key: fb_a,
+                active_range: fb_a_extended,
+                touched_ranges: Vec::new(),
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba: None,
+                    ops: vec![WidescreenReplayOp::ColorFill {
+                        rect: HleReplayRect {
+                            x0: 0,
+                            y0: 240,
+                            x1: 320,
+                            y1: 480,
+                        },
+                        rgba: [255, 0, 0, 255],
+                        is_full_clear: false,
+                    }],
+                    has_perspective_3d: false,
+                    complete: true,
+                },
+            },
+            Arc::clone(&bytes_a),
+        );
+
+        let served_b_origin = store
+            .committed_pass_for_origin(0x0012_5800, |_| true)
+            .expect("FB A extended range now owns 0x0012_5800");
+        assert_eq!(
+            served_b_origin.target_key, fb_a,
+            "stale sibling FB B must be evicted when FB A's overlay extends over it"
+        );
+    }
+
+    #[test]
+    fn tile_wrap_unshifted_period_preserves_phase_across_tile_shifts() {
+        // mask = 4 -> 16 shifted texels (32 when mirrored).
+        assert_eq!(tile_wrap_unshifted_period(4, 0, 0), 16.0);
+        assert_eq!(tile_wrap_unshifted_period(4, 0, 1), 32.0);
+        // Right shift by 2 (`u_shifted = u / 4`): unshifted period must be 4x larger!
+        assert_eq!(tile_wrap_unshifted_period(4, 2, 0), 64.0);
+        assert_eq!(tile_wrap_unshifted_period(4, 2, 1), 128.0);
+        // Left shift by 2 (`shift = 14`, `u_shifted = u * 4`): unshifted period is 1/4!
+        assert_eq!(tile_wrap_unshifted_period(4, 14, 0), 4.0);
+        assert_eq!(tile_wrap_unshifted_period(4, 14, 1), 8.0);
+        // Verify exact shifted-space phase congruence for every shift 0..=15.
+        for mirror in [0u32, 1] {
+            let shifted_period = (16 * (1 + mirror)) as f64;
+            for shift in 0u32..=15 {
+                let p = tile_wrap_unshifted_period(4, shift, mirror) as f64;
+                let shifted_delta = match shift {
+                    0 => p,
+                    1..=10 => p / (1u64 << shift) as f64,
+                    11..=15 => p * (1u64 << (16 - shift)) as f64,
+                    _ => unreachable!(),
+                };
+                assert!(
+                    (shifted_delta - shifted_period).abs() < 1e-9,
+                    "shift={shift} mirror={mirror}: shifted_delta={shifted_delta} != {shifted_period}"
+                );
+            }
+        }
     }
 }

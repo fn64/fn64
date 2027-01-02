@@ -261,7 +261,7 @@ fn build_hle_rdp_batches(
     let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
     let mut ws_joiner = lowered
         .widescreen()
-        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height));
+        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height, true));
 
     let rdram_view = RdramView::from_storage(rdram);
 
@@ -648,6 +648,11 @@ fn build_hle_rdp_batches(
                 let mut delta = RdpStateDelta::default();
                 delta.set_tmem(working_tmem_state.clone());
                 working_state.apply(&delta);
+                if matches!(opcode, 0x30 | 0x32 | 0x34 | 0x35) {
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.invalidate_tiles_cache();
+                    }
+                }
 
                 if let Some(load) = maybe_load {
                     // Decline cleanly to LLE if a TMEM load reads from a range
@@ -1341,7 +1346,7 @@ pub(crate) fn extract_presentation_passes_readonly(
     let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
     let mut ws_joiner = lowered
         .widescreen()
-        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height));
+        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height, false));
 
     let rdram_view = RdramView::from_storage(rdram);
 
@@ -1378,10 +1383,6 @@ pub(crate) fn extract_presentation_passes_readonly(
                 let Some(key) = current_key else {
                     continue;
                 };
-                let Ok(triangle) = RawTriangle::decode_u32_words(opcode, &words[cmd_start..cmd_end])
-                else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
                 let wants_depth = current_other_mode.depth_compare_enabled()
                     || current_other_mode.depth_update_enabled();
                 let cmd_z_key = if wants_depth {
@@ -1398,13 +1399,50 @@ pub(crate) fn extract_presentation_passes_readonly(
                 };
                 let scissor =
                     current_scissor.unwrap_or_else(|| full_target_scissor(key.extent()));
-                touched_write_ranges.push(key.range());
+                draw_count += 1;
+                if prov_joiner.is_none() {
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        if ws.try_consume_gbi_triangle(
+                            cmd_start,
+                            cmd_end,
+                            key,
+                            cmd_z_key,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                        ) {
+                            continue;
+                        }
+                        let Ok(triangle) =
+                            RawTriangle::decode_u32_words(opcode, &words[cmd_start..cmd_end])
+                        else {
+                            return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                        };
+                        ws.on_fallback_raw_triangle(
+                            &triangle,
+                            key,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            false,
+                        );
+                    }
+                    continue;
+                }
+                let Ok(triangle) = RawTriangle::decode_u32_words(opcode, &words[cmd_start..cmd_end])
+                else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                if !touched_write_ranges.contains(&key.range()) {
+                    touched_write_ranges.push(key.range());
+                }
                 if let Some(zk) = cmd_z_key {
                     if let Some(zr) = z_key_physical_range(zk) {
-                        touched_write_ranges.push(zr);
+                        if !touched_write_ranges.contains(&zr) {
+                            touched_write_ranges.push(zr);
+                        }
                     }
                 }
-                draw_count += 1;
                 if let Some(joiner) = prov_joiner.as_mut() {
                     joiner.on_raw_triangle(
                         cmd_start,
@@ -1454,7 +1492,9 @@ pub(crate) fn extract_presentation_passes_readonly(
                 };
                 let scissor =
                     current_scissor.unwrap_or_else(|| full_target_scissor(key.extent()));
-                touched_write_ranges.push(key.range());
+                if prov_joiner.is_some() && !touched_write_ranges.contains(&key.range()) {
+                    touched_write_ranges.push(key.range());
+                }
                 draw_count += 1;
                 if let Some(joiner) = prov_joiner.as_mut() {
                     joiner.on_texrect(
@@ -1479,7 +1519,8 @@ pub(crate) fn extract_presentation_passes_readonly(
             }
             // TMEM state & loads: LoadSync (0x26), LoadTlut (0x30), SetTileSize (0x32),
             // LoadBlock (0x33), LoadTile (0x34), SetTile (0x35), SetTextureImage (0x3d)
-            0x26 | 0x30 | 0x32 | 0x33 | 0x34 | 0x35 | 0x3d => {
+            0x26 => {}
+            0x30 | 0x32 | 0x33 | 0x34 | 0x35 | 0x3d => {
                 let Ok(maybe_load) = decode_tmem_command_for_hle(
                     opcode,
                     w0,
@@ -1489,17 +1530,22 @@ pub(crate) fn extract_presentation_passes_readonly(
                 ) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
-                let mut delta = RdpStateDelta::default();
-                delta.set_tmem(working_tmem_state.clone());
-                working_state.apply(&delta);
+                if matches!(opcode, 0x30 | 0x32 | 0x34 | 0x35) || prov_joiner.is_some() {
+                    let mut delta = RdpStateDelta::default();
+                    delta.set_tmem(working_tmem_state.clone());
+                    working_state.apply(&delta);
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.invalidate_tiles_cache();
+                    }
+                }
 
                 if let Some(load) = maybe_load {
-                    if load.source_ranges.iter().any(|src| {
-                        touched_write_ranges
-                            .iter()
-                            .any(|written| ranges_overlap(*src, *written))
-                    }) {
-                        if let Some(joiner) = prov_joiner.as_mut() {
+                    if let Some(joiner) = prov_joiner.as_mut() {
+                        if load.source_ranges.iter().any(|src| {
+                            touched_write_ranges
+                                .iter()
+                                .any(|written| ranges_overlap(*src, *written))
+                        }) {
                             joiner.note_tmem_feedback();
                         }
                     }
@@ -1572,7 +1618,9 @@ pub(crate) fn extract_presentation_passes_readonly(
                 let scissor =
                     current_scissor.unwrap_or_else(|| full_target_scissor(key.extent()));
                 let fill = FillRectangle::from_wire_fields(ulx_q, uly_q, lrx_q, lry_q);
-                touched_write_ranges.push(key.range());
+                if prov_joiner.is_some() && !touched_write_ranges.contains(&key.range()) {
+                    touched_write_ranges.push(key.range());
+                }
                 draw_count += 1;
                 if let (Some(joiner), Some(fill_color)) =
                     (prov_joiner.as_mut(), current_fill_color)
