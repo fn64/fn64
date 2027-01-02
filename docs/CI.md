@@ -711,6 +711,50 @@ build script whose rerun inputs never settle. The usual cause is a `rerun-if-cha
 path that does not exist, which Cargo treats as changed on every build. The step fails
 and names the crate. Watch only paths that exist, or the nearest existing directory.
 
+## Opt-in desktop PGO builds
+
+Run [build-pgo-release.py](../scripts/build-pgo-release.py) from the checkout
+on native Windows x64 MSVC, Apple Silicon or Linux with the desktop build
+dependencies. Install the pinned compiler's tools with
+`rustup component add llvm-tools`. Use a fresh external directory per run.
+
+```sh
+python scripts/build-pgo-release.py --self-test
+python scripts/build-pgo-release.py --dry-run
+python scripts/build-pgo-release.py --output-dir ../desktop-pgo
+python scripts/build-pgo-release.py --ordinary --output-dir ../desktop-release
+python scripts/build-pgo-release.py --benchmark BASE_EXE CANDIDATE_EXE --output-dir ../desktop-abba
+```
+
+The [PGO receipt workflow](PGO-WORKFLOW.md) builds the unlinked `fn64`
+binary with `--locked` and an explicit host target. Both builds inherit
+release ThinLTO and one codegen unit. For a local comparison, add
+`--codegen-units 16` or `--lto fat`. These overrides apply only to that
+invocation. Leave Cargo target and Rust flag variables unset.
+Windows uses the preview's static CRT and clang-cl flags when available.
+With MSVC alone, use a recent toolset supporting deterministic path maps.
+
+The default route generates the [synthetic cartridge](../tools/android-poc/src/synthetic_rom.rs)
+outside the checkout and runs 600 headless fields with CPU execution,
+RDP fills and 1× scanout. For a private windowed run, pass
+`--rom PATH --play-script PATH`. For a panel, put
+`--train-cmd python PANEL.py "{artifact}"` last. The runner must start
+the supplied executable, preserve `LLVM_PROFILE_FILE`, wait for completion
+and propagate failures. Arguments go directly to the process without a shell.
+
+For `--benchmark`, supply the two executable paths. Separate warmups compare
+all 600 PNGs by SHA-256. Three ABBA blocks then time fresh processes without
+frame dumps, including startup and exit. Every leg must match the trial
+progress records. `abba.json` retains the binary identities, capture digest,
+order and wall milliseconds per field. This measures headless throughput.
+
+Keep the whole output private. It contains the manifest, logs, raw and
+merged profiles and receipts. The executable is under
+`build/profile-use-target/<host>/release/` or `build/ordinary-target/<host>/release/`.
+The synthetic run checks that the build works. Promotion requires the
+[representative performance checks](PGO-WORKFLOW.md#promotion-bar) and
+the existing [desktop packaging checks](RELEASE-DESKTOP.md).
+
 ## Not covered, and why
 
 * `rt64` and the `*-evidence` features of `fn64-render-rt64`, `fn64-certification`, `fn64-shell`,
