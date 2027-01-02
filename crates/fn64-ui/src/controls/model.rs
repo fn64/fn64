@@ -112,6 +112,24 @@ impl ControllerProfile {
         }
     }
 
+    /// Built-in presets relevant to this physical controller profile.
+    pub const fn visible_builtin_presets(self) -> &'static [BuiltInPreset] {
+        visible_builtin_presets_for_profile(self)
+    }
+
+    /// Segmented [`ControllerPreset`] choices `(preset, label)` relevant to this
+    /// physical controller profile in Couch drawers and Home Settings.
+    pub const fn visible_couch_presets(self) -> &'static [(ControllerPreset, &'static str)] {
+        visible_couch_presets_for_profile(self)
+    }
+
+    /// True when `preset` is one of the segmented choices shown for this profile.
+    pub fn is_couch_preset_visible(self, preset: ControllerPreset) -> bool {
+        visible_couch_presets_for_profile(self)
+            .iter()
+            .any(|&(choice, _)| choice == preset)
+    }
+
     pub const fn to_controller_family(self) -> ControllerFamily {
         match self {
             Self::Xbox => ControllerFamily::StandardAbxy,
@@ -368,7 +386,7 @@ impl BuiltInPreset {
             Self::Modern => "Modern",
             Self::ClassicWrestling => "Classic / Wrestling",
             Self::DualStickShooter => "Dual-Stick Shooter",
-            Self::NsoN64 => "NSO N64",
+            Self::NsoN64 => "Original N64",
         }
     }
 
@@ -378,7 +396,7 @@ impl BuiltInPreset {
             Self::Modern => "Modern",
             Self::ClassicWrestling => "Classic",
             Self::DualStickShooter => "Shooter",
-            Self::NsoN64 => "NSO N64",
+            Self::NsoN64 => "Original N64",
         }
     }
 
@@ -388,8 +406,34 @@ impl BuiltInPreset {
             Self::Modern => "Right stick works the C buttons",
             Self::ClassicWrestling => "Face and shoulder C buttons",
             Self::DualStickShooter => "Move on left, aim on right",
-            Self::NsoN64 => "Original N64 controller layout",
+            Self::NsoN64 => "1:1 native N64 layout",
         }
+    }
+
+    /// Built-in presets visible for `profile`.
+    ///
+    /// Delegates to [`visible_builtin_presets_for_profile`] so every Controls
+    /// surface shares one authoritative profile filter.
+    pub const fn visible_for_profile(profile: ControllerProfile) -> &'static [Self] {
+        visible_builtin_presets_for_profile(profile)
+    }
+
+    /// Profile-aware `[N64Button::index()] -> Option<PhysicalButton>` preview
+    /// table so hovering/selecting any built-in preset repaints the controller
+    /// accurately for `profile`.
+    ///
+    /// On [`ControllerProfile::NsoN64`], real 6-face-button N64 pads always map
+    /// all four yellow C-buttons 1:1 (`CUp=North`, `CDown=East`,
+    /// `CLeft=LeftThumb`, `CRight=RightThumb`), never mapping `North -> C-Left`
+    /// or blanking C-buttons onto a nonexistent right stick.
+    pub fn preview_pad_buttons_for_profile(
+        self,
+        profile: ControllerProfile,
+    ) -> [Option<PhysicalButton>; 14] {
+        if profile == ControllerProfile::NsoN64 {
+            return Self::NsoN64.preview_pad_buttons();
+        }
+        self.preview_pad_buttons()
     }
 
     /// Canonical `[N64Button::index()] -> Option<PhysicalButton>` preview table
@@ -457,6 +501,68 @@ impl BuiltInPreset {
             ControllerPreset::ClassicSixButton => Self::ClassicWrestling,
             ControllerPreset::ModernDualStick | ControllerPreset::Keyboard => Self::Modern,
         }
+    }
+}
+
+/// Built-in presets visible for a physical [`ControllerProfile`].
+///
+/// - [`ControllerProfile::NsoN64`]: shows only [`BuiltInPreset::NsoN64`]
+///   (`"Original N64"`), hiding dual-stick presets (`Modern`, `Classic`,
+///   `Dual-Stick Shooter`) that do not match a single-stick N64 controller.
+/// - All other profiles (`Xbox`, `PlayStation`, `SwitchPro`, `SixButton`,
+///   `GenericGamepad`, `Keyboard`): shows `Modern`, `ClassicWrestling`, and
+///   `DualStickShooter`, hiding `NsoN64`.
+pub const fn visible_builtin_presets_for_profile(
+    profile: ControllerProfile,
+) -> &'static [BuiltInPreset] {
+    match profile {
+        ControllerProfile::NsoN64 => &[BuiltInPreset::NsoN64],
+        ControllerProfile::Xbox
+        | ControllerProfile::PlayStation
+        | ControllerProfile::SwitchPro
+        | ControllerProfile::SixButton
+        | ControllerProfile::GenericGamepad
+        | ControllerProfile::Keyboard => &[
+            BuiltInPreset::Modern,
+            BuiltInPreset::ClassicWrestling,
+            BuiltInPreset::DualStickShooter,
+        ],
+    }
+}
+
+/// Segmented [`ControllerPreset`] choices `(preset, compact_label)` visible for
+/// a physical [`ControllerProfile`] in the in-game Controllers & Paks rail
+/// (`couch/controller_panel.rs`) and Couch Home Settings (`couch/home.rs`).
+///
+/// Mirrors [`visible_builtin_presets_for_profile`] so all Controls surfaces stay
+/// in lockstep:
+/// - [`ControllerProfile::NsoN64`]: shows `"Original N64"` (`ClassicSixButton`)
+///   and `"Keyboard"`, hiding the irrelevant `"Dual-Stick"` preset.
+/// - All other profiles: shows `"Classic 6-Btn"`, `"Dual-Stick"`, and
+///   `"Keyboard"`.
+///
+/// Callers passing this slice to `form_segmented` should pass the true stored
+/// `active_preset` rather than a clamped fallback so clicking `"Original N64"`
+/// still emits `SelectControllerPreset(ClassicSixButton)` when a hidden
+/// dual-stick preset was previously stored.
+pub const fn visible_couch_presets_for_profile(
+    profile: ControllerProfile,
+) -> &'static [(ControllerPreset, &'static str)] {
+    match profile {
+        ControllerProfile::NsoN64 => &[
+            (ControllerPreset::ClassicSixButton, "Original N64"),
+            (ControllerPreset::Keyboard, "Keyboard"),
+        ],
+        ControllerProfile::Xbox
+        | ControllerProfile::PlayStation
+        | ControllerProfile::SwitchPro
+        | ControllerProfile::SixButton
+        | ControllerProfile::GenericGamepad
+        | ControllerProfile::Keyboard => &[
+            (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
+            (ControllerPreset::ModernDualStick, "Dual-Stick"),
+            (ControllerPreset::Keyboard, "Keyboard"),
+        ],
     }
 }
 
@@ -590,31 +696,30 @@ impl ConflictMap {
         let mut conflicts = [None; 14];
         match mode {
             InputEditMode::Pad => {
-                for i in 0..14 {
-                    let Some(phys) = bindings[i].pad_button else {
+                for (i, row) in bindings.iter().enumerate() {
+                    let Some(phys) = row.pad_button else {
                         continue;
                     };
-                    for j in 0..14 {
-                        if i != j && bindings[j].pad_button == Some(phys) {
-                            conflicts[i] = Some(bindings[j].button);
+                    for (j, other) in bindings.iter().enumerate() {
+                        if i != j && other.pad_button == Some(phys) {
+                            conflicts[i] = Some(other.button);
                             break;
                         }
                     }
                 }
             }
             InputEditMode::Keys => {
-                for i in 0..14 {
-                    let Some(k) = bindings[i].key_label.filter(|s| !s.is_empty() && *s != "--")
-                    else {
+                for (i, row) in bindings.iter().enumerate() {
+                    let Some(k) = row.key_label.filter(|s| !s.is_empty() && *s != "--") else {
                         continue;
                     };
-                    for j in 0..14 {
+                    for (j, other) in bindings.iter().enumerate() {
                         if i != j
-                            && bindings[j]
+                            && other
                                 .key_label
-                                .is_some_and(|other| other.eq_ignore_ascii_case(k))
+                                .is_some_and(|other_k| other_k.eq_ignore_ascii_case(k))
                         {
-                            conflicts[i] = Some(bindings[j].button);
+                            conflicts[i] = Some(other.button);
                             break;
                         }
                     }
@@ -816,6 +921,12 @@ pub struct ControlsInspectorState {
     pub preset_name_buf: String,
     pub focus_preset_name_next: bool,
     pub confirm_delete_preset_id: Option<String>,
+    /// Egui input-time deadline (`seconds`) until which `confirm_delete_preset_id`
+    /// stays armed for a 2nd confirmation press before auto-disarming.
+    pub confirm_delete_until_secs: Option<f64>,
+    /// True after arming delete via keyboard until the confirm key (`Enter`/`Space`)
+    /// is physically released, preventing a held key from confirming deletion.
+    pub confirm_delete_wait_release: bool,
     pub confirm_reset_armed: bool,
     /// Focused custom preset id showing inline Rename / Delete actions.
     pub managing_preset_id: Option<String>,
@@ -853,6 +964,8 @@ impl Default for ControlsInspectorState {
             preset_name_buf: String::new(),
             focus_preset_name_next: false,
             confirm_delete_preset_id: None,
+            confirm_delete_until_secs: None,
+            confirm_delete_wait_release: false,
             confirm_reset_armed: false,
             managing_preset_id: None,
             request_initial_focus: true,
@@ -901,6 +1014,8 @@ impl ControlsInspectorState {
         self.keep_custom_naming = false;
         self.preset_editor = None;
         self.confirm_delete_preset_id = None;
+        self.confirm_delete_until_secs = None;
+        self.confirm_delete_wait_release = false;
         self.confirm_reset_armed = false;
         self.managing_preset_id = None;
         self.request_initial_focus = true;
@@ -1091,6 +1206,131 @@ mod tests {
     fn builtin_presets_roundtrip_ids() {
         for preset in BuiltInPreset::ALL {
             assert_eq!(BuiltInPreset::from_id(preset.id()), Some(preset));
+        }
+    }
+
+    #[test]
+    fn visible_builtin_presets_filter_nso_n64_vs_dual_stick_profiles() {
+        assert_eq!(
+            visible_builtin_presets_for_profile(ControllerProfile::NsoN64),
+            &[BuiltInPreset::NsoN64]
+        );
+        assert_eq!(
+            BuiltInPreset::visible_for_profile(ControllerProfile::NsoN64),
+            &[BuiltInPreset::NsoN64]
+        );
+        assert_eq!(BuiltInPreset::NsoN64.one_pad_title(), "Original N64");
+
+        for profile in [
+            ControllerProfile::Xbox,
+            ControllerProfile::PlayStation,
+            ControllerProfile::SwitchPro,
+            ControllerProfile::SixButton,
+            ControllerProfile::GenericGamepad,
+            ControllerProfile::Keyboard,
+        ] {
+            let visible = visible_builtin_presets_for_profile(profile);
+            assert_eq!(
+                visible,
+                &[
+                    BuiltInPreset::Modern,
+                    BuiltInPreset::ClassicWrestling,
+                    BuiltInPreset::DualStickShooter,
+                ],
+                "unexpected built-in presets for {profile:?}"
+            );
+            assert!(!visible.contains(&BuiltInPreset::NsoN64));
+        }
+    }
+
+    #[test]
+    fn visible_couch_presets_hide_dual_stick_on_nso_n64_and_report_visibility() {
+        let nso = visible_couch_presets_for_profile(ControllerProfile::NsoN64);
+        assert_eq!(
+            nso,
+            &[
+                (ControllerPreset::ClassicSixButton, "Original N64"),
+                (ControllerPreset::Keyboard, "Keyboard"),
+            ]
+        );
+        assert!(
+            !ControllerProfile::NsoN64.is_couch_preset_visible(ControllerPreset::ModernDualStick),
+            "NSO N64 must hide ModernDualStick"
+        );
+        assert!(
+            ControllerProfile::NsoN64.is_couch_preset_visible(ControllerPreset::ClassicSixButton)
+        );
+        assert!(ControllerProfile::NsoN64.is_couch_preset_visible(ControllerPreset::Keyboard));
+
+        for profile in [
+            ControllerProfile::Xbox,
+            ControllerProfile::PlayStation,
+            ControllerProfile::SwitchPro,
+            ControllerProfile::SixButton,
+            ControllerProfile::GenericGamepad,
+            ControllerProfile::Keyboard,
+        ] {
+            let choices = visible_couch_presets_for_profile(profile);
+            assert_eq!(
+                choices,
+                &[
+                    (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
+                    (ControllerPreset::ModernDualStick, "Dual-Stick"),
+                    (ControllerPreset::Keyboard, "Keyboard"),
+                ],
+                "unexpected couch presets for {profile:?}"
+            );
+            assert!(profile.is_couch_preset_visible(ControllerPreset::ModernDualStick));
+        }
+    }
+
+    #[test]
+    fn preview_pad_buttons_for_profile_keeps_nso_n64_c_buttons_intact() {
+        use PhysicalButton as P;
+        for preset in BuiltInPreset::ALL {
+            let map = preset.preview_pad_buttons_for_profile(ControllerProfile::NsoN64);
+            assert_eq!(
+                map[N64Button::CUp.index()],
+                Some(P::North),
+                "{preset:?} on NsoN64 must map C-Up to North"
+            );
+            assert_eq!(
+                map[N64Button::CDown.index()],
+                Some(P::East),
+                "{preset:?} on NsoN64 must map C-Down to East"
+            );
+            assert_eq!(
+                map[N64Button::CLeft.index()],
+                Some(P::LeftThumb),
+                "{preset:?} on NsoN64 must map C-Left to LeftThumb (never North)"
+            );
+            assert_eq!(
+                map[N64Button::CRight.index()],
+                Some(P::RightThumb),
+                "{preset:?} on NsoN64 must map C-Right to RightThumb"
+            );
+            assert!(
+                map.iter().all(Option::is_some),
+                "{preset:?} on NsoN64 must not blank any button"
+            );
+        }
+
+        // Dual-stick profiles retain their exact preset previews.
+        for profile in [
+            ControllerProfile::Xbox,
+            ControllerProfile::PlayStation,
+            ControllerProfile::SwitchPro,
+            ControllerProfile::GenericGamepad,
+        ] {
+            let modern = BuiltInPreset::Modern.preview_pad_buttons_for_profile(profile);
+            assert_eq!(modern[N64Button::CUp.index()], Some(P::RightStickUp));
+            assert_eq!(modern[N64Button::CDown.index()], Some(P::East));
+            assert_eq!(modern[N64Button::CLeft.index()], Some(P::North));
+            assert_eq!(modern[N64Button::CRight.index()], Some(P::RightStickRight));
+
+            let shooter = BuiltInPreset::DualStickShooter.preview_pad_buttons_for_profile(profile);
+            assert_eq!(shooter[N64Button::Z.index()], Some(P::RightTrigger));
+            assert_eq!(shooter[N64Button::CLeft.index()], Some(P::RightStickLeft));
         }
     }
 }

@@ -31,6 +31,7 @@ use super::widgets::{
     paint_focus_ring, paint_focus_ring_with_radius, status_dot, FormSegmentedOptions,
     FormToggleOptions,
 };
+use crate::controls::model::{visible_couch_presets_for_profile, ControllerProfile};
 use crate::input_visualizer::{N64_OCTAGON_DIAGONAL_RATIO, N64_STICK_VISUAL_SCALE};
 use crate::model::N64Button;
 
@@ -155,9 +156,10 @@ fn draw_inner(
     draw_device_header(ui, &studio, snapshot, commands, zone);
     ui.add_space(10.0);
 
-    // 2. Neutral 3-up Layout Preset Picker.
+    // 2. Profile-aware Layout Preset Picker (hides dual-stick presets on NSO N64 pads).
+    let profile = ControllerProfile::from_controller_family(studio.pad_preview.family);
     section_heading(ui, "LAYOUT PRESET");
-    draw_preset_picker(ui, studio.active_preset, commands, zone);
+    draw_preset_picker(ui, profile, studio.active_preset, commands, zone);
     ui.add_space(10.0);
 
     // 3. Octagonal Stick Calibration Card (144x144 canvas + readout + Deadzone stepper).
@@ -282,14 +284,6 @@ fn draw_device_header(
     });
 }
 
-fn preset_compact_label(preset: ControllerPreset) -> &'static str {
-    match preset {
-        ControllerPreset::ClassicSixButton => "Classic 6-Btn",
-        ControllerPreset::ModernDualStick => "Dual-Stick",
-        ControllerPreset::Keyboard => "Keyboard",
-    }
-}
-
 fn draw_port_selector(
     ui: &mut Ui,
     ports: &[PortAccessoryStatus<'_>; 4],
@@ -407,29 +401,20 @@ fn draw_port_selector(
 
 fn draw_preset_picker(
     ui: &mut Ui,
+    profile: ControllerProfile,
     active_preset: ControllerPreset,
     commands: &mut Vec<CouchCommand>,
     zone: &mut FocusZone,
 ) {
-    let choices = [
-        (
-            ControllerPreset::ClassicSixButton,
-            preset_compact_label(ControllerPreset::ClassicSixButton),
-        ),
-        (
-            ControllerPreset::ModernDualStick,
-            preset_compact_label(ControllerPreset::ModernDualStick),
-        ),
-        (
-            ControllerPreset::Keyboard,
-            preset_compact_label(ControllerPreset::Keyboard),
-        ),
-    ];
+    // Pass the true stored `active_preset` (never a clamped fallback) so when a
+    // hidden dual-stick preset is stored on an NSO N64 pad, clicking "Original N64"
+    // is not suppressed as already-active and emits SelectControllerPreset(ClassicSixButton).
+    let choices = visible_couch_presets_for_profile(profile);
     if let Some(picked) = form_segmented(
         ui,
         "ctrl-layout-preset",
         active_preset,
-        &choices,
+        choices,
         FormSegmentedOptions::full_width().with_height(30.0),
         Some(zone),
     ) {
@@ -1353,6 +1338,28 @@ mod tests {
         listening: Option<RemapListeningState>,
         glyph_set: InputGlyphSet,
     ) -> GameSnapshot<'a> {
+        let (family, device_name, preset) = match glyph_set {
+            InputGlyphSet::ClassicSixButton => (
+                ControllerFamily::ClassicSixButton,
+                "Classic 6-Button Controller",
+                ControllerPreset::ClassicSixButton,
+            ),
+            InputGlyphSet::ShapeButtons => (
+                ControllerFamily::ShapeButtons,
+                "Shape-Button Gamepad",
+                ControllerPreset::ModernDualStick,
+            ),
+            InputGlyphSet::StandardAbxy => (
+                ControllerFamily::StandardAbxy,
+                "Standard Gamepad",
+                ControllerPreset::ClassicSixButton,
+            ),
+            InputGlyphSet::KeyboardMouse => (
+                ControllerFamily::Unknown,
+                "Keyboard",
+                ControllerPreset::Keyboard,
+            ),
+        };
         GameSnapshot {
             controls: Some(ControlsState {
                 per_game_profile: false,
@@ -1363,8 +1370,8 @@ mod tests {
                 ports: [
                     PortAccessoryStatus {
                         port: 1,
-                        device_name: Some("Classic 6-Button Controller"),
-                        gamepad_connected: true,
+                        device_name: Some(device_name),
+                        gamepad_connected: family != ControllerFamily::Unknown,
                         guest_connected: true,
                         guest_motor_active: false,
                         host_haptics: PortHapticCapability::Supported,
@@ -1394,17 +1401,17 @@ mod tests {
             controller_studio: Some(ControllerStudioState {
                 selected_port: 1,
                 pad_preview: LivePadPreview {
-                    device_name: "Classic 6-Button Controller",
-                    family: ControllerFamily::ClassicSixButton,
-                    connected: true,
-                    preset: ControllerPreset::ClassicSixButton,
+                    device_name,
+                    family,
+                    connected: family != ControllerFamily::Unknown,
+                    preset,
                     raw_stick_x: 0.65,
                     raw_stick_y: 0.72,
                     n64_stick_x: 54,
                     n64_stick_y: 62,
                     buttons_mask: N64Button::A.bit(),
                 },
-                active_preset: ControllerPreset::ClassicSixButton,
+                active_preset: preset,
                 deadzone_percent: 12,
                 calibration: StickCalibrationUiState::Idle,
                 has_custom_calibration: true,
@@ -1577,7 +1584,7 @@ mod tests {
             label: "Before last save",
             size_kib: 32,
         }];
-        let snapshot = sample_snapshot(&bindings, &backups, None, InputGlyphSet::ClassicSixButton);
+        let snapshot = sample_snapshot(&bindings, &backups, None, InputGlyphSet::StandardAbxy);
 
         let (shapes, mut graph) = layout_pass(&ctx, &snapshot);
         let texts = collect_text(&shapes);
@@ -1689,7 +1696,7 @@ mod tests {
         let ctx = egui::Context::default();
         apply_couch_theme(&ctx);
         let bindings = sample_bindings();
-        let snapshot = sample_snapshot(&bindings, &[], None, InputGlyphSet::ClassicSixButton);
+        let snapshot = sample_snapshot(&bindings, &[], None, InputGlyphSet::StandardAbxy);
         let (shapes, _) = layout_pass(&ctx, &snapshot);
 
         // 1. SelectControllerPreset(ModernDualStick)
@@ -1922,6 +1929,51 @@ mod tests {
         assert!(
             cancel_rect.top() > list_z.bottom() && cancel_rect.bottom() < list_l.top(),
             "listening prompt + Cancel ({cancel_rect:?}) must appear cleanly between Z/Start ({list_z:?}) and L/R ({list_l:?})"
+        );
+    }
+
+    #[test]
+    fn nso_n64_controller_panel_hides_dual_stick_and_shows_original_n64() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = sample_bindings();
+        let mut snapshot = sample_snapshot(&bindings, &[], None, InputGlyphSet::ClassicSixButton);
+        // Even if the stored preset is ModernDualStick, NSO N64 hides Dual-Stick
+        // and surfaces Original N64 + Keyboard cleanly.
+        snapshot.controller_studio.as_mut().unwrap().active_preset =
+            ControllerPreset::ModernDualStick;
+
+        let (shapes, _) = layout_pass(&ctx, &snapshot);
+        let texts = collect_text(&shapes);
+        assert!(
+            texts.iter().any(|t| t == "Original N64"),
+            "NSO N64 controller panel must show Original N64; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Keyboard"),
+            "NSO N64 controller panel must keep Keyboard reachable; got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Dual-Stick" || t == "Classic 6-Btn"),
+            "NSO N64 controller panel must hide Dual-Stick/Classic 6-Btn; got {texts:?}"
+        );
+
+        let orig_pos = find_text_center(&shapes, "Original N64").expect("Original N64 button");
+        let orig_cmds = click_pos_and_collect(&ctx, orig_pos, &snapshot);
+        assert!(
+            orig_cmds.contains(&CouchCommand::SelectControllerPreset(
+                ControllerPreset::ClassicSixButton
+            )),
+            "clicking Original N64 when ModernDualStick was stored must emit SelectControllerPreset(ClassicSixButton); got {orig_cmds:?}"
+        );
+
+        let kb_pos = find_text_center(&shapes, "Keyboard").expect("Keyboard button");
+        let cmds = click_pos_and_collect(&ctx, kb_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::SelectControllerPreset(
+                ControllerPreset::Keyboard
+            )),
+            "expected SelectControllerPreset(Keyboard), got {cmds:?}"
         );
     }
 }

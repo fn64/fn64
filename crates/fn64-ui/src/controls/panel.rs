@@ -18,8 +18,8 @@ use egui::{Align2, Color32, CornerRadius, Pos2, RichText, Sense, Stroke, Ui, Vec
 
 use crate::controls::glyphs::paint_direction_triangle;
 use crate::controls::model::{
-    BuiltInPreset, ControllerProfile, ControlsAction, ControlsInspectorSnapshot,
-    ControlsInspectorState, InputEditMode, OnePadScreen, PhysicalButton,
+    visible_builtin_presets_for_profile, BuiltInPreset, ControllerProfile, ControlsAction,
+    ControlsInspectorSnapshot, ControlsInspectorState, InputEditMode, OnePadScreen, PhysicalButton,
 };
 use crate::controls::one_pad::{
     draw_one_pad, paint_large_octagonal_gate, paint_one_pad_legend, OnePadVisualSpec,
@@ -59,6 +59,7 @@ const N64_RED: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 const N64_GOLD: Color32 = Color32::from_rgb(0xF5, 0xB8, 0x1A);
 const N64_SILVER: Color32 = Color32::from_rgb(0xC8, 0xD0, 0xDC);
 const TARGET_UNBIND_BG: Color32 = Color32::from_rgb(0x18, 0x1C, 0x26);
+const DELETE_CONFIRM_WINDOW_SECS: f64 = 5.0;
 
 /// Layout context in which the Controls screen is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -236,7 +237,7 @@ fn draw_one_pad_full_screen(
                                             profile,
                                             snapshot,
                                             state,
-                                            zone.as_deref_mut(),
+                                            zone,
                                             actions,
                                         ),
                                     }
@@ -342,11 +343,7 @@ pub fn draw_controls_side_rail(
     state.target_grid_ids = [None; 15];
 
     // 1. Compact One Pad mini visual at top of the Side Rail.
-    let pad_h = if state.screen == OnePadScreen::StickAndPak && profile.is_gamepad() {
-        (avail_h * 0.26).clamp(120.0, 176.0)
-    } else {
-        (avail_h * 0.26).clamp(120.0, 176.0)
-    };
+    let pad_h = (avail_h * 0.26).clamp(120.0, 176.0);
     if state.screen == OnePadScreen::StickAndPak && profile.is_gamepad() {
         ui.vertical_centered(|ui| {
             paint_large_octagonal_gate(
@@ -521,7 +518,7 @@ pub fn draw_controls_side_rail(
         );
         paint_one_pad_legend(ui, profile, "", " ");
         paint_focus_ring_with_radius(ui, &resume_resp, 6);
-        if let Some(z) = zone.as_deref_mut() {
+        if let Some(z) = zone {
             z.register_with_rect(resume_resp.id, resume_resp.rect);
         }
         if resume_resp.clicked() {
@@ -799,12 +796,23 @@ fn draw_left_main(
         ui.add_space(6.0);
     }
 
-    // Built-in layouts (NSO N64 shown only for NSO controller or when active).
-    let visible_builtins = visible_builtin_presets(profile, snapshot.active_preset_id);
-    for builtin in visible_builtins {
+    // Profile-aware built-in layouts: NSO N64 shows only Original N64 (hiding
+    // dual-stick presets), while dual-stick / 6-button / generic pads show
+    // Modern, Classic, and Shooter (hiding NSO N64).
+    let visible_builtins = visible_builtin_presets_for_profile(profile);
+    let is_custom_active = snapshot
+        .custom_presets
+        .iter()
+        .any(|p| p.id == snapshot.active_preset_id);
+    let stored_preset_visible = is_custom_active
+        || visible_builtins
+            .iter()
+            .any(|b| b.id() == snapshot.active_preset_id);
+    for (idx, &builtin) in visible_builtins.iter().enumerate() {
         let id = builtin.id();
         let active = snapshot.active_preset_id == id
             && !(snapshot.can_use_per_game && snapshot.has_game_override && state.draft_dirty);
+        let fallback_recommended = !stored_preset_visible && idx == 0;
         let resp = if active {
             one_pad_active_card(
                 ui,
@@ -813,6 +821,18 @@ fn draw_left_main(
                 builtin.one_pad_title(),
                 builtin.one_pad_subtitle(),
                 true,
+            )
+        } else if fallback_recommended {
+            // Stored preset is hidden for this profile (e.g. Modern stored on
+            // an NSO N64 pad): show the recommended visible preset as an
+            // unapplied card so it receives initial focus and clicking applies it.
+            one_pad_active_card(
+                ui,
+                width,
+                tight,
+                builtin.one_pad_title(),
+                builtin.one_pad_subtitle(),
+                false,
             )
         } else {
             one_pad_quiet_row(
@@ -824,7 +844,7 @@ fn draw_left_main(
                 false,
             )
         };
-        if active && primary_focus_target.is_none() {
+        if (active || fallback_recommended) && primary_focus_target.is_none() {
             primary_focus_target = Some(resp.id);
         }
         if let Some(z) = zone.as_deref_mut() {
@@ -834,6 +854,10 @@ fn draw_left_main(
             next_preview = Some(id.to_owned());
         }
         if resp.clicked() && snapshot.active_preset_id != id {
+            state.managing_preset_id = None;
+            state.confirm_delete_preset_id = None;
+            state.confirm_delete_until_secs = None;
+            state.confirm_delete_wait_release = false;
             state.draft_dirty = true;
             state.draft_summary = Some(format!("Switched to {}.", builtin.one_pad_title()));
             state.changed_physicals_mask = 0;
@@ -842,8 +866,9 @@ fn draw_left_main(
         ui.add_space(if tight { 3.0 } else { 5.0 });
     }
 
-    // Custom user layouts (compact: capped to keep main screen calm & scrollable if many).
-    for custom in snapshot.custom_presets.iter().take(2) {
+    // All saved custom user layouts (the left column sits inside a vertical
+    // ScrollArea, so every layout stays reachable without truncation).
+    for custom in snapshot.custom_presets {
         let active = snapshot.active_preset_id == custom.id;
         let resp = if active {
             one_pad_active_card(ui, width, tight, custom.name, custom.subtitle, true)
@@ -861,12 +886,21 @@ fn draw_left_main(
                 // Clicking an already-active custom preset toggles its tucked-away Rename/Delete bar.
                 if state.managing_preset_id.as_deref() == Some(custom.id) {
                     state.managing_preset_id = None;
+                    state.confirm_delete_preset_id = None;
+                    state.confirm_delete_until_secs = None;
+                    state.confirm_delete_wait_release = false;
                 } else {
                     state.managing_preset_id = Some(custom.id.to_owned());
                     state.preset_name_buf = custom.name.to_owned();
+                    state.confirm_delete_preset_id = None;
+                    state.confirm_delete_until_secs = None;
+                    state.confirm_delete_wait_release = false;
                 }
             } else {
                 state.managing_preset_id = None;
+                state.confirm_delete_preset_id = None;
+                state.confirm_delete_until_secs = None;
+                state.confirm_delete_wait_release = false;
                 state.draft_dirty = true;
                 state.draft_summary = Some(format!("Switched to {}.", custom.name));
                 actions.push(ControlsAction::SelectPreset(custom.id.to_owned()));
@@ -875,48 +909,200 @@ fn draw_left_main(
         if resp.secondary_clicked() {
             state.managing_preset_id = Some(custom.id.to_owned());
             state.preset_name_buf = custom.name.to_owned();
+            state.confirm_delete_preset_id = None;
+            state.confirm_delete_until_secs = None;
+            state.confirm_delete_wait_release = false;
         }
         if state.managing_preset_id.as_deref() == Some(custom.id) {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.preset_name_buf)
-                        .desired_width((width - 124.0).max(80.0)),
-                );
-                let save_btn = ui.add(
-                    egui::Button::new(RichText::new("Rename").font(ui_medium(11.5)).color(TEXT))
-                        .fill(SURFACE_ELEVATED)
-                        .corner_radius(CornerRadius::same(6)),
-                );
-                let del_btn = ui.add(
-                    egui::Button::new(
-                        RichText::new("Delete")
-                            .font(ui_medium(11.5))
-                            .color(N64_RED),
-                    )
-                    .fill(SURFACE_ELEVATED)
-                    .corner_radius(CornerRadius::same(6)),
-                );
-                if save_btn.clicked()
-                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    let name = state.preset_name_buf.trim().to_owned();
-                    if !name.is_empty() {
-                        actions.push(ControlsAction::RenameCustomPreset {
-                            id: custom.id.to_owned(),
-                            new_name: name,
-                        });
+            let now = ui.input(|i| i.time);
+            // Fold ordered key events so a same-frame `[Enter release, Enter press]`
+            // batch clears the release latch before evaluating the deliberate press,
+            // while held OS repeats (`repeat: true`) never qualify.
+            let mut wait_release = state.confirm_delete_wait_release;
+            let (saw_confirm_key_press, fresh_confirm_key_press, confirm_key_down) =
+                ui.input(|i| {
+                    let mut saw_press = false;
+                    let mut fresh_press = false;
+                    for ev in &i.events {
+                        if let egui::Event::Key {
+                            key: egui::Key::Enter | egui::Key::Space,
+                            pressed,
+                            repeat,
+                            ..
+                        } = *ev
+                        {
+                            if !pressed {
+                                wait_release = false;
+                            } else {
+                                saw_press = true;
+                                if !repeat && !wait_release {
+                                    fresh_press = true;
+                                }
+                            }
+                        }
                     }
-                    state.managing_preset_id = None;
+                    let down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
+                    if !down {
+                        wait_release = false;
+                    }
+                    (saw_press, fresh_press, down)
+                });
+            state.confirm_delete_wait_release = wait_release;
+            if state
+                .confirm_delete_until_secs
+                .is_some_and(|until| now >= until)
+            {
+                state.confirm_delete_preset_id = None;
+                state.confirm_delete_until_secs = None;
+                state.confirm_delete_wait_release = false;
+            }
+            let delete_armed = state.confirm_delete_preset_id.as_deref() == Some(custom.id)
+                && state
+                    .confirm_delete_until_secs
+                    .is_some_and(|until| now < until);
+            if delete_armed {
+                if let Some(until) = state.confirm_delete_until_secs {
+                    ui.ctx().request_repaint_after(
+                        std::time::Duration::from_secs_f64((until - now).max(0.05)),
+                    );
                 }
-                if del_btn.clicked() {
-                    actions.push(ControlsAction::DeleteCustomPreset {
-                        id: custom.id.to_owned(),
+            }
+
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    let bar_w = (width - 18.0).max(160.0);
+                    ui.set_width(bar_w);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut state.preset_name_buf)
+                            .hint_text("Layout name")
+                            .desired_width(bar_w),
+                    );
+                    paint_focus_ring_with_radius(ui, &edit, 6);
+                    follow_focus_in_scroll(ui, &edit);
+                    if let Some(z) = zone.as_deref_mut() {
+                        z.register_text_edit_with_rect(edit.id, true, edit.rect);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        let save_btn = ui
+                            .push_id(("custom-preset-rename", custom.id), |ui| {
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Rename").font(ui_medium(12.0)).color(TEXT),
+                                    )
+                                    .fill(SURFACE_ELEVATED)
+                                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                )
+                            })
+                            .inner;
+                        paint_focus_ring_with_radius(ui, &save_btn, 6);
+                        follow_focus_in_scroll(ui, &save_btn);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(save_btn.id, save_btn.rect);
+                        }
+
+                        // Stable push_id preserves gamepad focus when label flips
+                        // from "Delete" -> "Confirm Delete?".
+                        let del_btn = ui
+                            .push_id(("custom-preset-delete", custom.id), |ui| {
+                                let (del_label, del_fg, del_bg, del_stroke) = if delete_armed {
+                                    (
+                                        "Confirm Delete?",
+                                        Color32::WHITE,
+                                        N64_RED,
+                                        Stroke::new(1.0, IVORY),
+                                    )
+                                } else {
+                                    (
+                                        "Delete",
+                                        N64_RED,
+                                        SURFACE_ELEVATED,
+                                        Stroke::new(1.0, HAIRLINE_STRONG),
+                                    )
+                                };
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(del_label)
+                                            .font(if delete_armed {
+                                                ui_semibold(12.0)
+                                            } else {
+                                                ui_medium(12.0)
+                                            })
+                                            .color(del_fg),
+                                    )
+                                    .fill(del_bg)
+                                    .stroke(del_stroke)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                )
+                            })
+                            .inner;
+                        paint_focus_ring_with_radius(ui, &del_btn, 6);
+                        follow_focus_in_scroll(ui, &del_btn);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(del_btn.id, del_btn.rect);
+                        }
+
+                        // Require a deliberate, non-repeating activation (after key
+                        // release for keyboard/gamepad) so holding Enter/Space can
+                        // never arm and confirm deletion in one continuous press,
+                        // while a same-frame release + fresh press batch still confirms.
+                        let pointer_click = del_btn.clicked_by(egui::PointerButton::Primary);
+                        let deliberate_delete_press = del_btn.clicked()
+                            && (pointer_click
+                                || if saw_confirm_key_press {
+                                    fresh_confirm_key_press
+                                } else {
+                                    !state.confirm_delete_wait_release
+                                });
+
+                        if save_btn.clicked()
+                            || (edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            let name = state.preset_name_buf.trim().to_owned();
+                            if !name.is_empty() {
+                                actions.push(ControlsAction::RenameCustomPreset {
+                                    id: custom.id.to_owned(),
+                                    new_name: name,
+                                });
+                            }
+                            state.managing_preset_id = None;
+                            state.confirm_delete_preset_id = None;
+                            state.confirm_delete_until_secs = None;
+                            state.confirm_delete_wait_release = false;
+                        } else if deliberate_delete_press && !delete_armed {
+                            state.confirm_delete_preset_id = Some(custom.id.to_owned());
+                            state.confirm_delete_until_secs =
+                                Some(now + DELETE_CONFIRM_WINDOW_SECS);
+                            state.confirm_delete_wait_release = !pointer_click && confirm_key_down;
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_secs_f64(DELETE_CONFIRM_WINDOW_SECS),
+                            );
+                        } else if deliberate_delete_press {
+                            actions.push(ControlsAction::DeleteCustomPreset {
+                                id: custom.id.to_owned(),
+                            });
+                            state.managing_preset_id = None;
+                            state.confirm_delete_preset_id = None;
+                            state.confirm_delete_until_secs = None;
+                            state.confirm_delete_wait_release = false;
+                        } else if delete_armed && del_btn.clicked_elsewhere() {
+                            state.confirm_delete_preset_id = None;
+                            state.confirm_delete_until_secs = None;
+                            state.confirm_delete_wait_release = false;
+                        }
                     });
-                    state.managing_preset_id = None;
-                }
-            });
+                });
         }
         ui.add_space(if tight { 3.0 } else { 5.0 });
     }
@@ -944,7 +1130,7 @@ fn draw_left_main(
         "Stick and vibration"
     };
     let stick_resp = one_pad_quiet_row(ui, width, stick_lbl, None, false, true);
-    if let Some(z) = zone.as_deref_mut() {
+    if let Some(z) = zone {
         z.register_with_rect(stick_resp.id, stick_resp.rect);
     }
     if stick_resp.clicked() {
@@ -1113,7 +1299,7 @@ fn draw_left_change_button(
         state.preview_target,
         &mut next_preview,
         &mut grid_ids,
-        zone.as_deref_mut(),
+        zone,
         |picked| {
             chosen = Some(picked);
         },
@@ -1299,11 +1485,21 @@ fn draw_left_keep_layout(
                     .hint_text("Layout name")
                     .desired_width((width - 78.0).max(110.0)),
             );
+            paint_focus_ring_with_radius(ui, &edit, 6);
+            follow_focus_in_scroll(ui, &edit);
+            if let Some(z) = zone.as_deref_mut() {
+                z.register_text_edit_with_rect(edit.id, true, edit.rect);
+            }
             let save_btn = ui.add(
                 egui::Button::new(RichText::new("Save").font(ui_semibold(12.5)).color(DARK_INK))
                     .fill(IVORY)
                     .corner_radius(CornerRadius::same(7)),
             );
+            paint_focus_ring_with_radius(ui, &save_btn, 7);
+            follow_focus_in_scroll(ui, &save_btn);
+            if let Some(z) = zone.as_deref_mut() {
+                z.register_with_rect(save_btn.id, save_btn.rect);
+            }
             if save_btn.clicked()
                 || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
@@ -1336,7 +1532,7 @@ fn draw_left_keep_layout(
 
     // 4. Undo the swap / Undo
     let undo_resp = one_pad_quiet_row(ui, width, "Undo the swap", None, false, true);
-    if let Some(z) = zone.as_deref_mut() {
+    if let Some(z) = zone {
         z.register_with_rect(undo_resp.id, undo_resp.rect);
     }
     if undo_resp.clicked() {
@@ -1542,7 +1738,7 @@ fn draw_left_stick_and_pak(
                 "Test rumble"
             };
             let test_resp = one_pad_quiet_row(ui, width, test_lbl, None, false, true);
-            if let Some(z) = zone.as_deref_mut() {
+            if let Some(z) = zone {
                 z.register_with_rect(test_resp.id, test_resp.rect);
             }
             if test_resp.clicked() {
@@ -1567,8 +1763,8 @@ fn draw_side_rail_layout_switcher(
     mut zone: Option<&mut FocusZone>,
     actions: &mut Vec<ControlsAction>,
 ) {
-    let mut ids: Vec<(String, String, String)> = visible_builtin_presets(profile, snapshot.active_preset_id)
-        .into_iter()
+    let mut ids: Vec<(String, String, String)> = visible_builtin_presets_for_profile(profile)
+        .iter()
         .map(|b| {
             (
                 b.id().to_owned(),
@@ -1584,62 +1780,105 @@ fn draw_side_rail_layout_switcher(
             custom.subtitle.to_owned(),
         ));
     }
-    let idx = ids
+    let active_idx = ids
         .iter()
-        .position(|(id, _, _)| id == snapshot.active_preset_id)
-        .unwrap_or(0);
-    let (_, title, subtitle) = ids
+        .position(|(id, _, _)| id == snapshot.active_preset_id);
+    let idx = active_idx.unwrap_or(0);
+    let (shown_id, title, subtitle) = ids
         .get(idx)
         .cloned()
-        .unwrap_or_else(|| ("modern".to_owned(), "Modern".to_owned(), "Right stick works the C buttons".to_owned()));
+        .unwrap_or_else(|| {
+            let fallback = profile.default_preset();
+            (
+                fallback.id().to_owned(),
+                fallback.one_pad_title().to_owned(),
+                fallback.one_pad_subtitle().to_owned(),
+            )
+        });
+    let stored_hidden = active_idx.is_none();
 
     egui::Frame::new()
-        .fill(IVORY)
+        .fill(if stored_hidden { CARD_BG } else { IVORY })
+        .stroke(if stored_hidden {
+            Stroke::new(1.0, HAIRLINE_STRONG)
+        } else {
+            Stroke::NONE
+        })
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
+            let title_col = if stored_hidden { TEXT } else { DARK_INK };
+            let sub_col = if stored_hidden { TEXT_MUTED } else { DARK_SUB_INK };
             ui.set_width((width - 28.0).max(180.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&title).font(ui_bold(17.0)).color(DARK_INK));
+                ui.label(RichText::new(&title).font(ui_bold(17.0)).color(title_col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let next_btn = ui.add(
-                        egui::Button::new(RichText::new(">").font(ui_bold(16.0)).color(DARK_INK))
+                    if ids.len() > 1 {
+                        let next_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(">").font(ui_bold(16.0)).color(title_col),
+                            )
                             .frame(false)
                             .min_size(Vec2::new(24.0, 24.0)),
-                    );
-                    let prev_btn = ui.add(
-                        egui::Button::new(RichText::new("<").font(ui_bold(16.0)).color(DARK_INK))
+                        );
+                        let prev_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("<").font(ui_bold(16.0)).color(title_col),
+                            )
                             .frame(false)
                             .min_size(Vec2::new(24.0, 24.0)),
-                    );
-                    follow_focus_in_scroll(ui, &prev_btn);
-                    follow_focus_in_scroll(ui, &next_btn);
-                    if let Some(z) = zone.as_deref_mut() {
-                        z.register_with_rect(prev_btn.id, prev_btn.rect);
-                        z.register_with_rect(next_btn.id, next_btn.rect);
+                        );
+                        paint_focus_ring_with_radius(ui, &prev_btn, 6);
+                        paint_focus_ring_with_radius(ui, &next_btn, 6);
+                        follow_focus_in_scroll(ui, &prev_btn);
+                        follow_focus_in_scroll(ui, &next_btn);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(prev_btn.id, prev_btn.rect);
+                            z.register_with_rect(next_btn.id, next_btn.rect);
+                        }
+                        if prev_btn.clicked() {
+                            let prev = (idx + ids.len() - 1) % ids.len();
+                            let (new_id, new_title, _) = &ids[prev];
+                            if new_id != snapshot.active_preset_id {
+                                state.draft_dirty = true;
+                                state.draft_summary = Some(format!("Switched to {new_title}."));
+                                actions.push(ControlsAction::SelectPreset(new_id.clone()));
+                            }
+                        }
+                        if next_btn.clicked() {
+                            let next = (idx + 1) % ids.len();
+                            let (new_id, new_title, _) = &ids[next];
+                            if new_id != snapshot.active_preset_id {
+                                state.draft_dirty = true;
+                                state.draft_summary = Some(format!("Switched to {new_title}."));
+                                actions.push(ControlsAction::SelectPreset(new_id.clone()));
+                            }
+                        }
                     }
-                    if prev_btn.clicked() && !ids.is_empty() {
-                        let prev = (idx + ids.len() - 1) % ids.len();
-                        let (new_id, new_title, _) = &ids[prev];
-                        state.draft_dirty = true;
-                        state.draft_summary = Some(format!("Switched to {new_title}."));
-                        actions.push(ControlsAction::SelectPreset(new_id.clone()));
-                    }
-                    if next_btn.clicked() && !ids.is_empty() {
-                        let next = (idx + 1) % ids.len();
-                        let (new_id, new_title, _) = &ids[next];
-                        state.draft_dirty = true;
-                        state.draft_summary = Some(format!("Switched to {new_title}."));
-                        actions.push(ControlsAction::SelectPreset(new_id.clone()));
+                    if stored_hidden {
+                        let apply_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("Apply").font(ui_semibold(12.0)).color(DARK_INK),
+                            )
+                            .fill(IVORY)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        );
+                        paint_focus_ring_with_radius(ui, &apply_btn, 6);
+                        follow_focus_in_scroll(ui, &apply_btn);
+                        if let Some(z) = zone {
+                            z.register_with_rect(apply_btn.id, apply_btn.rect);
+                        }
+                        if apply_btn.clicked() {
+                            state.draft_dirty = true;
+                            state.draft_summary = Some(format!("Switched to {title}."));
+                            actions.push(ControlsAction::SelectPreset(shown_id.clone()));
+                        }
                     }
                 });
             });
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(&subtitle)
-                    .font(ui_regular(12.5))
-                    .color(DARK_SUB_INK),
-            );
+            ui.label(RichText::new(&subtitle).font(ui_regular(12.5)).color(sub_col));
         });
 }
 
@@ -1912,18 +2151,6 @@ fn one_pad_quiet_row(
     resp
 }
 
-fn visible_builtin_presets(profile: ControllerProfile, active_id: &str) -> Vec<BuiltInPreset> {
-    let mut out = vec![
-        BuiltInPreset::Modern,
-        BuiltInPreset::ClassicWrestling,
-        BuiltInPreset::DualStickShooter,
-    ];
-    if profile == ControllerProfile::NsoN64 || active_id == BuiltInPreset::NsoN64.id() {
-        out.push(BuiltInPreset::NsoN64);
-    }
-    out
-}
-
 fn current_n64_for_physical(
     snapshot: &ControlsInspectorSnapshot<'_>,
     phys: PhysicalButton,
@@ -1973,7 +2200,7 @@ fn build_one_pad_spec<'a>(
             if let Some(preview_id) = state.preview_preset_id.as_deref() {
                 if preview_id != snapshot.active_preset_id {
                     if let Some(builtin) = BuiltInPreset::from_id(preview_id) {
-                        pad_buttons = builtin.preview_pad_buttons();
+                        pad_buttons = builtin.preview_pad_buttons_for_profile(profile);
                     }
                 }
             }
@@ -2087,7 +2314,13 @@ pub fn handle_back_step(
             state.screen = OnePadScreen::Main;
         }
         OnePadScreen::Main => {
-            if state.draft_dirty && snapshot.can_use_per_game {
+            if state.confirm_delete_preset_id.is_some() {
+                state.confirm_delete_preset_id = None;
+                state.confirm_delete_until_secs = None;
+                state.confirm_delete_wait_release = false;
+            } else if state.managing_preset_id.is_some() {
+                state.managing_preset_id = None;
+            } else if state.draft_dirty && snapshot.can_use_per_game {
                 state.screen = OnePadScreen::KeepLayout;
             } else {
                 state.reset_subscreen();
@@ -2717,5 +2950,676 @@ mod tests {
         });
         assert!(!has_pak_label, "Home Stick & vibration screen must hide per-game Pak row");
         out.textures_delta.clear();
+    }
+
+    fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn find_painted_text_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<Pos2> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().trim() == needle => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    fn nso_n64_snapshot<'a>(
+        custom: &'a [CustomPresetSummary<'a>],
+    ) -> ControlsInspectorSnapshot<'a> {
+        let map = BuiltInPreset::NsoN64.preview_pad_buttons_for_profile(ControllerProfile::NsoN64);
+        let bindings = std::array::from_fn(|i| BindingRowData {
+            button: N64Button::ALL[i],
+            key_label: None,
+            pad_button: map[i],
+            pad_fallback_label: None,
+        });
+        ControlsInspectorSnapshot {
+            selected_port: 1,
+            ports: [
+                PortControlsStatus {
+                    port: 1,
+                    connected: true,
+                    device_name: Some("N64 Controller"),
+                    detected_profile: ControllerProfile::NsoN64,
+                    effective_profile: ControllerProfile::NsoN64,
+                    profile_is_auto: true,
+                    rumble_ready: true,
+                    guest_motor_active: false,
+                    test_rumble_active: false,
+                },
+                PortControlsStatus {
+                    port: 2,
+                    ..Default::default()
+                },
+                PortControlsStatus {
+                    port: 3,
+                    ..Default::default()
+                },
+                PortControlsStatus {
+                    port: 4,
+                    ..Default::default()
+                },
+            ],
+            game_title: Some("Alpenglow GP"),
+            can_use_per_game: true,
+            has_game_override: false,
+            active_preset_id: BuiltInPreset::NsoN64.id(),
+            custom_presets: custom,
+            bindings,
+            deadzone: 0.15,
+            octagonal_gate: true,
+            ..ControlsInspectorSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn nso_n64_hides_dual_stick_presets_and_preserves_c_button_preview() {
+        let custom = [CustomPresetSummary {
+            id: "zr-capture",
+            name: "ZR Swap",
+            bind_count: 14,
+            subtitle: "Custom layout",
+        }];
+        let snap = nso_n64_snapshot(&custom);
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState::default();
+        let mut capture = None;
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state,
+                    &mut capture,
+                    Some(720.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        let texts = collect_painted_texts(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Original N64"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "ZR Swap"), "got {texts:?}");
+        for forbidden in ["Modern", "Classic", "Shooter"] {
+            assert!(
+                !texts.iter().any(|t| t == forbidden),
+                "NSO N64 must hide dual-stick preset {forbidden:?}; got {texts:?}"
+            );
+        }
+
+        // Dual-stick profiles show Modern/Classic/Shooter and hide Original N64.
+        for profile in [
+            ControllerProfile::Xbox,
+            ControllerProfile::PlayStation,
+            ControllerProfile::SwitchPro,
+            ControllerProfile::GenericGamepad,
+        ] {
+            let mut dual_snap = dualsense_snapshot(&[]);
+            dual_snap.ports[0].detected_profile = profile;
+            dual_snap.ports[0].effective_profile = profile;
+            let mut dual_state = ControlsInspectorState::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &dual_snap,
+                        &mut dual_state,
+                        &mut capture,
+                        Some(720.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            let texts = collect_painted_texts(&out.shapes);
+            for expected in ["Modern", "Classic", "Shooter"] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "{profile:?} must show {expected:?}; got {texts:?}"
+                );
+            }
+            assert!(
+                !texts.iter().any(|t| t == "Original N64" || t == "NSO N64"),
+                "{profile:?} must hide NSO N64 preset; got {texts:?}"
+            );
+        }
+
+        // Even if preview_preset_id holds a dual-stick preset on NsoN64, build_one_pad_spec
+        // never mangles North -> C-Left or blanks any C-button.
+        for preview_id in [
+            BuiltInPreset::Modern.id(),
+            BuiltInPreset::ClassicWrestling.id(),
+            BuiltInPreset::DualStickShooter.id(),
+            BuiltInPreset::NsoN64.id(),
+        ] {
+            let preview_state = ControlsInspectorState {
+                preview_preset_id: Some(preview_id.to_owned()),
+                ..Default::default()
+            };
+            let spec = build_one_pad_spec(ControllerProfile::NsoN64, &snap, &preview_state, false);
+            assert_eq!(spec.pad_buttons[N64Button::CUp.index()], Some(PhysicalButton::North));
+            assert_eq!(spec.pad_buttons[N64Button::CDown.index()], Some(PhysicalButton::East));
+            assert_eq!(
+                spec.pad_buttons[N64Button::CLeft.index()],
+                Some(PhysicalButton::LeftThumb)
+            );
+            assert_eq!(
+                spec.pad_buttons[N64Button::CRight.index()],
+                Some(PhysicalButton::RightThumb)
+            );
+        }
+    }
+
+    #[test]
+    fn custom_layouts_show_more_than_two_and_require_two_press_delete_confirmation() {
+        let custom = [
+            CustomPresetSummary {
+                id: "c1",
+                name: "Custom Alpha",
+                bind_count: 14,
+                subtitle: "Custom · 14 binds",
+            },
+            CustomPresetSummary {
+                id: "c2",
+                name: "Custom Beta",
+                bind_count: 14,
+                subtitle: "Custom · 14 binds",
+            },
+            CustomPresetSummary {
+                id: "c3",
+                name: "Custom Gamma",
+                bind_count: 14,
+                subtitle: "Custom · 14 binds",
+            },
+            CustomPresetSummary {
+                id: "c4",
+                name: "Custom Delta",
+                bind_count: 14,
+                subtitle: "Custom · 14 binds",
+            },
+        ];
+        let mut snap = dualsense_snapshot(&custom);
+        snap.active_preset_id = "c4";
+
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState {
+            managing_preset_id: Some("c4".to_owned()),
+            preset_name_buf: "Custom Delta".to_owned(),
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+
+        let mut run_frame = |time: f64,
+                             events: Vec<egui::Event>,
+                             state: &mut ControlsInspectorState,
+                             actions: &mut Vec<ControlsAction>| {
+            let mut z = FocusZone::new(FocusZoneId::CONTROLLERS);
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap,
+                        state,
+                        &mut capture,
+                        Some(860.0),
+                        Some(&mut z),
+                        actions,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (out.shapes, z)
+        };
+
+        let click_events = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Frame 1: all 4 custom layouts must be visible (no .take(2) truncation!),
+        // and TextEdit + Rename + Delete must all be registered in FocusZone.
+        let (shapes1, zone) = run_frame(1.0, Vec::new(), &mut state, &mut actions);
+        let texts1 = collect_painted_texts(&shapes1);
+        for name in ["Custom Alpha", "Custom Beta", "Custom Gamma", "Custom Delta"] {
+            assert!(
+                texts1.iter().any(|t| t == name),
+                "expected custom layout {name:?} to remain visible; got {texts1:?}"
+            );
+        }
+        assert!(texts1.iter().any(|t| t == "Rename"));
+        let del_pos = find_painted_text_center(&shapes1, "Delete").expect("Delete button");
+        let rename_pos = find_painted_text_center(&shapes1, "Rename").expect("Rename button");
+        let del_ctrl = zone
+            .enabled_controls()
+            .find(|c| zone.control_rect(c.id).is_some_and(|r| r.contains(del_pos)))
+            .expect("Delete button must be registered in FocusZone");
+        let rename_ctrl = zone
+            .enabled_controls()
+            .find(|c| zone.control_rect(c.id).is_some_and(|r| r.contains(rename_pos)))
+            .expect("Rename button must be registered in FocusZone");
+
+        // Focusing Rename or Delete renders an explicit FOCUS_RING stroke around it.
+        let has_focus_ring_near = |shapes: &[egui::epaint::ClippedShape], target: Rect| -> bool {
+            fn walk(shape: &egui::epaint::Shape, target: Rect) -> bool {
+                match shape {
+                    egui::epaint::Shape::Rect(r)
+                        if r.stroke.color == crate::couch::theme::FOCUS_RING
+                            && r.rect.contains_rect(target)
+                            && (r.rect.width() - target.width()).abs() < 12.0 =>
+                    {
+                        true
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, target)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, target))
+        };
+        for (label, ctrl_id) in [("Rename", rename_ctrl.id), ("Delete", del_ctrl.id)] {
+            ctx.memory_mut(|m| m.request_focus(ctrl_id));
+            let (f_shapes, f_zone) = run_frame(1.1, Vec::new(), &mut state, &mut actions);
+            let rect = f_zone.control_rect(ctrl_id).expect("focused rect");
+            assert!(
+                has_focus_ring_near(&f_shapes, rect),
+                "{label} button must paint a gamepad focus ring when focused"
+            );
+        }
+
+        // 1st click on Delete at t=1.5s: arms confirmation WITHOUT deleting!
+        let (shapes2, _) = run_frame(1.5, click_events(del_pos), &mut state, &mut actions);
+        assert!(
+            actions.is_empty(),
+            "1st click on Delete must only arm confirmation, not delete; got {actions:?}"
+        );
+        assert_eq!(state.confirm_delete_preset_id.as_deref(), Some("c4"));
+        let (shapes2b, _) = run_frame(2.0, Vec::new(), &mut state, &mut actions);
+        let texts2 = collect_painted_texts(&shapes2b);
+        assert!(
+            texts2.iter().any(|t| t == "Confirm Delete?"),
+            "armed delete button must show 'Confirm Delete?'; got {texts2:?} (prev: {:?})",
+            collect_painted_texts(&shapes2)
+        );
+
+        // Waiting > 5 seconds (t=7.0s) auto-disarms back to "Delete".
+        let (shapes_expired, _) = run_frame(7.0, Vec::new(), &mut state, &mut actions);
+        let texts_expired = collect_painted_texts(&shapes_expired);
+        assert!(
+            texts_expired.iter().any(|t| t == "Delete")
+                && !texts_expired.iter().any(|t| t == "Confirm Delete?"),
+            "delete confirmation must auto-disarm after 5s; got {texts_expired:?}"
+        );
+        assert!(state.confirm_delete_preset_id.is_none());
+
+        // Re-arm at t=7.5s, then 2nd click at t=8.5s (within 5s) emits DeleteCustomPreset!
+        let del_pos_rearm =
+            find_painted_text_center(&shapes_expired, "Delete").expect("re-arm Delete button");
+        let _ = run_frame(7.5, click_events(del_pos_rearm), &mut state, &mut actions);
+        assert!(actions.is_empty());
+        let (shapes_armed, _) = run_frame(8.0, Vec::new(), &mut state, &mut actions);
+        let confirm_pos =
+            find_painted_text_center(&shapes_armed, "Confirm Delete?").expect("Confirm Delete?");
+        let _ = run_frame(8.5, click_events(confirm_pos), &mut state, &mut actions);
+        assert_eq!(
+            actions,
+            vec![ControlsAction::DeleteCustomPreset {
+                id: "c4".to_owned(),
+            }]
+        );
+        assert!(state.managing_preset_id.is_none());
+        assert!(state.confirm_delete_preset_id.is_none());
+    }
+
+    #[test]
+    fn held_enter_repeat_cannot_confirm_delete_until_key_released_and_text_edit_registers_focus() {
+        let custom = [CustomPresetSummary {
+            id: "c1",
+            name: "My Custom Pad",
+            bind_count: 14,
+            subtitle: "Custom · 14 binds",
+        }];
+        let mut snap = dualsense_snapshot(&custom);
+        snap.active_preset_id = "c1";
+
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState {
+            managing_preset_id: Some("c1".to_owned()),
+            preset_name_buf: "My Custom Pad".to_owned(),
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+
+        let mut run_frame = |time: f64,
+                             events: Vec<egui::Event>,
+                             state: &mut ControlsInspectorState,
+                             actions: &mut Vec<ControlsAction>| {
+            let mut z = FocusZone::new(FocusZoneId::CONTROLLERS);
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap,
+                        state,
+                        &mut capture,
+                        Some(580.0),
+                        Some(&mut z),
+                        actions,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (out.shapes, z)
+        };
+
+        let (shapes1, zone1) = run_frame(1.0, Vec::new(), &mut state, &mut actions);
+        let del_pos = find_painted_text_center(&shapes1, "Delete").expect("Delete button");
+        let del_id = zone1
+            .enabled_controls()
+            .find(|c| zone1.control_rect(c.id).is_some_and(|r| r.contains(del_pos)))
+            .expect("Delete id")
+            .id;
+
+        // Verify TextEdit is registered with TextEdit kind (not generic interactive).
+        let text_edit_ctrl = zone1
+            .enabled_controls()
+            .find(|c| c.is_text_edit)
+            .expect("name field must register via register_text_edit_with_rect");
+        ctx.memory_mut(|m| m.request_focus(text_edit_ctrl.id));
+        let (te_shapes, te_zone) = run_frame(1.1, Vec::new(), &mut state, &mut actions);
+        let te_rect = te_zone.control_rect(text_edit_ctrl.id).expect("text edit rect");
+        let has_te_ring = te_shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                egui::epaint::Shape::Rect(r)
+                    if r.stroke.color == crate::couch::theme::FOCUS_RING
+                        && r.rect.contains_rect(te_rect)
+            )
+        });
+        assert!(has_te_ring, "name TextEdit must paint a focus ring when focused");
+
+        // Focus Delete and press Enter (initial press: repeat = false) -> arms confirmation.
+        ctx.memory_mut(|m| m.request_focus(del_id));
+        let _ = run_frame(1.2, Vec::new(), &mut state, &mut actions);
+        let key_enter = |pressed: bool, repeat: bool| {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let _ = run_frame(1.3, key_enter(true, false), &mut state, &mut actions);
+        assert!(actions.is_empty(), "1st Enter press must only arm delete");
+        assert_eq!(state.confirm_delete_preset_id.as_deref(), Some("c1"));
+        assert!(state.confirm_delete_wait_release);
+
+        // Held Enter repeats (OS repeat = true, key still held) MUST NOT confirm deletion!
+        for t in [1.6, 1.7, 1.8, 1.9] {
+            let _ = run_frame(t, key_enter(true, true), &mut state, &mut actions);
+            assert!(
+                actions.is_empty(),
+                "held Enter repeat at t={t} must never confirm deletion; got {actions:?}"
+            );
+        }
+
+        // Release Enter + 2nd deliberate Enter press batched in the SAME frame
+        // must clear the release latch in order and confirm deletion!
+        let batched_release_and_press = vec![
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = run_frame(2.0, batched_release_and_press, &mut state, &mut actions);
+        assert_eq!(
+            actions,
+            vec![ControlsAction::DeleteCustomPreset {
+                id: "c1".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn nso_n64_with_hidden_stored_preset_can_apply_original_n64_in_main_and_side_rail() {
+        let mut snap = nso_n64_snapshot(&[]);
+        // Simulate an NSO N64 pad connected while global config still stores "modern".
+        snap.active_preset_id = BuiltInPreset::Modern.id();
+
+        let click_events = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // 1. Full-screen Main: shows Original N64 (hiding Modern/Classic/Shooter) and clicking it selects nso-n64.
+        let ctx_main = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx_main);
+        let mut state_main = ControlsInspectorState::default();
+        let mut capture = None;
+        let mut actions = Vec::new();
+        let raw_main = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+            ..Default::default()
+        };
+        let mut out1 = ctx_main.run_ui(raw_main.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state_main,
+                    &mut capture,
+                    Some(720.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        out1.textures_delta.clear();
+        let orig_pos =
+            find_painted_text_center(&out1.shapes, "Original N64").expect("Original N64 card");
+        let mut out2 = ctx_main.run_ui(
+            egui::RawInput {
+                events: click_events(orig_pos),
+                ..raw_main
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap,
+                        &mut state_main,
+                        &mut capture,
+                        Some(720.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(
+            actions.contains(&ControlsAction::SelectPreset(BuiltInPreset::NsoN64.id().to_owned())),
+            "Full-screen Original N64 click must emit SelectPreset(nso-n64); got {actions:?}"
+        );
+
+        // 2. Side Rail: shows Original N64 + Apply button even with 0 custom layouts, and clicking Apply selects nso-n64.
+        let ctx_rail = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx_rail);
+        let mut state_rail = ControlsInspectorState::default();
+        let mut rail_actions = Vec::new();
+        let raw_rail = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380.0, 760.0))),
+            ..Default::default()
+        };
+        let mut rail1 = ctx_rail.run_ui(raw_rail.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::DesktopOverlay,
+                    &snap,
+                    &mut state_rail,
+                    &mut capture,
+                    Some(720.0),
+                    None,
+                    &mut rail_actions,
+                );
+            });
+        });
+        rail1.textures_delta.clear();
+        let rail_texts = collect_painted_texts(&rail1.shapes);
+        assert!(rail_texts.iter().any(|t| t == "Original N64"));
+        assert!(!rail_texts.iter().any(|t| t == "Modern"));
+        let apply_pos = find_painted_text_center(&rail1.shapes, "Apply")
+            .expect("Side Rail must show Apply when stored preset is hidden");
+        let mut rail2 = ctx_rail.run_ui(
+            egui::RawInput {
+                events: click_events(apply_pos),
+                ..raw_rail
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::DesktopOverlay,
+                        &snap,
+                        &mut state_rail,
+                        &mut capture,
+                        Some(720.0),
+                        None,
+                        &mut rail_actions,
+                    );
+                });
+            },
+        );
+        rail2.textures_delta.clear();
+        assert!(
+            rail_actions
+                .contains(&ControlsAction::SelectPreset(BuiltInPreset::NsoN64.id().to_owned())),
+            "Side Rail Apply click must emit SelectPreset(nso-n64); got {rail_actions:?}"
+        );
+    }
+
+    #[test]
+    fn handle_back_step_disarms_delete_before_closing_management_bar_and_screen() {
+        let snap = dualsense_snapshot(&[]);
+        let mut state = ControlsInspectorState {
+            managing_preset_id: Some("c1".to_owned()),
+            confirm_delete_preset_id: Some("c1".to_owned()),
+            confirm_delete_until_secs: Some(99.0),
+            confirm_delete_wait_release: true,
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+
+        // 1st Back disarms delete confirmation without closing management bar.
+        handle_back_step(&snap, &mut state, &mut capture, &mut actions);
+        assert!(state.confirm_delete_preset_id.is_none());
+        assert!(state.confirm_delete_until_secs.is_none());
+        assert!(!state.confirm_delete_wait_release);
+        assert_eq!(state.managing_preset_id.as_deref(), Some("c1"));
+        assert!(actions.is_empty());
+
+        // 2nd Back closes management bar without leaving Controls.
+        handle_back_step(&snap, &mut state, &mut capture, &mut actions);
+        assert!(state.managing_preset_id.is_none());
+        assert!(actions.is_empty());
+
+        // 3rd Back closes Controls.
+        handle_back_step(&snap, &mut state, &mut capture, &mut actions);
+        assert_eq!(actions, vec![ControlsAction::Close]);
     }
 }

@@ -140,12 +140,10 @@ pub fn draw_one_pad(
 
 /// Which N64 button is currently assigned to physical control `phys`?
 fn n64_for_physical(spec: &OnePadVisualSpec<'_>, phys: PhysicalButton) -> Option<N64Button> {
-    for idx in 0..14 {
-        if spec.pad_buttons[idx] == Some(phys) {
-            return Some(N64Button::ALL[idx]);
-        }
-    }
-    None
+    spec.pad_buttons
+        .iter()
+        .enumerate()
+        .find_map(|(idx, &mapped)| (mapped == Some(phys)).then_some(N64Button::ALL[idx]))
 }
 
 /// True when any of the 4 N64 C-buttons are driven by the right stick (unbound
@@ -419,6 +417,112 @@ fn draw_round_control(
     }
 }
 
+/// Geometry and live/highlight state for one directional arm of a D-pad cross.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DpadArmLayout {
+    pub button: PhysicalButton,
+    pub rect: Rect,
+    pub corner_radius: CornerRadius,
+    pub arrow_center: Pos2,
+    pub arrow_dir: (f32, f32),
+    pub live: bool,
+    pub highlighted: bool,
+}
+
+/// Compute the 4 pairwise-disjoint directional arm rectangles and independent
+/// live/highlight flags for a D-pad cross centered at `center`.
+pub(crate) fn compute_dpad_arms(
+    center: Pos2,
+    arm_half: f32,
+    live_physical_buttons: u32,
+    highlighted_physicals: u32,
+) -> [DpadArmLayout; 4] {
+    let thick = arm_half * 0.66;
+    let half_thick = thick * 0.5;
+    let cr = (thick * 0.22).round().max(2.0) as u8;
+    let arrow_dist = (half_thick + arm_half) * 0.5;
+
+    let arm = |button: PhysicalButton,
+               rect: Rect,
+               corner_radius: CornerRadius,
+               arrow_center: Pos2,
+               arrow_dir: (f32, f32)| {
+        let bit = button.bit();
+        DpadArmLayout {
+            button,
+            rect,
+            corner_radius,
+            arrow_center,
+            arrow_dir,
+            live: (live_physical_buttons & bit) != 0,
+            highlighted: (highlighted_physicals & bit) != 0,
+        }
+    };
+
+    [
+        arm(
+            PhysicalButton::DPadUp,
+            Rect::from_min_max(
+                Pos2::new(center.x - half_thick, center.y - arm_half),
+                Pos2::new(center.x + half_thick, center.y - half_thick),
+            ),
+            CornerRadius {
+                nw: cr,
+                ne: cr,
+                sw: 0,
+                se: 0,
+            },
+            Pos2::new(center.x, center.y - arrow_dist),
+            (0.0, -1.0),
+        ),
+        arm(
+            PhysicalButton::DPadDown,
+            Rect::from_min_max(
+                Pos2::new(center.x - half_thick, center.y + half_thick),
+                Pos2::new(center.x + half_thick, center.y + arm_half),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: cr,
+                se: cr,
+            },
+            Pos2::new(center.x, center.y + arrow_dist),
+            (0.0, 1.0),
+        ),
+        arm(
+            PhysicalButton::DPadLeft,
+            Rect::from_min_max(
+                Pos2::new(center.x - arm_half, center.y - half_thick),
+                Pos2::new(center.x - half_thick, center.y + half_thick),
+            ),
+            CornerRadius {
+                nw: cr,
+                ne: 0,
+                sw: cr,
+                se: 0,
+            },
+            Pos2::new(center.x - arrow_dist, center.y),
+            (-1.0, 0.0),
+        ),
+        arm(
+            PhysicalButton::DPadRight,
+            Rect::from_min_max(
+                Pos2::new(center.x + half_thick, center.y - half_thick),
+                Pos2::new(center.x + arm_half, center.y + half_thick),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: cr,
+                sw: 0,
+                se: cr,
+            },
+            Pos2::new(center.x + arrow_dist, center.y),
+            (1.0, 0.0),
+        ),
+    ]
+}
+
 fn draw_dpad_cross(
     ui: &mut Ui,
     painter: &egui::Painter,
@@ -428,23 +532,20 @@ fn draw_dpad_cross(
     out: &mut OnePadInteraction,
 ) {
     let thick = arm_half * 0.66;
-    let dpad_live = (spec.live_physical_buttons
-        & (PhysicalButton::DPadUp.bit()
-            | PhysicalButton::DPadDown.bit()
-            | PhysicalButton::DPadLeft.bit()
-            | PhysicalButton::DPadRight.bit()))
-        != 0;
-    let dpad_hl = (spec.highlighted_physicals
-        & (PhysicalButton::DPadUp.bit()
-            | PhysicalButton::DPadDown.bit()
-            | PhysicalButton::DPadLeft.bit()
-            | PhysicalButton::DPadRight.bit()))
-        != 0;
-    let dimmed = spec.dim_unhighlighted && !dpad_hl && !dpad_live;
-    let col = if dimmed {
+    let arms = compute_dpad_arms(
+        center,
+        arm_half,
+        spec.live_physical_buttons,
+        spec.highlighted_physicals,
+    );
+    let any_live = arms.iter().any(|arm| arm.live);
+
+    // Paint the neutral base cross first; step it back slightly while any arm is
+    // actively pressed so lit arm(s) pop unmistakably (including diagonals).
+    let base_col = if spec.dim_unhighlighted {
         dim_color(N64_SILVER, 0.30)
-    } else if dpad_live {
-        IVORY
+    } else if any_live {
+        dim_color(N64_SILVER, 0.68)
     } else {
         N64_SILVER
     };
@@ -452,40 +553,75 @@ fn draw_dpad_cross(
     let v_rect = Rect::from_center_size(center, Vec2::new(thick, arm_half * 2.0));
     let h_rect = Rect::from_center_size(center, Vec2::new(arm_half * 2.0, thick));
     let cr = CornerRadius::same((thick * 0.22).round().max(2.0) as u8);
-    painter.rect_filled(v_rect, cr, col);
-    painter.rect_filled(h_rect, cr, col);
+    painter.rect_filled(v_rect, cr, base_col);
+    painter.rect_filled(h_rect, cr, base_col);
 
-    if spec.interactive_pick {
-        let arms = [
-            (
-                PhysicalButton::DPadUp,
-                Pos2::new(center.x, center.y - arm_half * 0.65),
-            ),
-            (
-                PhysicalButton::DPadDown,
-                Pos2::new(center.x, center.y + arm_half * 0.65),
-            ),
-            (
-                PhysicalButton::DPadLeft,
-                Pos2::new(center.x - arm_half * 0.65, center.y),
-            ),
-            (
-                PhysicalButton::DPadRight,
-                Pos2::new(center.x + arm_half * 0.65, center.y),
-            ),
-        ];
-        for (phys, pos) in arms {
-            let hit = Rect::from_center_size(pos, Vec2::splat(thick * 1.15));
-            let resp = ui.interact(hit, ui.id().with(("onepad-dpad", phys)), Sense::click());
-            if resp.hovered() || (spec.highlighted_physicals & phys.bit()) != 0 {
-                painter.circle_stroke(
-                    pos,
-                    thick * 0.42,
-                    Stroke::new(2.0, IVORY),
+    // Subtle center pivot dimple separates the four directional arms visually.
+    let hub_col = if spec.dim_unhighlighted {
+        dim_color(PAD_WELL, 0.45)
+    } else {
+        dim_color(base_col, 0.72)
+    };
+    painter.circle_filled(center, (thick * 0.22).max(2.0), hub_col);
+
+    let arrow_radius = (thick * 0.24).clamp(2.4, 7.5);
+    let idle_arrow_col = Color32::from_rgba_unmultiplied(DARK_INK.r(), DARK_INK.g(), DARK_INK.b(), 65);
+    let ring_width = if spec.compact { 1.4 } else { 2.2 };
+
+    for arm in arms {
+        let mut hovered = false;
+        if spec.interactive_pick {
+            let resp = ui.interact(
+                arm.rect,
+                ui.id().with(("onepad-dpad", arm.button)),
+                Sense::click(),
+            );
+            hovered = resp.hovered();
+            if resp.clicked() {
+                out.clicked_physical = Some(arm.button);
+            }
+        }
+
+        // Keep arm highlight strokes strictly inside each disjoint arm rect at
+        // both full and compact sizes so lit strokes never cross into unpressed arms.
+        let stroke_rect = arm.rect;
+        let stroke_kind = egui::StrokeKind::Inside;
+
+        if arm.live {
+            painter.rect_filled(arm.rect, arm.corner_radius, IVORY);
+            painter.rect_stroke(
+                stroke_rect,
+                arm.corner_radius,
+                Stroke::new(ring_width, IVORY),
+                stroke_kind,
+            );
+            paint_arrow_triangle(painter, arm.arrow_center, arrow_radius, arm.arrow_dir, DARK_INK);
+        } else if arm.highlighted {
+            painter.rect_filled(arm.rect, arm.corner_radius, N64_SILVER);
+            painter.rect_stroke(
+                stroke_rect,
+                arm.corner_radius,
+                Stroke::new(ring_width, IVORY),
+                stroke_kind,
+            );
+            paint_arrow_triangle(painter, arm.arrow_center, arrow_radius, arm.arrow_dir, DARK_INK);
+        } else {
+            if hovered {
+                painter.rect_stroke(
+                    stroke_rect,
+                    arm.corner_radius,
+                    Stroke::new(ring_width, TEXT_MUTED),
+                    stroke_kind,
                 );
             }
-            if resp.clicked() {
-                out.clicked_physical = Some(phys);
+            if !spec.compact && !spec.dim_unhighlighted {
+                paint_arrow_triangle(
+                    painter,
+                    arm.arrow_center,
+                    arrow_radius * 0.85,
+                    arm.arrow_dir,
+                    idle_arrow_col,
+                );
             }
         }
     }
@@ -1047,15 +1183,16 @@ pub fn paint_large_octagonal_gate(
     // Outer N64 octagonal gate (or circle when circular mode is selected).
     if octagonal_gate {
         let diag = radius * 0.85 * std::f32::consts::SQRT_2;
+        let offset = diag * std::f32::consts::FRAC_1_SQRT_2;
         let pts = vec![
             Pos2::new(center.x + radius, center.y),
-            Pos2::new(center.x + diag * 0.7071, center.y - diag * 0.7071),
+            Pos2::new(center.x + offset, center.y - offset),
             Pos2::new(center.x, center.y - radius),
-            Pos2::new(center.x - diag * 0.7071, center.y - diag * 0.7071),
+            Pos2::new(center.x - offset, center.y - offset),
             Pos2::new(center.x - radius, center.y),
-            Pos2::new(center.x - diag * 0.7071, center.y + diag * 0.7071),
+            Pos2::new(center.x - offset, center.y + offset),
             Pos2::new(center.x, center.y + radius),
-            Pos2::new(center.x + diag * 0.7071, center.y + diag * 0.7071),
+            Pos2::new(center.x + offset, center.y + offset),
         ];
         painter.add(Shape::convex_polygon(
             pts,
@@ -1299,4 +1436,344 @@ fn triangulate_simple_polygon(pts: &[Pos2], color: Color32) -> Mesh {
         mesh.indices.push(idx[2] as u32);
     }
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controls::model::BuiltInPreset;
+
+    #[test]
+    fn compute_dpad_arms_are_disjoint_and_track_cardinals_and_diagonals() {
+        let center = Pos2::new(100.0, 100.0);
+        let arm_half = 36.0;
+        let idle = compute_dpad_arms(center, arm_half, 0, 0);
+
+        // Every arm has positive area and is pairwise disjoint (no overlap).
+        for i in 0..4 {
+            assert!(idle[i].rect.width() > 0.0 && idle[i].rect.height() > 0.0);
+            assert!(!idle[i].live && !idle[i].highlighted);
+            for j in (i + 1)..4 {
+                let inter = idle[i].rect.intersect(idle[j].rect);
+                assert!(
+                    !inter.is_positive(),
+                    "D-pad arms {:?} and {:?} overlapped: {:?}",
+                    idle[i].button,
+                    idle[j].button,
+                    inter
+                );
+            }
+        }
+
+        // Single cardinal directions: exactly 1 arm lit, 3 arms unlit.
+        for dir in [
+            PhysicalButton::DPadUp,
+            PhysicalButton::DPadDown,
+            PhysicalButton::DPadLeft,
+            PhysicalButton::DPadRight,
+        ] {
+            let arms = compute_dpad_arms(center, arm_half, dir.bit(), 0);
+            for arm in arms {
+                assert_eq!(
+                    arm.live,
+                    arm.button == dir,
+                    "pressing {dir:?} must light only {dir:?}, got {:?}",
+                    arm
+                );
+            }
+        }
+
+        // Diagonals: exactly 2 pressed arms lit, 2 unpressed arms unlit.
+        for (a, b) in [
+            (PhysicalButton::DPadUp, PhysicalButton::DPadRight),
+            (PhysicalButton::DPadUp, PhysicalButton::DPadLeft),
+            (PhysicalButton::DPadDown, PhysicalButton::DPadRight),
+            (PhysicalButton::DPadDown, PhysicalButton::DPadLeft),
+        ] {
+            let arms = compute_dpad_arms(center, arm_half, a.bit() | b.bit(), 0);
+            for arm in arms {
+                assert_eq!(
+                    arm.live,
+                    arm.button == a || arm.button == b,
+                    "diagonal {a:?}+{b:?} lit unexpected arm {:?}",
+                    arm
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_one_pad_dpad_highlights_each_pressed_arm_and_diagonal_independently() {
+        fn collect_ivory_rects(shapes: &[egui::epaint::ClippedShape]) -> (Vec<Rect>, Vec<Rect>) {
+            fn walk(
+                shape: &egui::epaint::Shape,
+                fills: &mut Vec<Rect>,
+                strokes: &mut Vec<Rect>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Rect(r) => {
+                        if r.fill == IVORY {
+                            fills.push(r.rect);
+                        }
+                        if r.stroke.color == IVORY {
+                            strokes.push(r.rect);
+                        }
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, fills, strokes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut fills = Vec::new();
+            let mut strokes = Vec::new();
+            for clipped in shapes {
+                walk(&clipped.shape, &mut fills, &mut strokes);
+            }
+            (fills, strokes)
+        }
+
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let pad_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 420.0));
+
+        // Compute the exact D-pad center and arm rects used by draw_nso_n64 for `pad_rect`.
+        let top_h = (pad_rect.height() * 0.22).clamp(62.0, 96.0);
+        let body_area = Rect::from_min_max(
+            Pos2::new(pad_rect.min.x, pad_rect.min.y + top_h + 8.0),
+            pad_rect.max,
+        );
+        let aspect = 1.38;
+        let mut bw = body_area.width();
+        let mut bh = bw / aspect;
+        if bh > body_area.height() {
+            bh = body_area.height();
+            bw = bh * aspect;
+        }
+        let body_rect = Rect::from_center_size(body_area.center(), Vec2::new(bw, bh));
+        let dpad_center = Pos2::new(
+            body_rect.left() + 0.20 * body_rect.width(),
+            body_rect.top() + 0.34 * body_rect.height(),
+        );
+        let dpad_arm = (body_rect.width() * 0.072).clamp(12.0, 40.0);
+        let expected_arms = compute_dpad_arms(dpad_center, dpad_arm, 0, 0);
+
+        let render_live = |live_bits: u32| {
+            let spec = OnePadVisualSpec {
+                profile: ControllerProfile::NsoN64,
+                pad_buttons: BuiltInPreset::NsoN64
+                    .preview_pad_buttons_for_profile(ControllerProfile::NsoN64),
+                key_labels: [None; 14],
+                stick_key_labels: [None; 4],
+                raw_stick: (0.0, 0.0),
+                raw_right_stick: (0.0, 0.0),
+                live_physical_buttons: live_bits,
+                highlighted_physicals: 0,
+                dim_unhighlighted: false,
+                interactive_pick: false,
+                compact: false,
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(pad_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = draw_one_pad(ui, pad_rect, &spec);
+                    });
+            });
+            out.textures_delta.clear();
+            collect_ivory_rects(&out.shapes)
+        };
+
+        // Idle: zero IVORY arm fills or strokes in the D-pad region.
+        let dpad_bounds = Rect::from_center_size(dpad_center, Vec2::splat(dpad_arm * 2.2));
+        let (idle_fills, idle_strokes) = render_live(0);
+        let idle_ivory: Vec<_> = idle_fills
+            .into_iter()
+            .chain(idle_strokes)
+            .filter(|r| dpad_bounds.intersects(*r))
+            .collect();
+        assert!(
+            idle_ivory.is_empty(),
+            "idle D-pad must not paint IVORY fills or strokes, got {idle_ivory:?}"
+        );
+
+        // Each cardinal direction lights ONLY its arm rect (fills AND strokes never
+        // intrude into unpressed arms).
+        for (idx, expected) in expected_arms.iter().enumerate() {
+            let (fills, strokes) = render_live(expected.button.bit());
+            let lit_fills: Vec<_> = fills
+                .into_iter()
+                .filter(|r| dpad_bounds.intersects(*r))
+                .collect();
+            let lit_strokes: Vec<_> = strokes
+                .into_iter()
+                .filter(|r| dpad_bounds.intersects(*r))
+                .collect();
+            assert_eq!(
+                lit_fills.len(),
+                1,
+                "pressing {:?} must paint exactly 1 IVORY arm fill, got {lit_fills:?}",
+                expected.button
+            );
+            assert_eq!(
+                lit_strokes.len(),
+                1,
+                "pressing {:?} must paint exactly 1 IVORY arm stroke, got {lit_strokes:?}",
+                expected.button
+            );
+            assert!(
+                (lit_fills[0].center() - expected.rect.center()).length() < 1.0,
+                "lit rect {:?} did not match {:?} arm {:?}",
+                lit_fills[0],
+                expected.button,
+                expected.rect
+            );
+            for (other_idx, other) in expected_arms.iter().enumerate() {
+                if other_idx != idx {
+                    assert!(
+                        !lit_fills[0].intersect(other.rect).is_positive(),
+                        "pressing {:?} fill overlapped unpressed arm {:?}",
+                        expected.button,
+                        other.button
+                    );
+                    assert!(
+                        !lit_strokes[0].intersect(other.rect).is_positive(),
+                        "pressing {:?} stroke ({:?}) overlapped unpressed arm {:?} ({:?})",
+                        expected.button,
+                        lit_strokes[0],
+                        other.button,
+                        other.rect
+                    );
+                }
+            }
+        }
+
+        // Diagonal (Up + Right): lights BOTH Up and Right arms (fills & strokes) and
+        // NEVER overlaps Down or Left.
+        let diag_bits = PhysicalButton::DPadUp.bit() | PhysicalButton::DPadRight.bit();
+        let (diag_fills, diag_strokes) = render_live(diag_bits);
+        let diag_lit: Vec<_> = diag_fills
+            .into_iter()
+            .filter(|r| dpad_bounds.intersects(*r))
+            .collect();
+        let diag_stroke_rects: Vec<_> = diag_strokes
+            .into_iter()
+            .filter(|r| dpad_bounds.intersects(*r))
+            .collect();
+        assert_eq!(
+            diag_lit.len(),
+            2,
+            "diagonal Up+Right must paint exactly 2 IVORY arm fills, got {diag_lit:?}"
+        );
+        assert_eq!(
+            diag_stroke_rects.len(),
+            2,
+            "diagonal Up+Right must paint exactly 2 IVORY arm strokes, got {diag_stroke_rects:?}"
+        );
+        assert!(diag_lit
+            .iter()
+            .any(|r| r.contains(expected_arms[0].arrow_center))); // Up
+        assert!(diag_lit
+            .iter()
+            .any(|r| r.contains(expected_arms[3].arrow_center))); // Right
+        for r in diag_lit.iter().chain(diag_stroke_rects.iter()) {
+            assert!(
+                !r.intersect(expected_arms[1].rect).is_positive(),
+                "Up+Right rect {r:?} overlapped unpressed Down arm"
+            );
+            assert!(
+                !r.intersect(expected_arms[2].rect).is_positive(),
+                "Up+Right rect {r:?} overlapped unpressed Left arm"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_dpad_arms_keep_strokes_disjoint_and_highlight_independently() {
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let pad_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 140.0));
+        let top_h = (pad_rect.height() * 0.24).clamp(32.0, 48.0);
+        let body_area = Rect::from_min_max(
+            Pos2::new(pad_rect.min.x, pad_rect.min.y + top_h + 4.0),
+            pad_rect.max,
+        );
+        let aspect = 1.38;
+        let mut bw = body_area.width();
+        let mut bh = bw / aspect;
+        if bh > body_area.height() {
+            bh = body_area.height();
+            bw = bh * aspect;
+        }
+        let body_rect = Rect::from_center_size(body_area.center(), Vec2::new(bw, bh));
+        let dpad_center = Pos2::new(
+            body_rect.left() + 0.20 * body_rect.width(),
+            body_rect.top() + 0.34 * body_rect.height(),
+        );
+        let dpad_arm = (body_rect.width() * 0.072).clamp(12.0, 40.0);
+        let expected_arms = compute_dpad_arms(dpad_center, dpad_arm, 0, 0);
+        let dpad_bounds = Rect::from_center_size(dpad_center, Vec2::splat(dpad_arm * 2.2));
+
+        let spec = OnePadVisualSpec {
+            profile: ControllerProfile::NsoN64,
+            pad_buttons: BuiltInPreset::NsoN64
+                .preview_pad_buttons_for_profile(ControllerProfile::NsoN64),
+            key_labels: [None; 14],
+            stick_key_labels: [None; 4],
+            raw_stick: (0.0, 0.0),
+            raw_right_stick: (0.0, 0.0),
+            live_physical_buttons: PhysicalButton::DPadLeft.bit() | PhysicalButton::DPadDown.bit(),
+            highlighted_physicals: 0,
+            dim_unhighlighted: false,
+            interactive_pick: true,
+            compact: true,
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(pad_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = draw_one_pad(ui, pad_rect, &spec);
+                });
+        });
+        out.textures_delta.clear();
+
+        let mut ivory_rects = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                if (r.fill == IVORY || r.stroke.color == IVORY) && dpad_bounds.intersects(r.rect) {
+                    ivory_rects.push(r.rect);
+                }
+            }
+        }
+        assert!(
+            ivory_rects.len() >= 2,
+            "compact diagonal Left+Down must paint lit arm fill/stroke rects"
+        );
+        // Every painted IVORY rect in compact D-pad stays strictly inside either the
+        // Left or Down arm rect and never intrudes into Up or Right.
+        let down_rect = expected_arms[1].rect;
+        let left_rect = expected_arms[2].rect;
+        let up_rect = expected_arms[0].rect;
+        let right_rect = expected_arms[3].rect;
+        for r in &ivory_rects {
+            assert!(
+                !r.intersect(up_rect).is_positive() && !r.intersect(right_rect).is_positive(),
+                "compact lit arm rect {r:?} overlapped unpressed Up ({up_rect:?}) or Right ({right_rect:?})"
+            );
+            assert!(
+                r.intersect(down_rect).is_positive() || r.intersect(left_rect).is_positive(),
+                "compact lit rect {r:?} did not match Down or Left arm"
+            );
+        }
+    }
 }
