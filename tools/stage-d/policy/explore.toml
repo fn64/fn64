@@ -53,3 +53,4 @@ submenu_escape_window_fields = 360
 submenu_escape_max_hashes = 16
 submenu_escape_cooldown_fields = 300
 early_probe_start_s = [100.0, 140.0]
+early_probe_start_window_s = 20.0

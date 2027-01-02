@@ -144,8 +144,15 @@ class Verdicts(unittest.TestCase):
     def test_attract_late_window_ignores_input(self):
         driven, control, _ = self.full_play()
         p = CRIT["probe_at_s"] * FPS
+        p2 = CRIT["probe_fallback_at_s"] * FPS
         probe = run(animated(p + CRIT["probe_len_s"] * FPS), holds=driven["trace"]["holds"], mute=p)
-        v = stage_d.verdict(driven, control, probe, CRIT)
+        # Active animated primary with zero divergence requires fallback before judging late_input_ignored.
+        v_missing = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertEqual(v_missing["blocker"], "probe_missing")
+        self.assertTrue(v_missing["probe_fallback_required"])
+        # When the fallback window also ignores input, the final blocker is late_input_ignored.
+        fallback = run(animated(p2 + CRIT["probe_len_s"] * FPS), holds=driven["trace"]["holds"], mute=p2)
+        v = stage_d.verdict(driven, control, probe, CRIT, probe_fallback=fallback)
         self.assertEqual(v["blocker"], "late_input_ignored")
 
     def test_muted_holds_are_not_delivered(self):
@@ -361,7 +368,15 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(v_after["d2"], v_after)
         self.assertEqual(v_after["probe_detail"]["verdict"], "no_divergence")
         self.assertEqual(v_after["probe_detail"]["compared_to"], probe_end)
-        self.assertEqual(v_after["blocker"], "late_input_ignored")
+        self.assertEqual(v_after["blocker"], "probe_missing")
+        p2 = CRIT["probe_fallback_at_s"] * FPS
+        p2_end = (CRIT["probe_fallback_at_s"] + CRIT["probe_len_s"]) * FPS
+        fb_after = run(animated(p2_end), holds=driven["trace"]["holds"], mute=p2)
+        v_after_fb = stage_d.verdict(driven, control, probe_after, CRIT, probe_fallback=fb_after)
+        self.assertFalse(v_after_fb["d2"], v_after_fb)
+        self.assertEqual(v_after_fb["primary_probe_detail"]["verdict"], "no_divergence")
+        self.assertEqual(v_after_fb["primary_probe_detail"]["compared_to"], probe_end)
+        self.assertEqual(v_after_fb["blocker"], "late_input_ignored")
 
     def test_negative_control_polling_stopped_stall_still_fails(self):
         driven, control, _ = self.full_play()
@@ -562,15 +577,24 @@ class Verdicts(unittest.TestCase):
 
         # 1. Positive: legitimate SFX-only gameplay (ai=1.0 >= 0.95, full_aud >= 0.45, late_aud=0.30 >= 0.25).
         driven, control, probe = self.full_play()
-        # Audible for 70 early seconds + 18 late seconds -> full = 88/179 (~0.49), late = 18/60 (0.30).
-        audible = set(range(1, 71)) | set(range(lo_s, lo_s + 18))
-        driven["trace"]["audio_nonzero"] = cumulative(audible)
+        # Exact boundary including second 0: 66 early seconds (0..65) + 15 late seconds (120..134)
+        # -> full = 81/180 = 0.450 exactly, late = 15/60 = 0.250 exactly, ai = 1.0.
+        audible_edge = set(range(0, 66)) | set(range(lo_s, lo_s + 15))
+        driven["trace"]["audio_nonzero"] = cumulative(audible_edge)
         driven["trace"]["ai_buffers"] = cumulative(set(range(total_secs)), step=1)
-        v_sfx = stage_d.verdict(driven, control, probe, CRIT)
-        self.assertTrue(v_sfx["d2"], v_sfx)
-        self.assertAlmostEqual(v_sfx["late"]["audio_fraction"], 0.3, places=3)
-        self.assertGreaterEqual(v_sfx["late"]["full_audio_fraction"], 0.45)
-        self.assertGreaterEqual(v_sfx["late"]["ai_fraction"], 0.95)
+        v_sfx_edge = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v_sfx_edge["d2"], v_sfx_edge)
+        self.assertAlmostEqual(v_sfx_edge["late"]["audio_fraction"], 0.25, places=3)
+        self.assertAlmostEqual(v_sfx_edge["late"]["full_audio_fraction"], 0.45, places=3)
+        self.assertGreaterEqual(v_sfx_edge["late"]["ai_fraction"], 0.95)
+
+        # One second below full_audio_fraction threshold (80/180 = 0.444 < 0.45) -> FAILS audio_silent.
+        driven_under, control_u, probe_u = self.full_play()
+        driven_under["trace"]["audio_nonzero"] = cumulative(set(range(0, 65)) | set(range(lo_s, lo_s + 15)))
+        driven_under["trace"]["ai_buffers"] = cumulative(set(range(total_secs)), step=1)
+        v_sfx_under = stage_d.verdict(driven_under, control_u, probe_u, CRIT)
+        self.assertFalse(v_sfx_under["d2"])
+        self.assertEqual(v_sfx_under["blocker"], "audio_silent")
 
         # 2. Negative control: completely dead audio (ai = 0.0, aud = 0.0) -> STILL fails audio_silent.
         driven, control, probe = self.full_play()
@@ -642,6 +666,7 @@ class Verdicts(unittest.TestCase):
             }[role]
 
         replayed = stage_d.replay(CRIT, fake_role)
+        self.assertEqual(len(replayed), 4)
         self.assertEqual(
             asked,
             [
@@ -654,11 +679,43 @@ class Verdicts(unittest.TestCase):
         v_replayed = stage_d.verdict(*replayed, CRIT)
         self.assertTrue(v_replayed["d2"], v_replayed)
         self.assertEqual(v_replayed["probe_window"], "fallback")
+        self.assertEqual(v_replayed["primary_probe_detail"]["verdict"], "no_divergence")
 
         v_explicit = stage_d.verdict(driven, control, primary_no_div, CRIT, probe_fallback=fallback_responds)
         self.assertTrue(v_explicit["d2"], v_explicit)
         self.assertEqual(v_explicit["probe_window"], "fallback")
         self.assertEqual(v_explicit["primary_probe_detail"]["verdict"], "no_divergence")
+
+        # 1b. B1 negative controls: fallback can NEVER earn D2 without a valid muted primary probe.
+        # Standalone fallback in primary slot (no primary evidence) -> fails!
+        v_standalone_fb = stage_d.verdict(driven, control, fallback_responds, CRIT)
+        self.assertFalse(v_standalone_fb["d2"])
+        self.assertEqual(v_standalone_fb["probe_detail"]["verdict"], "muted_run_failed")
+        self.assertEqual(v_standalone_fb["blocker"], "probe_timeout")
+        # Unmuted primary (mute_from=None) + responsive fallback -> fails!
+        unmuted_primary = run(driven["trace"]["frame"][:p1_end], holds=holds, mute=None)
+        self.assertFalse(stage_d.needs_fallback_probe(driven, unmuted_primary, CRIT))
+        v_unmuted = stage_d.verdict(driven, control, unmuted_primary, CRIT, probe_fallback=fallback_responds)
+        self.assertFalse(v_unmuted["d2"])
+        self.assertEqual(v_unmuted["probe_detail"]["verdict"], "muted_run_failed")
+        # Wrong mute_from in fallback slot -> fails!
+        bad_mute_fb = run(fallback_responds["trace"]["frame"], holds=holds, mute=p1)
+        v_bad_fb = stage_d.verdict(driven, control, primary_no_div, CRIT, probe_fallback=bad_mute_fb)
+        self.assertFalse(v_bad_fb["d2"])
+        self.assertEqual(v_bad_fb["probe_detail"]["verdict"], "muted_run_failed")
+
+        # 1c. N2 negative control: removing every hold from [100s, 120s) while keeping later holds
+        # yields no_delivered_input in primary (NOT no_divergence) and MUST NOT trigger fallback!
+        no_p1_holds = [h for h in holds if h["to"] <= p1 or h["from"] >= p1_end]
+        driven_no_p1_in = run(driven["trace"]["frame"], holds=no_p1_holds)
+        primary_no_p1_in = run(driven_no_p1_in["trace"]["frame"][:p1_end], holds=no_p1_holds, mute=p1)
+        self.assertFalse(stage_d.needs_fallback_probe(driven_no_p1_in, primary_no_p1_in, CRIT))
+        v_no_p1_in = stage_d.verdict(
+            driven_no_p1_in, control, primary_no_p1_in, CRIT, probe_fallback=fallback_responds
+        )
+        self.assertFalse(v_no_p1_in["d2"])
+        self.assertEqual(v_no_p1_in["probe_detail"]["verdict"], "no_delivered_input")
+        self.assertEqual(v_no_p1_in["blocker"], "late_input_ignored")
 
         # 2. Negative control: primary probe sees a REAL HANG / static screen (change_fraction = 0.0) ->
         # fallback MUST NOT trigger and MUST NOT mask the hang even if supplied!
@@ -704,7 +761,9 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v_still_ignored["blocker"], "late_input_ignored")
         self.assertEqual(v_still_ignored["probe_window"], "fallback")
 
-        # 6. End-to-end analyze loads runs/<key>/probe_fallback/run.json and scores D2 cleanly.
+        # 6. End-to-end analyze & M1 resume check:
+        # Missing fallback reports probe_missing (never reusable late_input_ignored);
+        # once resume captures probe_fallback/run.json, analyze scores D2 cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             rom_sha = "cd" * 32
@@ -713,16 +772,39 @@ class Verdicts(unittest.TestCase):
                 ("driven", driven),
                 ("control", control),
                 ("probe", primary_no_div),
-                ("probe_fallback", fallback_responds),
             ):
                 rdir = out / "runs" / rom_sha[:12] / role
                 rdir.mkdir(parents=True)
                 (rdir / "run.json").write_text(json.dumps(rec | {"rom_sha256": rom_sha}))
             with contextlib.redirect_stdout(io.StringIO()):
                 stage_d.main(["--out", str(out), "analyze"])
+            incomplete = json.loads((out / "verdicts.json").read_text())[rom_sha]
+            self.assertFalse(incomplete["d2"])
+            self.assertEqual(incomplete["blocker"], "probe_missing")
+            self.assertTrue(incomplete["probe_fallback_required"])
+
+            # Resume captures only the missing probe_fallback (skipping cached driven/control/probe).
+            captured = []
+
+            def fake_capture(args, _gate, _rom, out_dir, seconds, mute_from_s, *_a):
+                if (out_dir / "run.json").exists():
+                    return stage_d.load_run(out_dir / "run.json")
+                captured.append((out_dir.name, seconds, mute_from_s))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                rec = fallback_responds | {"rom_sha256": rom_sha}
+                stage_d.write_json(out_dir / "run.json", rec)
+                return rec
+
+            with mock.patch.object(stage_d, "capture", side_effect=fake_capture), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "run"])
+            self.assertEqual(captured, [("probe_fallback", 160, 140)])
             verdicts = json.loads((out / "verdicts.json").read_text())
             self.assertTrue(verdicts[rom_sha]["d2"], verdicts[rom_sha])
             self.assertEqual(verdicts[rom_sha]["probe_window"], "fallback")
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertEqual(summary["default_pak"], "no-save")
 
 
 class Sites(unittest.TestCase):
@@ -1223,10 +1305,17 @@ class FieldScripts(unittest.TestCase):
         return run
 
     def test_the_probe_gets_the_table_instead_of_the_policy(self):
-        generic, _ = self.capture(3)
-        explicit, _ = self.capture(4, field_scripts=None)
+        # Without default_pak on args (e.g. paired.py / runtime_run.py on older binaries),
+        # capture() must not inject --default-pak; generic CLI opts in explicitly.
+        compat, _ = self.capture(3)
+        generic, _ = self.capture(3, default_pak="no-save")
+        explicit, _ = self.capture(4, field_scripts=None, default_pak="no-save")
         no_pak, _ = self.capture(4, default_pak="none")
         scripted, _ = self.capture(5, field_scripts=Path("t.json"))
+        self.assertEqual(
+            compat[compat.index("--policy"):],
+            ["--policy", "p.toml", "--seconds", "1.0", "--timeout-secs", "5"],
+        )
         self.assertEqual(
             generic[generic.index("--policy"):],
             ["--policy", "p.toml", "--seconds", "1.0", "--timeout-secs", "5", "--default-pak", "no-save"],
@@ -1240,6 +1329,62 @@ class FieldScripts(unittest.TestCase):
         self.assertNotIn("--default-pak", scripted)
         self.assertEqual(scripted[scripted.index("--field-scripts"):],
                          ["--field-scripts", "t.json", "--seconds", "1.0", "--timeout-secs", "5"])
+
+    def test_default_pak_mode_is_bound_to_out_and_validated_on_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rom_sha = "ef" * 32
+            (out / "selection.json").write_text(json.dumps({"roms": [{"sha256": rom_sha, "path": "/absent"}]}))
+            driven, control, probe = Verdicts().full_play()
+            save_free_none = {"save_type": "None", "save": "blank", "accessory": "none"}
+            save_free_blank = {"save_type": "None", "save": "blank", "accessory": "blank"}
+            sram_none = {"save_type": "SramBanked", "save": "blank", "accessory": "none"}
+
+            def write_roles(power_on):
+                shutil.rmtree(out / "runs", ignore_errors=True)
+                for role, rec in zip(stage_d.ROLES, (driven, control, probe)):
+                    rdir = out / "runs" / rom_sha[:12] / role
+                    rdir.mkdir(parents=True)
+                    stage_d.write_json(rdir / "run.json", rec | {"rom_sha256": rom_sha, "power_on": power_on})
+
+            # Existing save-free record with accessory="none" is refused under --default-pak no-save.
+            write_roles(save_free_none)
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("captured")), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    self.assertRaisesRegex(SystemExit, "conflicts with --default-pak no-save"):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "no-save"])
+            self.assertFalse((out / stage_d.DEFAULT_PAK_PIN).exists())
+
+            # Same record is accepted and pinned under --default-pak none.
+            with mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "none"])
+            self.assertEqual(json.loads((out / "summary.json").read_text())["default_pak"], "none")
+
+            # Switching the bound --out to --default-pak no-save is refused before any capture.
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("captured")), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    self.assertRaisesRegex(SystemExit, "bound to --default-pak none"):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "no-save"])
+
+            # Fresh out: save-free with blank pak and cart-RAM with none both pass under no-save,
+            # while save-free with blank pak is refused under --default-pak none.
+            (out / stage_d.DEFAULT_PAK_PIN).unlink()
+            write_roles(save_free_blank)
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("captured")), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    self.assertRaisesRegex(SystemExit, "conflicts with --default-pak none"):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "none"])
+            with mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "no-save"])
+            self.assertEqual(json.loads((out / "summary.json").read_text())["default_pak"], "no-save")
+
+            write_roles(sram_none)
+            with mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "run", "--default-pak", "no-save"])
+            self.assertTrue(json.loads((out / "verdicts.json").read_text())[rom_sha]["d2"])
 
     def test_the_probes_refusal_is_a_harness_failure_only_in_a_scripted_run(self):
         self.assertEqual(self.settled(stage_d.HARNESS_FAILURE_EXIT),

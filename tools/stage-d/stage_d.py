@@ -68,6 +68,10 @@ SAVE_REJECTED = "save_manifest_rejected"
 SAVE_MANIFEST_PIN = "save-manifest.json"
 # An --out holding this file is a scripted run: never the generic player's score.
 FIELD_SCRIPTS_PIN = "field-scripts.json"
+# An --out holding this file pins the generic player's --default-pak mode.
+DEFAULT_PAK_PIN = "default-pak.json"
+DEFAULT_PAK_SCHEMA = "fn64.stage-d.default-pak.v1"
+DEFAULT_PAK_MODES = ("no-save", "none")
 SCRIPT_SUMMARY_SCHEMA = "fn64.stage-d.script-summary.v1"
 # fn64-stage-d's exit when it did not play the script it was given: a fault of the
 # harness or its inputs, never a result for the game.
@@ -150,18 +154,19 @@ class Delivered:
     stick: tuple[int, int]
 
 
-def delivered_presses(run: dict, start: int = 0) -> list[Delivered]:
-    """Reads of a held pad at or after `start`; a hold spanning `start` counts
+def delivered_presses(run: dict, start: int = 0, end: int | None = None) -> list[Delivered]:
+    """Reads of a held pad within `[start, end)`; a hold spanning `start` counts
     from its first read at or after it."""
     trace = run["trace"]
     polls = trace["polls"]
     mute = run.get("mute_from")
+    limit = len(polls) if end is None else min(len(polls), end)
     out = []
     for h in trace["holds"]:
-        if h["reads"] == 0 or h["to"] <= start:
+        if h["reads"] == 0 or h["to"] <= start or h["from"] >= limit:
             continue
-        end = min(h["to"], len(polls), mute if mute is not None else h["to"])
-        first = next((f for f in range(max(h["from"], start), end) if polls[f] > 0), None)
+        stop = min(h["to"], limit, mute if mute is not None else h["to"])
+        first = next((f for f in range(max(h["from"], start), stop) if polls[f] > 0), None)
         if first is not None:
             out.append(Delivered(first, h["buttons"], tuple(h["stick"])))
     return out
@@ -181,11 +186,11 @@ def late_window(run: dict, crit: dict) -> tuple[int, int]:
 
 
 def per_second_fraction(cumulative: list[int], lo_s: int, hi_s: int) -> float:
-    """Fraction of whole seconds in [lo_s, hi_s) whose counter grew."""
-    secs = [s for s in range(max(lo_s, 1), hi_s) if s < len(cumulative)]
+    """Fraction of whole seconds in [lo_s, hi_s) whose counter grew (counting second 0 against 0)."""
+    secs = [s for s in range(max(lo_s, 0), hi_s) if s < len(cumulative)]
     if not secs:
         return 0.0
-    return sum(cumulative[s] > cumulative[s - 1] for s in secs) / len(secs)
+    return sum(cumulative[s] > (cumulative[s - 1] if s > 0 else 0) for s in secs) / len(secs)
 
 
 PROBE_AUDIO_SETTLE_S = 2
@@ -368,6 +373,13 @@ def responds(
     """
     if "trace" not in muted:
         return {"verdict": "muted_run_failed", "crash": crash_of(muted)}
+    if muted.get("mute_from") != mute_from:
+        return {
+            "verdict": "muted_run_failed",
+            "crash": crash_of(muted),
+            "mute_from": muted.get("mute_from"),
+            "expected_mute_from": mute_from,
+        }
     a, b = driven["trace"]["frame"], muted["trace"]["frame"]
     prefix_div = first_divergence(a, b, 0, mute_from)
     if prefix_div is not None:
@@ -380,7 +392,7 @@ def responds(
             out["required_end"] = required_end
         return out
     compare_end = min(len(a), len(b), required_end) if required_end is not None else min(len(a), len(b))
-    presses = delivered_presses(driven, mute_from)
+    presses = delivered_presses(driven, mute_from, compare_end)
     if not presses:
         return {"verdict": "no_delivered_input"}
     first_in = presses[0].field
@@ -485,11 +497,22 @@ def verdict(
     driven: dict | None,
     control: dict | None,
     probe: dict | None,
-    crit: dict,
+    crit_or_fallback: dict | None,
+    crit: dict | None = None,
     *,
     probe_fallback: dict | None = None,
 ) -> dict:
-    """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md."""
+    """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md.
+
+    Accepts either `verdict(driven, control, probe, crit, probe_fallback=...)`
+    or `verdict(driven, control, probe, probe_fallback, crit)` so `*replay(...)`
+    callers pass both primary and fallback probe records explicitly."""
+    if crit is None:
+        crit = crit_or_fallback
+    else:
+        if probe_fallback is not None:
+            raise TypeError("probe_fallback passed both positionally and by keyword")
+        probe_fallback = crit_or_fallback
     for role, record in zip(ALL_ROLES, (driven, control, probe, probe_fallback)):
         if record is not None:
             known_run(record, f"the {role} run")
@@ -555,29 +578,23 @@ def verdict(
     if probe is None:
         out["blocker"] = "probe_missing"
         return out
-    fallback_at_s = crit.get("probe_fallback_at_s")
-    if (
-        probe_fallback is None
-        and fallback_at_s is not None
-        and probe.get("mute_from") == fallback_at_s * FPS
-        and driven_qualifies_for_fallback_probe(driven, crit)
-    ):
+    probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
+    p_primary = responds(driven, probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
+    if needs_fallback_probe(driven, probe, crit, primary_result=p_primary):
+        out["primary_probe_detail"] = p_primary
+        if probe_fallback is None:
+            out["probe_detail"] = p_primary
+            out["probe_fallback_required"] = True
+            out["blocker"] = "probe_missing"
+            return out
+        fallback_at_s = crit["probe_fallback_at_s"]
         fallback_end = (fallback_at_s + crit["probe_len_s"]) * FPS
-        p = responds(driven, probe, fallback_at_s * FPS, crit, required_end=fallback_end)
+        p = responds(driven, probe_fallback, fallback_at_s * FPS, crit, required_end=fallback_end)
         out["probe_window"] = "fallback"
-        scored_probe, scored_at_s = probe, fallback_at_s
+        scored_probe, scored_at_s = probe_fallback, fallback_at_s
     else:
-        probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
-        p_primary = responds(driven, probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
-        if probe_fallback is not None and needs_fallback_probe(driven, probe, crit, primary_result=p_primary):
-            fallback_end = (fallback_at_s + crit["probe_len_s"]) * FPS
-            p = responds(driven, probe_fallback, fallback_at_s * FPS, crit, required_end=fallback_end)
-            out["primary_probe_detail"] = p_primary
-            out["probe_window"] = "fallback"
-            scored_probe, scored_at_s = probe_fallback, fallback_at_s
-        else:
-            p = p_primary
-            scored_probe, scored_at_s = probe, crit["probe_at_s"]
+        p = p_primary
+        scored_probe, scored_at_s = probe, crit["probe_at_s"]
     out["probe_detail"] = p
     late_input_ok = (
         p["verdict"] == "responds"
@@ -709,8 +726,8 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     player = ["--policy", str(args.policy)] if table is None else ["--field-scripts", str(table)]
     cmd = [str(getattr(args, "binary", BIN)), "--rom", str(rom), "--out-dir", str(out_dir), *player,
            "--seconds", str(seconds), "--timeout-secs", str(args.cap_secs)]
-    default_pak = getattr(args, "default_pak", "no-save")
-    if table is None and default_pak != "none":
+    default_pak = getattr(args, "default_pak", None)
+    if table is None and default_pak not in (None, "none"):
         cmd += ["--default-pak", str(default_pak)]
     if mute_from_s is not None:
         cmd += ["--mute-from-s", str(mute_from_s)]
@@ -855,10 +872,10 @@ def stop_capture(proc: subprocess.Popen, *, drain_group: bool = False) -> None:
     proc.wait()
 
 
-def replay(crit: dict, run_role) -> tuple[dict | None, dict | None, dict | None]:
-    """The driven, control and probe records of one ROM. `run_role(role,
-    seconds, mute_from_s)` captures or loads one; a role that could not decide
-    anything is never asked for and comes back as None."""
+def replay(crit: dict, run_role) -> tuple:
+    """The driven, control, primary probe, and (when required) fallback probe
+    records of one ROM. `run_role(role, seconds, mute_from_s)` captures or loads
+    one; a role that could not decide anything is never asked for."""
     driven = run_role("driven", crit["driven_s"], None)
     check_roles([driven])
     if not driven or "trace" not in driven or not delivered_presses(driven):
@@ -876,7 +893,7 @@ def replay(crit: dict, run_role) -> tuple[dict | None, dict | None, dict | None]
         fallback_at_s = crit["probe_fallback_at_s"]
         probe_fallback = run_role("probe_fallback", fallback_at_s + crit["probe_len_s"], fallback_at_s)
         check_roles((driven, control, probe, probe_fallback))
-        return driven, control, probe_fallback
+        return driven, control, probe, probe_fallback
     return driven, control, probe
 
 
@@ -958,7 +975,7 @@ def bind_pin(out: Path, name: str, source: Path | None, flag: str, read, validat
     except (OSError, save_manifest.SourceError, field_scripts.TableError) as e:
         raise SystemExit(f"stage_d: {flag}: {e}") from None
     if pinned is None:
-        if (out / "runs").exists():
+        if (out / "runs").exists() or (flag == "--field-scripts" and os.path.lexists(out / DEFAULT_PAK_PIN)):
             raise SystemExit(f"stage_d: this --out holds neutral runs; use another for {flag}")
         replace_file(pin, pin.with_suffix(".tmp"), data)
     elif pinned != data:
@@ -1028,6 +1045,51 @@ def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dic
     return scripts
 
 
+def read_default_pak_pin(out: Path) -> str | None:
+    pin = out / DEFAULT_PAK_PIN
+    if not os.path.lexists(pin):
+        return None
+    try:
+        doc = json.loads(pin.read_text())
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"stage_d: {DEFAULT_PAK_PIN}: {e}") from None
+    if not isinstance(doc, dict) or doc.get("schema") != DEFAULT_PAK_SCHEMA or doc.get("mode") not in DEFAULT_PAK_MODES:
+        raise SystemExit(f"stage_d: {DEFAULT_PAK_PIN}: invalid default-pak binding")
+    return doc["mode"]
+
+
+def check_default_pak_records(out: Path, sel: list[dict], mode: str) -> None:
+    """Refuse existing generic records whose `power_on.accessory` conflicts with `mode`."""
+    for e in sel:
+        key = e["sha256"][:12]
+        for role in ALL_ROLES:
+            record = load_run(out / "runs" / key / role / "run.json")
+            if not record or not booted(record):
+                continue
+            power_on = record.get("power_on")
+            if not isinstance(power_on, dict):
+                continue
+            save_type = power_on.get("save_type")
+            accessory = power_on.get("accessory")
+            expected = "blank" if (mode == "no-save" and save_type == "None") else "none"
+            if accessory != expected:
+                raise SystemExit(
+                    f"stage_d: runs/{key}/{role}: power_on.accessory={accessory!r} for save_type={save_type!r} "
+                    f"conflicts with --default-pak {mode}; use another --out"
+                )
+
+
+def bind_default_pak(out: Path, sel: list[dict], mode: str) -> str:
+    """Pin `--default-pak` mode to `out` and verify any existing records match it before reuse."""
+    pinned = read_default_pak_pin(out)
+    if pinned is not None and pinned != mode:
+        raise SystemExit(f"stage_d: this --out is bound to --default-pak {pinned}; use another")
+    check_default_pak_records(out, sel, mode)
+    if pinned is None:
+        write_json(out / DEFAULT_PAK_PIN, {"schema": DEFAULT_PAK_SCHEMA, "mode": mode})
+    return mode
+
+
 def cmd_run(args) -> None:
     if args.field_scripts is not None and (
         args.policy is not None or args.save_manifest is not None or args.default_pak is not None
@@ -1036,7 +1098,8 @@ def cmd_run(args) -> None:
             "stage_d: --field-scripts replaces the generic player and takes no --policy, --save-manifest or --default-pak"
         )
     args.policy = args.policy or DEFAULT_POLICY
-    args.default_pak = args.default_pak or "no-save"
+    if args.field_scripts is None:
+        args.default_pak = args.default_pak or "no-save"
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     # Both pins are checked before either is written.
@@ -1050,6 +1113,8 @@ def cmd_run(args) -> None:
     scripts = check_field_scripts(args.out, sel, crit) or {}
     if args.save_manifest is not None:
         check_save_bindings(args.out, sel)
+    if args.field_scripts is None:
+        bind_default_pak(args.out, sel, args.default_pak)
     gate = Gate(args.max_parallel, args.load_ceiling)
     args.run_slot = run_slot_prefix()
     threads = []
@@ -1172,6 +1237,9 @@ def cmd_analyze(args) -> None:
     if scripts is not None:
         analyze_scripted(args.out, sel, crit, scripts)
         return
+    default_pak = read_default_pak_pin(args.out)
+    if default_pak is not None:
+        check_default_pak_records(args.out, sel, default_pak)
     # The ledger and the scoreboard read the unprefixed names, so they never see declared hardware.
     prefix = "" if manifest_id is None else "hardware-"
     verdicts = {}
@@ -1186,6 +1254,8 @@ def cmd_analyze(args) -> None:
     write_json(args.out / f"{prefix}verdicts.json", verdicts)
     timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
     summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name), "timing": timing}
+    if default_pak is not None:
+        summary["default_pak"] = default_pak
     if manifest_id is not None:
         summary["save_manifest"] = {"manifest_digest": manifest_id, "resolution": dict(sorted(resolutions.items()))}
     write_json(args.out / f"{prefix}summary.json", summary)

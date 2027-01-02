@@ -48,6 +48,10 @@ fn default_submenu_cooldown() -> u64 {
     300
 }
 
+fn default_probe_start_window_s() -> f64 {
+    20.0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
     pub buttons: u16,
@@ -153,6 +157,8 @@ struct RawWander {
     submenu_escape_cooldown_fields: u64,
     #[serde(default)]
     early_probe_start_s: Vec<f64>,
+    #[serde(default = "default_probe_start_window_s")]
+    early_probe_start_window_s: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +205,7 @@ pub struct Policy {
     submenu_escape_max_hashes: usize,
     submenu_escape_cooldown_fields: u64,
     early_probe_start_fields: Vec<u64>,
+    early_probe_start_window_fields: u64,
     recovery: Option<Rules>,
 }
 
@@ -356,6 +363,13 @@ impl Policy {
                 "wander.early_probe_start_s must be >= menu_until_s",
             ));
         }
+        let early_probe_start_window_fields =
+            secs(raw.wander.early_probe_start_window_s, "wander.early_probe_start_window_s")?;
+        if !early_probe_start_fields.is_empty() && early_probe_start_window_fields == 0 {
+            return Err(PolicyError::Invalid(
+                "wander.early_probe_start_window_s must be > 0 when early_probe_start_s is set",
+            ));
+        }
         Ok(Self {
             name: raw.name,
             sha256_hex: Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(),
@@ -400,6 +414,7 @@ impl Policy {
             submenu_escape_max_hashes: raw.wander.submenu_escape_max_hashes,
             submenu_escape_cooldown_fields: raw.wander.submenu_escape_cooldown_fields,
             early_probe_start_fields,
+            early_probe_start_window_fields,
         })
     }
 }
@@ -1042,6 +1057,17 @@ impl Driver {
         }
         let p = &self.policy;
         let since_last = self.last_hold_start.map_or(u64::MAX, |s| field - s);
+        if !p.early_probe_start_fields.is_empty() {
+            // Expire any probe-start target whose window has already elapsed so a
+            // polling gap across [target, target + window) never fires a stale START later.
+            while p
+                .early_probe_start_fields
+                .get(self.next_probe_start_idx)
+                .is_some_and(|&target| field >= target.saturating_add(p.early_probe_start_window_fields))
+            {
+                self.next_probe_start_idx += 1;
+            }
+        }
         let hold = if field < p.menu_until_field {
             let blank_suppressed = p.skip_blank_menu_taps
                 && self.last_lit_hash.is_none()
@@ -1433,6 +1459,10 @@ mod tests {
             Policy::parse(&EXPLORE.replace("submenu_escape_max_hashes = 16", "submenu_escape_max_hashes = 0")),
             Err(PolicyError::Invalid(_))
         ));
+        assert!(matches!(
+            Policy::parse(&EXPLORE.replace("early_probe_start_window_s = 20.0", "early_probe_start_window_s = 0.0")),
+            Err(PolicyError::Invalid(_))
+        ));
         // Omitting both wander.nudge_* keys remains valid (legacy explore-v2 shape).
         let legacy = EXPLORE
             .lines()
@@ -1567,6 +1597,41 @@ mod tests {
                 );
             }
         }
+
+        // Polling gap spanning [100s, 120s] expires the 100s probe START instead of
+        // firing a stale START when polling resumes at 121s, while 140s still fires.
+        // Omit periodic wander nudges so only early_probe_start_s can emit Reason::Nudge.
+        let gap_text = EXPLORE
+            .lines()
+            .filter(|l| !l.starts_with("nudge_every_s") && !l.starts_with("nudge_taps"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let gap_policy = Policy::parse(&gap_text).unwrap();
+        let gap_holds = run(&gap_policy, 145 * FIELDS_PER_SECOND, |f| {
+            let in_gap = (100 * FIELDS_PER_SECOND..121 * FIELDS_PER_SECOND).contains(&f);
+            FieldObservation {
+                polled: !in_gap,
+                frame_changed: true,
+                lit_hash: Some(f + 1),
+                ..Default::default()
+            }
+        });
+        assert!(
+            gap_holds.iter().all(|h| {
+                !(121 * FIELDS_PER_SECOND..140 * FIELDS_PER_SECOND).contains(&h.from_field)
+                    || h.reason != Reason::Nudge
+            }),
+            "expired 100s probe START must not fire after polling resumes at 121s"
+        );
+        let fallback_start = gap_holds
+            .iter()
+            .find(|h| {
+                h.from_field >= 140 * FIELDS_PER_SECOND
+                    && h.reason == Reason::Nudge
+                    && h.pad.buttons == START_MASK
+            })
+            .expect("140s probe START must still fire");
+        assert!(fallback_start.from_field <= 143 * FIELDS_PER_SECOND);
     }
 }
 
