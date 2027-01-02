@@ -6922,6 +6922,7 @@ mod committed_observations;
 mod cost_shadow;
 mod freeze_release;
 mod netplay_shared_deadline;
+mod rejection_rollback;
 mod xbus_fetch_fence;
 
 #[test]

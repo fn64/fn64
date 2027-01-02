@@ -6,13 +6,19 @@ use fn64_render::RenderError;
 
 use super::hidden_bits::*;
 
+/// Bytes of `rdram` a Rambus device can answer for. A staged XBUS or captured
+/// image carries its command words past the 8 MiB physical limit.
+fn installed_rdram_len(rdram: &[u8]) -> usize {
+    rdram.len().min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+}
+
 /// How many of an image's `total` pixels lie inside installed RDRAM. Only
 /// the first pixel is validated at bind (#374); the rest of a buffer flush
 /// against the end of RDRAM is not loaded, and commits stop here too, which
 /// is the hardware's dropped write (N64brew, RDRAM Interface, "Accesses
 /// outside of mapped RDRAM chips").
 fn resident_pixels(rdram: &[u8], start: u32, bytes_per_pixel: usize, total: usize) -> usize {
-    (rdram.len().saturating_sub(start as usize) / bytes_per_pixel).min(total)
+    (installed_rdram_len(rdram).saturating_sub(start as usize) / bytes_per_pixel).min(total)
 }
 
 /// Pixels past the end of RDRAM hold nothing a guest could read back.
@@ -159,7 +165,7 @@ pub(super) fn write_rgba5551_framebuffer(
         "RGBA5551 framebuffer base must be word-aligned, got {:#x}",
         start.offset()
     );
-    let available_pixels = (rdram.len().saturating_sub(start.offset() as usize) / 2).min(px_count);
+    let available_pixels = resident_pixels(rdram, start.offset(), 2, px_count);
     let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
     let pixel = |i: usize| {
         let src = i * 4;
@@ -346,7 +352,7 @@ pub(super) fn validate_rdp_depth_image(
             ),
         });
     }
-    if rdram.len().saturating_sub(target.address as usize) < 2 {
+    if installed_rdram_len(rdram).saturating_sub(target.address as usize) < 2 {
         return Err(RenderError::Backend {
             backend: "reference",
             reason: format!("G_SETZIMG base {:#010x} has no resident halfword", target.address),

@@ -507,6 +507,14 @@ fn gated_backend(
     )
 }
 
+/// A backend that plans with `inner` but fails every task batch it executes.
+/// Dropping the handles opens the gate, so nothing blocks.
+pub(super) fn failing_batch_backend(
+    inner: fn64_render_wgpu::WgpuBackend,
+) -> Box<dyn fn64_render::FullBackend> {
+    gated_backend(inner, false, GatedBatchOutcome::BackendError).0
+}
+
 /// Undo everything these tests register.
 fn teardown_gated() {
     teardown();

@@ -133,6 +133,50 @@ pub(crate) fn render_unsupported_error(
     }
 }
 
+/// A [`RenderError`](fn64_render::RenderError) raised while rasterizing.
+/// Boxed because texel fetches and fragments return it: a `Result` holding
+/// the error inline would spill every successful texel to memory.
+#[derive(Debug)]
+pub(crate) struct RasterFault(Box<fn64_render::RenderError>);
+
+impl RasterFault {
+    /// Refuse state that no public source gives a result for.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unsupported(operation: &'static str, context: impl Into<String>) -> Self {
+        render_unsupported_error("reference", operation, context).into()
+    }
+
+    /// Refuse a primitive whose own inputs are missing or unusable.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rejected(reason: impl Into<String>) -> Self {
+        fn64_render::RenderError::Backend {
+            backend: "reference",
+            reason: reason.into(),
+        }
+        .into()
+    }
+}
+
+impl From<fn64_render::RenderError> for RasterFault {
+    fn from(error: fn64_render::RenderError) -> Self {
+        Self(Box::new(error))
+    }
+}
+
+impl From<RasterFault> for fn64_render::RenderError {
+    fn from(fault: RasterFault) -> Self {
+        *fault.0
+    }
+}
+
+impl std::fmt::Display for RasterFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 pub(crate) fn render_unsupported_panic(operation: &'static str, context: impl Into<String>) -> ! {
     let context = context.into();
     record_render_unsupported(

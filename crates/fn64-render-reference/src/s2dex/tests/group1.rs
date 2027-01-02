@@ -56,11 +56,11 @@ fn loadtx_rect_block_loads_before_rectangle_binding() {
     assert_eq!(operations.len(), 1);
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [255, 0, 0, 255]
     );
     assert_eq!(
-        texture.sample_rdp(0.0, 1.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 1.0, other_mode, ConvertState::default()).unwrap(),
         [0, 255, 255, 255],
         "LoadBlock DXT row exchange must survive the object lowering"
     );
@@ -97,7 +97,7 @@ fn alias_backed_rdram_uses_only_the_required_physical_prefix() {
     let operations = decode_ops(rdram, DL as u32, &mut rdp).unwrap();
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [255, 0, 0, 255]
     );
 }
@@ -140,7 +140,7 @@ fn near_end_object_status_misses_reuse_bounded_staging() {
 
     let operations = decode_ops(&rdram, DL as u32, &mut RdpDecodeState::default()).unwrap();
     let (texture, _) = rectangle_texture(&operations[0]);
-    assert_eq!(texture.sample(0.0, 0.0), [0, 0, 255, 255]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [0, 0, 255, 255]);
 }
 
 
@@ -187,7 +187,7 @@ fn standalone_loadtx_tile_then_rectangle_uses_loaded_tmem() {
     let operations = decode_ops(&rdram, DL as u32, &mut rdp).unwrap();
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(3.0, 1.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(3.0, 1.0, other_mode, ConvertState::default()).unwrap(),
         [0, 0, 0, 255]
     );
 }
@@ -254,7 +254,7 @@ fn sub_matrix_then_compound_loadtx_rect_r_loads_before_drawing() {
     assert_eq!((rectangle.ulx, rectangle.uly), (4.0, 5.0));
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [0, 0, 255, 255]
     );
 }

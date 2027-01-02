@@ -180,9 +180,9 @@ fn texture_conversion_modes_execute_point_filter_and_filter_convert() {
     let conv = OtherMode::from_raw(base, 0, 0);
     let filtconv = OtherMode::from_raw(base | (5 << 9) | (3 << 12), 0, 0);
     let filt = OtherMode::from_raw(base | (6 << 9) | (3 << 12), 0, 0);
-    assert_eq!(texture.sample_rdp(0.75, 0.0, conv, convert)[0], 20);
-    assert_eq!(texture.sample_rdp(0.5, 0.0, filtconv, convert)[0], 120);
-    assert_eq!(texture.sample_rdp(0.5, 0.0, filt, convert)[0], 120);
+    assert_eq!(texture.sample_rdp(0.75, 0.0, conv, convert).unwrap()[0], 20);
+    assert_eq!(texture.sample_rdp(0.5, 0.0, filtconv, convert).unwrap()[0], 120);
+    assert_eq!(texture.sample_rdp(0.5, 0.0, filt, convert).unwrap()[0], 120);
 }
 
 
@@ -201,7 +201,7 @@ fn lod_selection_matches_public_mip_detail_and_sharpen_tables() {
     };
 
     assert_eq!(
-        Texture::lod_selection(&snapshot, derivatives(7.5), mode(0), 0),
+        Texture::lod_selection(&snapshot, derivatives(7.5), mode(0), 0).unwrap(),
         TextureLodSelection {
             tile0: 4,
             tile1: 5,
@@ -209,18 +209,18 @@ fn lod_selection_matches_public_mip_detail_and_sharpen_tables() {
         }
     );
     assert_eq!(
-        Texture::lod_selection(&snapshot, derivatives(0.25), mode(0), 0),
+        Texture::lod_selection(&snapshot, derivatives(0.25), mode(0), 0).unwrap(),
         TextureLodSelection {
             tile0: 2,
             tile1: 2,
             fraction: 0.25,
         }
     );
-    let detail = Texture::lod_selection(&snapshot, derivatives(0.25), mode(2), 128);
+    let detail = Texture::lod_selection(&snapshot, derivatives(0.25), mode(2), 128).unwrap();
     assert_eq!((detail.tile0, detail.tile1), (2, 3));
     assert!((detail.fraction - 128.0 / 255.0).abs() < f32::EPSILON);
     assert_eq!(
-        Texture::lod_selection(&snapshot, derivatives(0.5), mode(1), 0),
+        Texture::lod_selection(&snapshot, derivatives(0.5), mode(1), 0).unwrap(),
         TextureLodSelection {
             tile0: 2,
             tile1: 3,
@@ -228,7 +228,7 @@ fn lod_selection_matches_public_mip_detail_and_sharpen_tables() {
         }
     );
     assert_eq!(
-        Texture::lod_selection(&snapshot, derivatives(2.5), mode(2), 0),
+        Texture::lod_selection(&snapshot, derivatives(2.5), mode(2), 0).unwrap(),
         TextureLodSelection {
             tile0: 4,
             tile1: 5,
@@ -239,9 +239,8 @@ fn lod_selection_matches_public_mip_detail_and_sharpen_tables() {
 
 
 #[test]
-#[should_panic(expected = "RDP combiner selected TEXEL1 without a decoded tile+1 image")]
 fn missing_texel1_never_aliases_texel0() {
-    checker_2x2(true).sample_rdp_pair(
+    let result = checker_2x2(true).sample_rdp_pair(
         None,
         TextureSampleRequest {
             s: 0.0,
@@ -252,6 +251,10 @@ fn missing_texel1_never_aliases_texel0() {
             min_level: 0,
             require_texel1: true,
         },
+    );
+    assert_eq!(
+        refusal(result),
+        "RDP combiner selected TEXEL1 without a decoded tile+1 image"
     );
 }
 
@@ -277,23 +280,20 @@ fn unused_texel1_does_not_sample_the_adjacent_tile() {
             min_level: 0,
             require_texel1: false,
         },
-    );
+    ).unwrap();
     assert_eq!(texel1, texel0);
     assert_eq!(fraction, 0.0);
 }
 
 
 #[test]
-#[should_panic(
-    expected = "RDP LOD selected tile 1 without a decoded G_LOADBLOCK/G_LOADTILE image"
-)]
-fn missing_lod_selected_tile_traps_by_index() {
+fn missing_lod_selected_tile_is_refused_by_index() {
     let tile0 = checker_2x2(true);
     let mut tiles = std::array::from_fn(|_| None);
     tiles[0] = Some(tile0.clone());
     let texture = tile0.with_lod_snapshot(tiles, 0, 2);
     let high = (OtherMode::default().raw_high() & !(1 << 16)) | (1 << 16);
-    texture.sample_rdp_pair(
+    let result = texture.sample_rdp_pair(
         None,
         TextureSampleRequest {
             s: 0.0,
@@ -307,6 +307,10 @@ fn missing_lod_selected_tile_traps_by_index() {
             min_level: 0,
             require_texel1: false,
         },
+    );
+    assert_eq!(
+        refusal(result),
+        "RDP LOD selected tile 1 without a decoded G_LOADBLOCK/G_LOADTILE image"
     );
 }
 
@@ -340,13 +344,13 @@ fn texture_and_primitive_commands_retain_lod_limits() {
 fn texture_samples_the_right_texel() {
     let tex = checker_2x2(true);
     // Each integer texel coordinate lands on its own texel (nearest).
-    assert_eq!(tex.sample(0.0, 0.0), [255, 0, 0, 255]); // TL red
-    assert_eq!(tex.sample(1.0, 0.0), [0, 255, 0, 255]); // TR green
-    assert_eq!(tex.sample(0.0, 1.0), [0, 0, 255, 255]); // BL blue
-    assert_eq!(tex.sample(1.0, 1.0), [255, 255, 255, 255]); // BR white
+    assert_eq!(tex.sample(0.0, 0.0).unwrap(), [255, 0, 0, 255]); // TL red
+    assert_eq!(tex.sample(1.0, 0.0).unwrap(), [0, 255, 0, 255]); // TR green
+    assert_eq!(tex.sample(0.0, 1.0).unwrap(), [0, 0, 255, 255]); // BL blue
+    assert_eq!(tex.sample(1.0, 1.0).unwrap(), [255, 255, 255, 255]); // BR white
 
     // Fractional coords floor to the containing texel.
-    assert_eq!(tex.sample(0.9, 0.1), [255, 0, 0, 255]); // floor -> (0,0) red
+    assert_eq!(tex.sample(0.9, 0.1).unwrap(), [255, 0, 0, 255]); // floor -> (0,0) red
 }
 
 
@@ -354,9 +358,9 @@ fn texture_samples_the_right_texel() {
 fn texture_sample_floor_addressing() {
     let tex = checker_2x2(true);
     // (1.5, 0.9) floors to (1, 0) = green.
-    assert_eq!(tex.sample(1.5, 0.9), [0, 255, 0, 255]);
+    assert_eq!(tex.sample(1.5, 0.9).unwrap(), [0, 255, 0, 255]);
     // (0.2, 1.7) floors to (0, 1) = blue.
-    assert_eq!(tex.sample(0.2, 1.7), [0, 0, 255, 255]);
+    assert_eq!(tex.sample(0.2, 1.7).unwrap(), [0, 0, 255, 255]);
 }
 
 
@@ -388,20 +392,20 @@ fn texture_filter_matches_public_point_average_and_triangular_rules() {
     };
 
     assert_eq!(
-        texture.sample_filtered(0.75, 0.75, TextureFilter::Point),
+        texture.sample_filtered(0.75, 0.75, TextureFilter::Point).unwrap(),
         [0; 4]
     );
     assert_eq!(
-        texture.sample_filtered(0.5, 0.5, TextureFilter::Average),
+        texture.sample_filtered(0.5, 0.5, TextureFilter::Average).unwrap(),
         [139; 4]
     );
     assert_eq!(
-        texture.sample_filtered(0.25, 0.25, TextureFilter::Bilinear),
+        texture.sample_filtered(0.25, 0.25, TextureFilter::Bilinear).unwrap(),
         [75; 4],
         "upper triangle must interpolate c00/c10/c01"
     );
     assert_eq!(
-        texture.sample_filtered(0.75, 0.75, TextureFilter::Bilinear),
+        texture.sample_filtered(0.75, 0.75, TextureFilter::Bilinear).unwrap(),
         [203; 4],
         "lower triangle must interpolate c11/c01/c10"
     );
@@ -411,7 +415,7 @@ fn texture_filter_matches_public_point_average_and_triangular_rules() {
 #[test]
 fn texture_s10_5_coordinate_sweep_covers_every_grid_value_and_tile_shift() {
     for raw in i16::MIN..=i16::MAX {
-        let coordinate = TextureCoordinateS10_5::from_texels_bounded(f32::from(raw) / 32.0);
+        let coordinate = TextureCoordinateS10_5::from_texels_bounded(f32::from(raw) / 32.0).unwrap();
         assert_eq!(coordinate.0, raw);
         assert_eq!(coordinate.shifted(0).texel(), i64::from(raw).div_euclid(32));
         assert_eq!(
@@ -433,11 +437,11 @@ fn texture_s10_5_coordinate_sweep_covers_every_grid_value_and_tile_shift() {
         }
     }
 
-    // A non-finite coordinate has no valid register value and still traps.
-    assert!(std::panic::catch_unwind(|| {
-        TextureCoordinateS10_5::from_texels_bounded(f32::NAN)
-    })
-    .is_err());
+    // A non-finite coordinate has no valid register value and is refused.
+    assert_eq!(
+        refusal(TextureCoordinateS10_5::from_texels_bounded(f32::NAN)),
+        "non-finite coordinate reached RDP texture sampler"
+    );
     // Finite coordinates outside the nominal -1024..+1023.99 window do NOT
     // trap: the hardware coordinate register is fixed-width and overflows
     // modularly (wrapped/tiled surfaces address beyond the window every
@@ -445,22 +449,22 @@ fn texture_s10_5_coordinate_sweep_covers_every_grid_value_and_tile_shift() {
     // final texel. Verify the modular wrap into the S10.5 register width.
     // 1024.0 texels == 0x8000 in S10.5 -> wraps to i16::MIN.
     assert_eq!(
-        TextureCoordinateS10_5::from_texels_bounded(1024.0).0,
+        TextureCoordinateS10_5::from_texels_bounded(1024.0).unwrap().0,
         i16::MIN
     );
     // Just below -1024 wraps one 1/32-texel cell down from i16::MIN, i.e.
     // to i16::MAX.
     assert_eq!(
-        TextureCoordinateS10_5::from_texels_bounded(-1024.0 - 1.0 / 32.0).0,
+        TextureCoordinateS10_5::from_texels_bounded(-1024.0 - 1.0 / 32.0).unwrap().0,
         i16::MAX
     );
     // The window endpoints themselves are exact and unchanged.
     assert_eq!(
-        TextureCoordinateS10_5::from_texels_bounded(-1024.0).0,
+        TextureCoordinateS10_5::from_texels_bounded(-1024.0).unwrap().0,
         i16::MIN
     );
     assert_eq!(
-        TextureCoordinateS10_5::from_texels_bounded(1024.0 - 1.0 / 32.0).0,
+        TextureCoordinateS10_5::from_texels_bounded(1024.0 - 1.0 / 32.0).unwrap().0,
         i16::MAX
     );
 }
@@ -493,7 +497,8 @@ fn texture_fixed_s10_5_filter_sweeps_both_triangle_halves_without_float_drift() 
                 .round()
                 .clamp(0.0, 255.0) as u8;
                 assert_eq!(
-                    filter_three_nearest_s10_5(sf, tf, |x, y| samples[(2 * y + x) as usize]),
+                    filter_three_nearest_s10_5(sf, tf, |x, y| Ok(samples[(2 * y + x) as usize]))
+                        .unwrap(),
                     [expected; 4],
                     "seed={seed} sf={sf}/32 tf={tf}/32"
                 );
@@ -516,27 +521,27 @@ fn texture_fixed_s10_5_negative_half_texel_observes_wrap_mirror_and_clamp_bounda
             .collect(),
     );
 
-    assert_eq!(texture.sample(-1.0 / 32.0, 0.0), [255; 4]);
+    assert_eq!(texture.sample(-1.0 / 32.0, 0.0).unwrap(), [255; 4]);
     assert_eq!(
-        texture.sample_filtered(1.0 / 64.0, 0.0, TextureFilter::Bilinear),
+        texture.sample_filtered(1.0 / 64.0, 0.0, TextureFilter::Bilinear).unwrap(),
         [0; 4],
         "bounded host conversion floors a positive sub-grid fraction to S10.5 zero"
     );
     assert_eq!(
-        texture.sample_filtered(-1.0 / 64.0, 0.0, TextureFilter::Bilinear),
+        texture.sample_filtered(-1.0 / 64.0, 0.0, TextureFilter::Bilinear).unwrap(),
         [8; 4],
         "bounded host conversion floors a negative sub-grid fraction to -1/32"
     );
     assert_eq!(
-        texture.sample_filtered(-0.5, 0.0, TextureFilter::Bilinear),
+        texture.sample_filtered(-0.5, 0.0, TextureFilter::Bilinear).unwrap(),
         [128; 4],
         "wrapped -1/2 selects texels 3 and 0 at equal S10.5 weights"
     );
     texture.mirror_s = true;
-    assert_eq!(texture.sample(-1.0 / 32.0, 0.0), [0; 4]);
+    assert_eq!(texture.sample(-1.0 / 32.0, 0.0).unwrap(), [0; 4]);
     texture.clamp_s = true;
     assert_eq!(
-        texture.sample_filtered(-0.5, 0.0, TextureFilter::Bilinear),
+        texture.sample_filtered(-0.5, 0.0, TextureFilter::Bilinear).unwrap(),
         [0; 4]
     );
 
@@ -590,14 +595,14 @@ fn texture_shift_precedes_fractional_tile_origin_subtraction() {
 
     texture.shift_s = 1;
     assert_eq!(
-        texture.sample(6.5, 0.0)[0],
+        texture.sample(6.5, 0.0).unwrap()[0],
         2,
         "right shift first gives 6.5/2-0.5=2.75; subtract-first would select 3"
     );
 
     texture.shift_s = 15;
     assert_eq!(
-        texture.sample(1.25, 0.0)[0],
+        texture.sample(1.25, 0.0).unwrap()[0],
         2,
         "left shift first gives 1.25*2-0.5=2; subtract-first would select 1"
     );
@@ -608,14 +613,14 @@ fn texture_shift_precedes_fractional_tile_origin_subtraction() {
 fn texture_clamp_vs_wrap_addressing() {
     let clamp = checker_2x2(true);
     // Out-of-range clamps to the edge texel.
-    assert_eq!(clamp.sample(5.0, 0.0), [0, 255, 0, 255]); // clamp to x=1 green
-    assert_eq!(clamp.sample(-3.0, 1.0), [0, 0, 255, 255]); // clamp to x=0 blue
+    assert_eq!(clamp.sample(5.0, 0.0).unwrap(), [0, 255, 0, 255]); // clamp to x=1 green
+    assert_eq!(clamp.sample(-3.0, 1.0).unwrap(), [0, 0, 255, 255]); // clamp to x=0 blue
 
     let wrap = checker_2x2(false);
     // Wrap repeats: s=2 -> texel 0, s=3 -> texel 1, s=-1 -> texel 1.
-    assert_eq!(wrap.sample(2.0, 0.0), [255, 0, 0, 255]); // (0,0) red
-    assert_eq!(wrap.sample(3.0, 0.0), [0, 255, 0, 255]); // (1,0) green
-    assert_eq!(wrap.sample(-1.0, 0.0), [0, 255, 0, 255]); // wraps to (1,0)
+    assert_eq!(wrap.sample(2.0, 0.0).unwrap(), [255, 0, 0, 255]); // (0,0) red
+    assert_eq!(wrap.sample(3.0, 0.0).unwrap(), [0, 255, 0, 255]); // (1,0) green
+    assert_eq!(wrap.sample(-1.0, 0.0).unwrap(), [0, 255, 0, 255]); // wraps to (1,0)
 }
 
 
@@ -667,7 +672,7 @@ fn texture_mask_mirror_and_clamp_follow_public_coordinate_sequences() {
     texture.mask_s = 2;
     assert_eq!(
         (0..8)
-            .map(|s| texture.sample(s as f32, 0.0)[0])
+            .map(|s| texture.sample(s as f32, 0.0).unwrap()[0])
             .collect::<Vec<_>>(),
         [0, 1, 2, 3, 0, 1, 2, 3]
     );
@@ -675,7 +680,7 @@ fn texture_mask_mirror_and_clamp_follow_public_coordinate_sequences() {
     texture.mirror_s = true;
     assert_eq!(
         (0..8)
-            .map(|s| texture.sample(s as f32, 0.0)[0])
+            .map(|s| texture.sample(s as f32, 0.0).unwrap()[0])
             .collect::<Vec<_>>(),
         [0, 1, 2, 3, 3, 2, 1, 0],
         "Programming Manual Chapter 13 mask=2 mirror sequence"
@@ -687,7 +692,7 @@ fn texture_mask_mirror_and_clamp_follow_public_coordinate_sequences() {
     clamp_after_one_mirror.clamp_s = true;
     assert_eq!(
         (8..16)
-            .map(|s| clamp_after_one_mirror.sample(s as f32, 0.0)[0])
+            .map(|s| clamp_after_one_mirror.sample(s as f32, 0.0).unwrap()[0])
             .collect::<Vec<_>>(),
         [0, 1, 2, 3, 3, 3, 3, 3],
         "clamp must freeze the input at SH before mirror/mask addressing"
@@ -700,11 +705,11 @@ fn texture_shift_decodes_public_right_and_left_ranges() {
     let mut texture = indexed_texture(64);
     texture.clamp_s = true;
     texture.shift_s = 1;
-    assert_eq!(texture.sample(6.0, 0.0)[0], 3);
+    assert_eq!(texture.sample(6.0, 0.0).unwrap()[0], 3);
     texture.shift_s = 11;
-    assert_eq!(texture.sample(1.0, 0.0)[0], 32);
+    assert_eq!(texture.sample(1.0, 0.0).unwrap()[0], 32);
     texture.shift_s = 15;
-    assert_eq!(texture.sample(3.0, 0.0)[0], 6);
+    assert_eq!(texture.sample(3.0, 0.0).unwrap()[0], 6);
 }
 
 
@@ -799,7 +804,7 @@ fn color_image_transition_matrix_admits_every_public_pair() {
     for from in ColorImageLayout::ALL {
         for to in ColorImageLayout::ALL {
             assert_eq!(
-                image(from).transition_to(image(to)),
+                image(from).transition_to(image(to)).unwrap(),
                 ColorImageLayoutTransition { from, to }
             );
         }
@@ -808,9 +813,8 @@ fn color_image_transition_matrix_admits_every_public_pair() {
 
 
 #[test]
-#[should_panic(expected = "unsupported destination color-image layout")]
-fn color_image_transition_traps_an_unsupported_destination() {
-    ColorImage {
+fn color_image_transition_refuses_an_unsupported_destination() {
+    let result = ColorImage {
         format: ColorImage::RGBA_FORMAT,
         size: ColorImage::BITS_16,
         width: 1,
@@ -822,6 +826,10 @@ fn color_image_transition_traps_an_unsupported_destination() {
         width: 1,
         address: 0,
     });
+    assert_eq!(
+        refusal(result),
+        "unsupported destination color-image layout: format=2 size=2"
+    );
 }
 
 
@@ -859,8 +867,8 @@ fn tmem_storage_matches_public_odd_row_and_rgba32_bank_layouts() {
     assert_eq!(&storage.bytes[0..2], &[0x11, 0x22]);
     // Row 1 logical byte 8 is exchanged into the upper 32-bit long.
     assert_eq!(&storage.bytes[12..14], &[0x33, 0x44]);
-    assert_eq!(storage.read_texel(rgba16, 0, 0, G_IM_SIZ_16B), 0x1122);
-    assert_eq!(storage.read_texel(rgba16, 0, 1, G_IM_SIZ_16B), 0x3344);
+    assert_eq!(storage.read_texel(rgba16, 0, 0, G_IM_SIZ_16B).unwrap(), 0x1122);
+    assert_eq!(storage.read_texel(rgba16, 0, 1, G_IM_SIZ_16B).unwrap(), 0x3344);
 
     let mut storage = Tmem::default();
     let rgba32 = Tile {
@@ -881,8 +889,8 @@ fn tmem_storage_matches_public_odd_row_and_rgba32_bank_layouts() {
         &storage.bytes[TMEM_HALF_BYTES + 12..TMEM_HALF_BYTES + 14],
         &[0x77, 0x88]
     );
-    assert_eq!(storage.read_texel(rgba32, 0, 0, G_IM_SIZ_32B), 0x1122_3344);
-    assert_eq!(storage.read_texel(rgba32, 0, 1, G_IM_SIZ_32B), 0x5566_7788);
+    assert_eq!(storage.read_texel(rgba32, 0, 0, G_IM_SIZ_32B).unwrap(), 0x1122_3344);
+    assert_eq!(storage.read_texel(rgba32, 0, 1, G_IM_SIZ_32B).unwrap(), 0x5566_7788);
 
     let mut storage = Tmem::default();
     let i4 = Tile {
@@ -918,7 +926,7 @@ fn read_byte_context_closure_is_not_evaluated_on_a_valid_read() {
     let byte = storage.read_byte(0, false, 0xff, || {
         evaluated.set(true);
         "should-not-be-built".to_string()
-    });
+    }).unwrap();
     assert_eq!(byte, 0x11);
     assert!(
         !evaluated.get(),
@@ -931,10 +939,8 @@ fn read_byte_context_closure_is_not_evaluated_on_a_valid_read() {
 fn lazy_context_preserves_exact_uninitialized_read_diagnostics() {
     let storage = Tmem::default();
     assert_eq!(
-        panic_text(|| {
-            let _ = storage.read_byte(0, false, 0xff, || "diag-marker-42".to_owned());
-        }),
-        "assertion `left == right` failed: diag-marker-42 reads uninitialized TMEM bits at byte 0x000\n  left: 0\n right: 255"
+        refusal(storage.read_byte(0, false, 0xff, || "diag-marker-42".to_owned())),
+        "diag-marker-42 reads uninitialized TMEM bits at byte 0x000: 0x00 of 0xff loaded"
     );
 
     let tile = Tile {
@@ -944,16 +950,12 @@ fn lazy_context_preserves_exact_uninitialized_read_diagnostics() {
         ..Default::default()
     };
     assert_eq!(
-        panic_text(|| {
-            let _ = storage.read_texel(tile, 3, 0, G_IM_SIZ_16B);
-        }),
-        "assertion `left == right` failed: tile at TMEM word 0 texel (3, 0) reads uninitialized TMEM bits at byte 0x006\n  left: 0\n right: 255"
+        refusal(storage.read_texel(tile, 3, 0, G_IM_SIZ_16B)),
+        "tile at TMEM word 0 texel (3, 0) reads uninitialized TMEM bits at byte 0x006: 0x00 of 0xff loaded"
     );
     assert_eq!(
-        panic_text(|| {
-            let _ = storage.read_tlut(7, 2);
-        }),
-        "assertion `left == right` failed: TLUT index 7 reads uninitialized TMEM bits at byte 0x838\n  left: 0\n right: 255"
+        refusal(storage.read_tlut(7, 2)),
+        "TLUT index 7 reads uninitialized TMEM bits at byte 0x838: 0x00 of 0xff loaded"
     );
 
     let yuv = TmemTexture::new(
@@ -968,10 +970,8 @@ fn lazy_context_preserves_exact_uninitialized_read_diagnostics() {
         0,
     );
     assert_eq!(
-        panic_text(|| {
-            let _ = yuv.sample(2, 4);
-        }),
-        "assertion `left == right` failed: YUV tile at TMEM word 3 texel (2, 4) reads uninitialized TMEM bits at byte 0x03a\n  left: 0\n right: 255"
+        refusal(yuv.sample(2, 4)),
+        "YUV tile at TMEM word 3 texel (2, 4) reads uninitialized TMEM bits at byte 0x03a: 0x00 of 0xff loaded"
     );
 }
 
@@ -987,8 +987,8 @@ fn lazy_context_preserves_all_read_texel_values() {
     };
     storage.write_texel(i4, 0, 0, false, G_IM_SIZ_4B, 0x0a);
     storage.write_texel(i4, 1, 0, false, G_IM_SIZ_4B, 0x05);
-    assert_eq!(storage.read_texel(i4, 0, 0, G_IM_SIZ_4B), 0x0a);
-    assert_eq!(storage.read_texel(i4, 1, 0, G_IM_SIZ_4B), 0x05);
+    assert_eq!(storage.read_texel(i4, 0, 0, G_IM_SIZ_4B).unwrap(), 0x0a);
+    assert_eq!(storage.read_texel(i4, 1, 0, G_IM_SIZ_4B).unwrap(), 0x05);
 
     let mut storage = Tmem::default();
     let i8 = Tile {
@@ -998,7 +998,7 @@ fn lazy_context_preserves_all_read_texel_values() {
         ..Default::default()
     };
     storage.write_texel(i8, 0, 0, false, G_IM_SIZ_8B, 0xab);
-    assert_eq!(storage.read_texel(i8, 0, 0, G_IM_SIZ_8B), 0xab);
+    assert_eq!(storage.read_texel(i8, 0, 0, G_IM_SIZ_8B).unwrap(), 0xab);
 
     let mut storage = Tmem::default();
     let rgba16 = Tile {
@@ -1009,8 +1009,8 @@ fn lazy_context_preserves_all_read_texel_values() {
     };
     storage.write_texel(rgba16, 0, 0, false, G_IM_SIZ_16B, 0xBEEF);
     storage.write_texel(rgba16, 1, 0, false, G_IM_SIZ_16B, 0xF00D);
-    assert_eq!(storage.read_texel(rgba16, 0, 0, G_IM_SIZ_16B), 0xBEEF);
-    assert_eq!(storage.read_texel(rgba16, 1, 0, G_IM_SIZ_16B), 0xF00D);
+    assert_eq!(storage.read_texel(rgba16, 0, 0, G_IM_SIZ_16B).unwrap(), 0xBEEF);
+    assert_eq!(storage.read_texel(rgba16, 1, 0, G_IM_SIZ_16B).unwrap(), 0xF00D);
 
     let mut storage = Tmem::default();
     let rgba32 = Tile {
@@ -1020,7 +1020,7 @@ fn lazy_context_preserves_all_read_texel_values() {
         ..Default::default()
     };
     storage.write_texel(rgba32, 0, 0, false, G_IM_SIZ_32B, 0x0123_4567);
-    assert_eq!(storage.read_texel(rgba32, 0, 0, G_IM_SIZ_32B), 0x0123_4567);
+    assert_eq!(storage.read_texel(rgba32, 0, 0, G_IM_SIZ_32B).unwrap(), 0x0123_4567);
 }
 
 
@@ -1040,8 +1040,8 @@ fn yuv_tmem_splits_chroma_low_and_luma_high() {
         &[0x10, 0x30]
     );
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 0);
-    assert_eq!(texture.sample(0, 0), [0x10, 0x20, 0x40, 255]);
-    assert_eq!(texture.sample(1, 0), [0x30, 0x20, 0x40, 255]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [0x10, 0x20, 0x40, 255]);
+    assert_eq!(texture.sample(1, 0).unwrap(), [0x30, 0x20, 0x40, 255]);
 }
 
 #[test]
@@ -1087,8 +1087,8 @@ fn load_and_render_tiles_share_snapshotted_tmem_beyond_extent() {
         ..Default::default()
     };
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("render tile must bind TMEM");
-    assert_eq!(texture.sample(0.0, 0.0), [255, 0, 0, 255]);
-    assert_eq!(texture.sample(3.0, 0.0), [255, 255, 255, 255]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(3.0, 0.0).unwrap(), [255, 255, 255, 255]);
 
     std::rc::Rc::make_mut(&mut tex.tmem).write_texel(
         tex.tiles[0],
@@ -1099,12 +1099,12 @@ fn load_and_render_tiles_share_snapshotted_tmem_beyond_extent() {
         0x003f,
     );
     assert_eq!(
-        texture.sample(0.0, 0.0),
+        texture.sample(0.0, 0.0).unwrap(),
         [255, 0, 0, 255],
         "a later TMEM load must not mutate an emitted primitive"
     );
     let reloaded = bind_texture_set(&tex, 0, 0, 0).expect("reloaded tile must bind");
-    assert_eq!(reloaded.sample(0.0, 0.0), [0, 0, 255, 255]);
+    assert_eq!(reloaded.sample(0.0, 0.0).unwrap(), [0, 0, 255, 255]);
 }
 
 
@@ -1134,7 +1134,7 @@ fn wrapped_tile_accepts_an_origin_above_its_unused_clamp_bound() {
     let texture = texture_for_tile(&tex, 1, 0, &tex.tmem)
         .expect("wrap mask, not unused clamp bounds, defines tile validity");
     assert_eq!(texture.height, 32);
-    assert_eq!(texture.sample(0.0, 0.0), [0x7f; 4]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [0x7f; 4]);
 }
 
 
@@ -1179,7 +1179,7 @@ fn ci4_samples_quadricated_tlut_at_palette_bank_address() {
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_4B, 1);
     storage.write_tlut(256, 0x21, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
-    assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [255, 0, 0, 255]);
 }
 
 
@@ -1197,9 +1197,9 @@ fn i16_uses_both_bytes_without_a_tlut_and_the_high_index_with_one() {
     storage.write_tlut(256, 0x12, 0xf801).unwrap();
     let storage = std::rc::Rc::new(storage);
     let indexed = TmemTexture::new(storage.clone(), tile, 2);
-    assert_eq!(indexed.sample(0, 0), [255, 0, 0, 255]);
+    assert_eq!(indexed.sample(0, 0).unwrap(), [255, 0, 0, 255]);
     let direct = TmemTexture::new(storage, tile, 0);
-    assert_eq!(direct.sample(0, 0), [0x12, 0xf0, 0x12, 0xf0]);
+    assert_eq!(direct.sample(0, 0).unwrap(), [0x12, 0xf0, 0x12, 0xf0]);
 }
 
 
@@ -1216,7 +1216,7 @@ fn tlut_disabled_ci16_samples_its_two_bytes_as_iaia() {
     };
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x12f0);
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 0);
-    assert_eq!(texture.sample(0, 0), [0x12, 0xf0, 0x12, 0xf0]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [0x12, 0xf0, 0x12, 0xf0]);
 }
 
 
@@ -1238,7 +1238,7 @@ fn tlut_mode_palettizes_eight_bit_texels_regardless_of_tile_format() {
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_8B, 0x42);
     storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
-    assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [255, 0, 0, 255]);
 }
 
 
@@ -1275,7 +1275,7 @@ fn tlut_mode_palettizes_sixteen_bit_texels_through_the_high_byte() {
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x42ff);
     storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
-    assert_eq!(texture.sample(0, 0), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -1299,7 +1299,7 @@ fn tlut_mode_sixteen_bit_ignores_the_low_byte_and_the_declared_format() {
             storage.write_tlut(256, 0x42, 0xf801).unwrap();
             let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
             assert_eq!(
-                texture.sample(0, 0),
+                texture.sample(0, 0).unwrap(),
                 [255, 0, 0, 255],
                 "fmt {fmt} with low byte {low:#04x} must palettize through index 0x42"
             );
@@ -1322,11 +1322,10 @@ fn tlut_mode_sixteen_bit_honors_the_ia16_palette_mode() {
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x42ff);
     storage.write_tlut(256, 0x42, 0x807f).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 3);
-    assert_eq!(texture.sample(0, 0), [0x80, 0x80, 0x80, 0x7f]);
+    assert_eq!(texture.sample(0, 0).unwrap(), [0x80, 0x80, 0x80, 0x7f]);
 }
 
 #[test]
-#[should_panic(expected = "texture-LUT sampling of a 0-coded 3b tile")]
 fn tlut_mode_still_refuses_thirty_two_bit_texels() {
     // The 32-bit index byte would have to be re-derived against the RGBA32
     // low/high bank split, and no title in this corpus reaches it. The
@@ -1343,7 +1342,11 @@ fn tlut_mode_still_refuses_thirty_two_bit_texels() {
     storage.write_texel(tile, 0, 0, false, G_IM_SIZ_32B, 0x42ff_1234);
     storage.write_tlut(256, 0x42, 0xf801).unwrap();
     let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 2);
-    let _ = texture.sample(0, 0);
+    let result = texture.sample(0, 0);
+    assert_eq!(
+        refusal(result),
+        "texture-LUT sampling of a 0-coded 3b tile at TMEM word 0 is unsupported"
+    );
 }
 
 #[test]
@@ -1391,8 +1394,8 @@ fn load_tile_uses_settimg_stride_and_tile_coordinate_origin() {
         decoded.texels.as_slice(),
         &[60, 61, 62, 255, 70, 71, 72, 255]
     );
-    assert_eq!(decoded.sample(2.0, 1.0), [60, 61, 62, 255]);
-    assert_eq!(decoded.sample(3.0, 1.0), [70, 71, 72, 255]);
+    assert_eq!(decoded.sample(2.0, 1.0).unwrap(), [60, 61, 62, 255]);
+    assert_eq!(decoded.sample(3.0, 1.0).unwrap(), [70, 71, 72, 255]);
 }
 
 #[test]
@@ -1434,8 +1437,8 @@ fn load_tile_preserves_equal_fractional_bounds_as_subtexel_origin() {
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("fractional tile must bind");
     assert_eq!(texture.origin_s, 1.25);
     assert_eq!(texture.origin_t, 0.5);
-    assert_eq!(texture.sample(1.25, 0.5), [20, 20, 20, 20]);
-    assert_eq!(texture.sample(2.25, 0.5), [30, 30, 30, 30]);
+    assert_eq!(texture.sample(1.25, 0.5).unwrap(), [20, 20, 20, 20]);
+    assert_eq!(texture.sample(2.25, 0.5).unwrap(), [30, 30, 30, 30]);
 }
 
 #[test]
@@ -1464,7 +1467,7 @@ fn load_tile_unequal_fractional_edges_select_integer_span_and_retain_bounds() {
     .unwrap();
     assert_eq!((tex.tiles[0].uls, tex.tiles[0].lrs), (0, 2));
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("fractional tile must bind");
-    assert_eq!(texture.sample(0.0, 0.0), [0x7f; 4]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [0x7f; 4]);
 }
 
 #[test]
@@ -1507,8 +1510,8 @@ fn load_tile_uses_rgba32_load_tile_for_split_storage() {
         ..Default::default()
     };
     let texture = bind_texture_set(&tex, 0, 0, 0).expect("RGBA32 tile must bind");
-    assert_eq!(texture.sample(0.0, 0.0), [0x10, 0x20, 0x30, 0x40]);
-    assert_eq!(texture.sample(1.0, 0.0), [0x50, 0x60, 0x70, 0x80]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [0x10, 0x20, 0x30, 0x40]);
+    assert_eq!(texture.sample(1.0, 0.0).unwrap(), [0x50, 0x60, 0x70, 0x80]);
 }
 
 
@@ -1687,7 +1690,7 @@ fn rgba32_load_block_packs_every_source_word_into_contiguous_half_slots() {
     for t in 0..HEIGHT {
         for s in 0..WIDTH {
             assert_eq!(
-                texture.sample(s as f32, t as f32),
+                texture.sample(s as f32, t as f32).unwrap(),
                 texel(t * WIDTH + s),
                 "texel ({s}, {t})"
             );
@@ -2004,7 +2007,7 @@ fn load_block_with_odd_tl_writes_unexchanged_and_reads_back_through_a_zero_origi
     };
     for x in 0..4 {
         assert_eq!(
-            tex.tmem.read_texel(render, x, 0, G_IM_SIZ_16B),
+            tex.tmem.read_texel(render, x, 0, G_IM_SIZ_16B).unwrap(),
             u32::from(read_u16(&rdram, source + x * 2)),
             "render tile row 0 texel {x}"
         );
@@ -2219,7 +2222,7 @@ fn bilinear_tmem_ignores_unwritten_corners_outside_the_selected_triangle() {
         (0b1110, 0.75, [128, 191, 191, 255]),
     ] {
         assert_eq!(
-            sparse_rgba16_cell(written).sample_filtered(fraction, fraction, TextureFilter::Bilinear),
+            sparse_rgba16_cell(written).sample_filtered(fraction, fraction, TextureFilter::Bilinear).unwrap(),
             expected,
         );
     }
@@ -2236,7 +2239,7 @@ fn bilinear_tmem_ignores_zero_weights_on_axes_and_diagonal() {
         (0b0110, 0.25, 0.75, [0, 64, 191, 255]),
     ] {
         assert_eq!(
-            sparse_rgba16_cell(written).sample_filtered(s, t, TextureFilter::Bilinear),
+            sparse_rgba16_cell(written).sample_filtered(s, t, TextureFilter::Bilinear).unwrap(),
             expected,
             "s={s} t={t}",
         );
@@ -2250,8 +2253,8 @@ fn bilinear_tmem_visits_each_contributing_corner_once_across_the_fraction_grid()
             let mut reads = [0; 4];
             filter_three_nearest_s10_5(sf, tf, |x, y| {
                 reads[(2 * y + x) as usize] += 1;
-                [0; 4]
-            });
+                Ok([0; 4])
+            }).unwrap();
             let expected = [sf + tf < 32, sf > 0, tf > 0, sf + tf > 32];
             assert_eq!(reads, expected.map(u8::from), "sf={sf} tf={tf}");
         }
@@ -2269,9 +2272,7 @@ fn filtered_tmem_requires_every_contributing_corner() {
     ] {
         let texture = sparse_rgba16_cell(0b1111 ^ (1 << missing));
         for filter in [TextureFilter::Bilinear, TextureFilter::Average] {
-            let error = panic_text(|| {
-                texture.sample_filtered(s, t, filter);
-            });
+            let error = refusal(texture.sample_filtered(s, t, filter));
             assert!(error.contains("reads uninitialized TMEM bits"), "{error}");
         }
     }
@@ -2294,7 +2295,7 @@ fn texrect_lod_detail_fraction_follows_the_quantized_neighbor() {
             },
             (s + step, 0.0),
             (s, 0.0),
-        )
+        ).unwrap()
     };
     assert_eq!(at(0.0), TextureLodSelection { tile0: 7, tile1: 0, fraction: 31.0 / 32.0 });
     assert_eq!(at(step), TextureLodSelection { tile0: 0, tile1: 0, fraction: 0.0 });

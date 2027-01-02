@@ -910,15 +910,12 @@ pub(super) fn indexed_texture(width: u32) -> Texture {
 }
 
 
-pub(super) fn panic_text(f: impl FnOnce()) -> String {
-    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .expect_err("operation did not panic");
-    match payload.downcast::<String>() {
-        Ok(text) => *text,
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(text) => (*text).to_owned(),
-            Err(_) => panic!("panic payload was not text"),
-        },
+/// The reason a fallible sampling call refused its input.
+pub(super) fn refusal<T>(result: Result<T, impl Into<RenderError>>) -> String {
+    match result.map_err(Into::into) {
+        Err(RenderError::Backend { backend: "reference", reason }) => reason,
+        Err(error) => panic!("unexpected error kind: {error:?}"),
+        Ok(_) => panic!("invalid sampling input was accepted"),
     }
 }
 

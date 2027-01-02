@@ -504,10 +504,10 @@ fn display_list_rgba32_image_through_sixteen_bit_load_tile_reads_four_linear_tex
         panic!("expected texture rectangle, got {:?}", ops[0]);
     };
     let texture = rectangle.texture.as_ref().expect("RGBA16 tile must bind");
-    assert_eq!(texture.sample(0.0, 0.0), [255, 0, 0, 255]);
-    assert_eq!(texture.sample(1.0, 0.0), [0, 255, 0, 255]);
-    assert_eq!(texture.sample(2.0, 0.0), [0, 0, 255, 255]);
-    assert_eq!(texture.sample(3.0, 0.0), [255; 4]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(1.0, 0.0).unwrap(), [0, 255, 0, 255]);
+    assert_eq!(texture.sample(2.0, 0.0).unwrap(), [0, 0, 255, 255]);
+    assert_eq!(texture.sample(3.0, 0.0).unwrap(), [255; 4]);
 }
 
 // --- Viewport mapping (priority 1) ----------------------------------
@@ -865,7 +865,7 @@ fn rdp_registers_tiles_and_tmem_survive_f3dex2_task_boundaries() {
             .texture
             .as_ref()
             .expect("task-two G_TEXTURE must bind task-one TMEM")
-            .sample(0.0, 0.0),
+            .sample(0.0, 0.0).unwrap(),
         [255, 0, 0, 255]
     );
     assert!(!rdp_state.tex.tex_enabled, "task commit clears RSP state");

@@ -66,7 +66,7 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     ) {
         Ok(layout) => layout,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "try_dispatch_raw_dpc_via_session",
                 format!("try_dispatch_raw_dpc_via_session: {error}"),
             ));
@@ -118,7 +118,7 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
             bytes_available,
             ..
         }) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "try_dispatch_raw_dpc_via_session",
                 format!(
                     "try_dispatch_raw_dpc_via_session: a dispatched stream ends inside the command at \
@@ -128,7 +128,7 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
             ));
         }
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "try_dispatch_raw_dpc_via_session",
                 format!("try_dispatch_raw_dpc_via_session: {error}"),
             ));
@@ -154,7 +154,7 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
             host.device_fabric
                 .preflight_dp_full_sync(fn64_runtime::Cycles::new(1))
         }) {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "try_dispatch_raw_dpc_via_session",
                 format!("try_dispatch_raw_dpc_via_session: DP FullSync completion: {error}"),
             ));
@@ -280,7 +280,7 @@ fn dispatch_owned_raw_dpc_capture_via_session(
     let planned = match planned_result {
         Ok(planned) => planned,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "plan_raw_dpc",
                 format!("plan_raw_dpc: {error}"),
             ));
@@ -358,7 +358,7 @@ fn dispatch_owned_raw_dpc_capture_via_session(
     let bound = match bound_result {
         Ok(bound) => bound,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "finalize_and_submit",
                 format!("finalize_and_submit: {error}"),
             ));
@@ -377,7 +377,7 @@ fn dispatch_owned_raw_dpc_capture_via_session(
     let prepared = match prepared_result {
         Ok(prepared) => prepared,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "execute_raw_dpc",
                 format!("execute_raw_dpc: {error}"),
             ));

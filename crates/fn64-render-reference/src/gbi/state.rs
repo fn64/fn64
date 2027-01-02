@@ -8,6 +8,7 @@
 use fn64_render::{
     GeometryUcodeProfile, RenderError, TaskAdmissionGeneration,
 };
+use crate::RasterFault;
 use sha2::Digest;
 use super::*;
 use super::wire::*;
@@ -594,9 +595,9 @@ pub(crate) struct TmemTexture {
     /// every pixel.
     ///
     /// Filled lazily rather than eagerly: `G_LOADTLUT` need not populate all
-    /// 256 entries, and an eager pass would read -- and trap on -- entries the
+    /// 256 entries, and an eager pass would read -- and refuse -- entries the
     /// primitive never samples. Per-index laziness keeps the uninitialized-
-    /// TMEM assert firing for exactly the indices the old code validated.
+    /// TMEM refusal to exactly the indices a texel selects.
     palette: Box<TlutCache>,
 }
 
@@ -644,16 +645,16 @@ impl TmemTexture {
     }
 
     /// Decode TLUT `index`, reusing this view's memo. Identical in value to
-    /// `Tmem::read_tlut`, including its uninitialized-TMEM trap on the first
+    /// `Tmem::read_tlut`, including its uninitialized-TMEM refusal on every
     /// access to any given index.
     #[inline]
-    fn tlut_color(&self, index: usize) -> [u8; 4] {
+    fn tlut_color(&self, index: usize) -> Result<[u8; 4], RasterFault> {
         assert!(
             index < 256,
             "CI texel index {index} exceeds the 256-entry TLUT"
         );
         if let Some(color) = self.palette.entries[index].get() {
-            return color;
+            return Ok(color);
         }
         self.tlut_color_miss(index)
     }
@@ -661,26 +662,22 @@ impl TmemTexture {
     /// The cold half of `tlut_color`, kept out of line so the hit path stays
     /// a load, a compare, and a return at every call site.
     #[cold]
-    fn tlut_color_miss(&self, index: usize) -> [u8; 4] {
-        let color = self.storage.read_tlut(index, self.texture_lut);
+    fn tlut_color_miss(&self, index: usize) -> Result<[u8; 4], RasterFault> {
+        let color = self.storage.read_tlut(index, self.texture_lut)?;
         self.palette.entries[index].set(Some(color));
-        color
+        Ok(color)
     }
 }
 
-/// The uninitialized-TMEM trap, out of line so `Tmem::read_byte` can inline.
-///
-/// Reproduces `assert_eq!(valid & mask, mask, ..)`'s message byte for byte --
-/// `gbi::tests::group4` asserts the exact panic text, and that diagnostic is
-/// the reason TMEM carries a validity mask at all.
+/// The uninitialized-TMEM refusal, out of line so `Tmem::read_byte` can inline.
+/// This diagnostic is the reason TMEM carries a validity mask at all.
 #[cold]
 #[inline(never)]
-fn uninitialized_tmem_read(context: String, address: usize, valid: u8, mask: u8) -> ! {
-    panic!(
-        "assertion `left == right` failed: {context} reads uninitialized TMEM bits at byte {address:#05x}\n  left: {}\n right: {}",
+fn uninitialized_tmem_read(context: String, address: usize, valid: u8, mask: u8) -> RasterFault {
+    RasterFault::rejected(format!(
+        "{context} reads uninitialized TMEM bits at byte {address:#05x}: {:#04x} of {mask:#04x} loaded",
         valid & mask,
-        mask
-    );
+    ))
 }
 
 impl Tmem {
@@ -711,7 +708,7 @@ impl Tmem {
     }
 
     /// `context` is a lazy diagnostic evaluated ONLY on the uninitialized-read
-    /// panic path. Passing a closure (not a formatted `&str`) keeps the
+    /// error path. Passing a closure (not a formatted `&str`) keeps the
     /// per-texel hot loop from allocating/formatting a context string on every
     /// valid read -- a live profile showed that eager formatting dominating the
     /// software rasterizer's texel fetch. `FnOnce` avoids any dynamic dispatch.
@@ -720,7 +717,7 @@ impl Tmem {
     /// called one to four times per texel, and bilinear filtering multiplies
     /// that by four again per pixel. Inlining lets the caller keep the
     /// physical address in a register across a multi-byte texel; keeping the
-    /// panic formatting out of line stops it from inflating the inlined body.
+    /// error formatting out of line stops it from inflating the inlined body.
     #[inline]
     pub(super) fn read_byte(
         &self,
@@ -728,12 +725,17 @@ impl Tmem {
         odd_row: bool,
         mask: u8,
         context: impl FnOnce() -> String,
-    ) -> u8 {
+    ) -> Result<u8, RasterFault> {
         let address = Self::physical_byte(logical, odd_row);
         if self.valid[address] & mask != mask {
-            uninitialized_tmem_read(context(), address, self.valid[address], mask);
+            return Err(uninitialized_tmem_read(
+                context(),
+                address,
+                self.valid[address],
+                mask,
+            ));
         }
-        self.bytes[address]
+        Ok(self.bytes[address])
     }
 
     #[inline]
@@ -800,7 +802,13 @@ impl Tmem {
     }
 
     #[inline]
-    pub(super) fn read_texel(&self, tile: Tile, x: usize, row: usize, size: u8) -> u32 {
+    pub(super) fn read_texel(
+        &self,
+        tile: Tile,
+        x: usize,
+        row: usize,
+        size: u8,
+    ) -> Result<u32, RasterFault> {
         let base = Self::row_base(tile, row);
         // Tile-relative row parity, the rule every load writes with
         // (`tmem.rs` `odd_transfer_row`).
@@ -809,36 +817,37 @@ impl Tmem {
         // `tmem`, `x`, `row` are Copy, so a fresh closure per call is free.
         let tmem = tile.tmem;
         let ctx = || format!("tile at TMEM word {tmem} texel ({x}, {row})");
-        match size {
+        Ok(match size {
             G_IM_SIZ_4B => {
                 let high = x.is_multiple_of(2);
                 let mask = if high { 0xf0 } else { 0x0f };
-                let byte = self.read_byte(base + x / 2, odd_row, mask, ctx);
+                let byte = self.read_byte(base + x / 2, odd_row, mask, ctx)?;
                 u32::from(if high { byte >> 4 } else { byte & 0x0f })
             }
-            G_IM_SIZ_8B => u32::from(self.read_byte(base + x, odd_row, 0xff, ctx)),
+            G_IM_SIZ_8B => u32::from(self.read_byte(base + x, odd_row, 0xff, ctx)?),
             G_IM_SIZ_16B => {
                 let bytes = [
-                    self.read_byte(base + x * 2, odd_row, 0xff, ctx),
-                    self.read_byte(base + x * 2 + 1, odd_row, 0xff, ctx),
+                    self.read_byte(base + x * 2, odd_row, 0xff, ctx)?,
+                    self.read_byte(base + x * 2 + 1, odd_row, 0xff, ctx)?,
                 ];
                 u32::from(u16::from_be_bytes(bytes))
             }
             G_IM_SIZ_32B => {
-                assert!(
-                    usize::from(tile.tmem) * 8 < TMEM_HALF_BYTES,
-                    "32-bit texture sample base word {tmem} is outside low TMEM"
-                );
+                if usize::from(tile.tmem) * 8 >= TMEM_HALF_BYTES {
+                    return Err(RasterFault::rejected(format!(
+                        "32-bit texture sample base word {tmem} is outside low TMEM"
+                    )));
+                }
                 let low = (base + x * 2) & (TMEM_HALF_BYTES - 1);
                 u32::from_be_bytes([
-                    self.read_byte(low, odd_row, 0xff, ctx),
-                    self.read_byte(low + 1, odd_row, 0xff, ctx),
-                    self.read_byte(low + TMEM_HALF_BYTES, odd_row, 0xff, ctx),
-                    self.read_byte(low + TMEM_HALF_BYTES + 1, odd_row, 0xff, ctx),
+                    self.read_byte(low, odd_row, 0xff, ctx)?,
+                    self.read_byte(low + 1, odd_row, 0xff, ctx)?,
+                    self.read_byte(low + TMEM_HALF_BYTES, odd_row, 0xff, ctx)?,
+                    self.read_byte(low + TMEM_HALF_BYTES + 1, odd_row, 0xff, ctx)?,
                 ])
             }
             _ => unreachable!("RDP image size is a two-bit field"),
-        }
+        })
     }
 
     pub(super) fn write_tlut(
@@ -861,7 +870,7 @@ impl Tmem {
         Ok(())
     }
 
-    pub(super) fn read_tlut(&self, index: usize, mode: u8) -> [u8; 4] {
+    pub(super) fn read_tlut(&self, index: usize, mode: u8) -> Result<[u8; 4], RasterFault> {
         assert!(
             index < 256,
             "CI texel index {index} exceeds the 256-entry TLUT"
@@ -869,28 +878,28 @@ impl Tmem {
         let base = TMEM_HALF_BYTES + index * 8;
         let ctx = || format!("TLUT index {index}");
         let value = u16::from_be_bytes([
-            self.read_byte(base, false, 0xff, ctx),
-            self.read_byte(base + 1, false, 0xff, ctx),
+            self.read_byte(base, false, 0xff, ctx)?,
+            self.read_byte(base + 1, false, 0xff, ctx)?,
         ]);
         match mode {
-            2 => rgba5551_to_rgba8888(value),
-            3 => ia16_to_rgba8888((value >> 8) as u8, value as u8),
-            _ => crate::render_unsupported_panic(
+            2 => Ok(rgba5551_to_rgba8888(value)),
+            3 => Ok(ia16_to_rgba8888((value >> 8) as u8, value as u8)),
+            _ => Err(RasterFault::unsupported(
                 "render.gbi.texture-lut-mode",
                 format!("CI texture sampled with texture-LUT mode {mode}, expected RGBA16 or IA16"),
-            ),
+            )),
         }
     }
 }
 
 impl TmemTexture {
     #[inline]
-    pub(super) fn raw_texel(&self, x: usize, y: usize) -> u32 {
+    pub(super) fn raw_texel(&self, x: usize, y: usize) -> Result<u32, RasterFault> {
         self.storage.read_texel(self.tile, x, y, self.tile.siz)
     }
 
     #[inline]
-    pub(super) fn sample(&self, x: usize, y: usize) -> [u8; 4] {
+    pub(super) fn sample(&self, x: usize, y: usize) -> Result<[u8; 4], RasterFault> {
         if self.tile.fmt == G_IM_FMT_YUV && self.tile.siz == G_IM_SIZ_16B {
             let base = Tmem::row_base(self.tile, y);
             let odd_row = y & 1 != 0;
@@ -899,13 +908,13 @@ impl TmemTexture {
             let ctx = || format!("YUV tile at TMEM word {tmem} texel ({x}, {y})");
             let low = base + pair * 2;
             let high = low + TMEM_HALF_BYTES;
-            let u = self.storage.read_byte(low, odd_row, 0xff, ctx);
-            let v = self.storage.read_byte(low + 1, odd_row, 0xff, ctx);
-            let luma = self.storage.read_byte(high + (x & 1), odd_row, 0xff, ctx);
-            return [luma, u, v, 255];
+            let u = self.storage.read_byte(low, odd_row, 0xff, ctx)?;
+            let v = self.storage.read_byte(low + 1, odd_row, 0xff, ctx)?;
+            let luma = self.storage.read_byte(high + (x & 1), odd_row, 0xff, ctx)?;
+            return Ok([luma, u, v, 255]);
         }
 
-        let raw = self.raw_texel(x, y);
+        let raw = self.raw_texel(x, y)?;
         // EN_TLUT is a pipeline mode, not a tile-format property. The n64brew
         // RDP pipeline page states it without qualification: "If tlut_en is
         // set in othermodes the final texel will be sourced from a palette
@@ -942,16 +951,18 @@ impl TmemTexture {
                 }
                 G_IM_SIZ_8B => return self.tlut_color(raw as usize),
                 G_IM_SIZ_16B => return self.tlut_color((raw >> 8) as usize),
-                _ => crate::render_unsupported_panic(
-                    "render.gbi.texture-lut-size",
-                    format!(
-                        "texture-LUT sampling of a {}-coded {}b tile at TMEM word {} is unsupported",
-                        self.tile.fmt, self.tile.siz, self.tile.tmem
-                    ),
-                ),
+                _ => {
+                    return Err(RasterFault::unsupported(
+                        "render.gbi.texture-lut-size",
+                        format!(
+                            "texture-LUT sampling of a {}-coded {}b tile at TMEM word {} is unsupported",
+                            self.tile.fmt, self.tile.siz, self.tile.tmem
+                        ),
+                    ));
+                }
             }
         }
-        match (self.tile.fmt, self.tile.siz) {
+        Ok(match (self.tile.fmt, self.tile.siz) {
             (G_IM_FMT_RGBA, G_IM_SIZ_16B) => rgba5551_to_rgba8888(raw as u16),
             (G_IM_FMT_RGBA, G_IM_SIZ_32B) => raw.to_be_bytes(),
             (G_IM_FMT_RGBA, G_IM_SIZ_8B) | (G_IM_FMT_I, G_IM_SIZ_8B) => i8_to_rgba8888(raw as u8),
@@ -962,7 +973,7 @@ impl TmemTexture {
             // The TLUT-enabled paths returned above; without the TLUT an
             // 8-bit index decodes as intensity (hardware's CI-as-I behavior)
             // and a 4-bit index still has no palette to resolve through --
-            // `read_tlut` keeps its loud mode trap for that case.
+            // `read_tlut` refuses the mode for that case.
             (G_IM_FMT_CI, G_IM_SIZ_8B) => i8_to_rgba8888(raw as u8),
             // Pinned RT64 TextureDecoder.hlsli:92-108 routes both I16
             // and CI16 to `sampleTMEMI16` with the TLUT disabled.
@@ -972,16 +983,18 @@ impl TmemTexture {
             }
             (G_IM_FMT_CI, G_IM_SIZ_4B) => {
                 let index = (usize::from(self.tile.palette) << 4) | raw as usize;
-                self.tlut_color(index)
+                self.tlut_color(index)?
             }
-            (format, size) => crate::render_unsupported_panic(
-                "render.gbi.texture-format",
-                format!(
-                    "TMEM tile uses unsupported texture format {format} size {size} at word {}",
-                    self.tile.tmem
-                ),
-            ),
-        }
+            (format, size) => {
+                return Err(RasterFault::unsupported(
+                    "render.gbi.texture-format",
+                    format!(
+                        "TMEM tile uses unsupported texture format {format} size {size} at word {}",
+                        self.tile.tmem
+                    ),
+                ));
+            }
+        })
     }
 }
 

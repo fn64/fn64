@@ -671,11 +671,11 @@ impl ReferenceBackend {
                 }
                 fb.set_primitive_depth(state.active_primitive_depth);
                 if state.decode_mode == DecodeMode::Simple {
-                    fb.draw_triangle(triangle);
+                    fb.try_draw_triangle(triangle)?;
                 } else if no_depth {
-                    fb.draw_triangle_no_depth_culled(triangle, triangle.cull);
+                    fb.try_draw_triangle_no_depth_culled(triangle, triangle.cull)?;
                 } else {
-                    fb.draw_triangle_culled(triangle, triangle.cull);
+                    fb.try_draw_triangle_culled(triangle, triangle.cull)?;
                 }
                 state.depth_dirty |= !no_depth && triangle.other_mode.depth_update_enabled();
                 state.dirty = true;
@@ -713,9 +713,9 @@ impl ReferenceBackend {
                 }
                 fb.set_primitive_depth(state.active_primitive_depth);
                 if no_depth {
-                    fb.draw_line_no_depth(line);
+                    fb.try_draw_line_no_depth(line)?;
                 } else {
-                    fb.draw_line(line);
+                    fb.try_draw_line(line)?;
                 }
                 state.dirty = true;
             }
@@ -759,9 +759,9 @@ impl ReferenceBackend {
                 }
                 fb.set_primitive_depth(state.active_primitive_depth);
                 if no_depth {
-                    fb.draw_raw_rdp_triangle_no_depth(triangle);
+                    fb.try_draw_raw_rdp_triangle_no_depth(triangle)?;
                 } else {
-                    fb.draw_raw_rdp_triangle(triangle);
+                    fb.try_draw_raw_rdp_triangle(triangle)?;
                 }
                 state.depth_dirty |= !no_depth && triangle.other_mode.depth_update_enabled();
                 state.dirty = true;
@@ -788,10 +788,6 @@ impl ReferenceBackend {
                     target.layout().is_some() && !target.is_unbacked_rdram(rdram.len());
                 let changes_target = state.active_target != Some(*target) || !state.target_loaded;
                 if changes_target {
-                    if let (Some(previous), Some(layout)) = (state.active_target, target.layout()) {
-                        let transition = previous.transition_to(*target);
-                        debug_assert_eq!(transition.to, layout);
-                    }
                     if state.depth_dirty {
                         if let Some(depth_target) = state.active_depth_image {
                             commit_rdp_depth_image(
@@ -900,12 +896,13 @@ impl ReferenceBackend {
                         .expect("reference framebuffer width exceeds u16"),
                     address: 0,
                 });
-                fb.draw_fill_rectangle(rectangle, target);
+                fb.set_primitive_depth(state.active_primitive_depth);
+                fb.try_draw_fill_rectangle(rectangle, target)?;
                 if rectangle.cycle_type == gbi::CycleType::Fill
                     && state.active_target.map(|target| target.address)
                         == state.active_depth_image.map(|target| target.address)
                 {
-                    fb.clear_depth_rectangle(rectangle);
+                    fb.try_clear_depth_rectangle(rectangle)?;
                     state.depth_dirty = true;
                 } else if rectangle.other_mode.depth_update_enabled() {
                     state.depth_dirty = true;
@@ -949,9 +946,9 @@ impl ReferenceBackend {
                 }
                 fb.set_primitive_depth(state.active_primitive_depth);
                 match rectangle.other_mode.cycle_type() {
-                    gbi::CycleType::Copy => fb.draw_copy_texture_rectangle(rectangle),
+                    gbi::CycleType::Copy => fb.try_draw_copy_texture_rectangle(rectangle)?,
                     gbi::CycleType::OneCycle | gbi::CycleType::TwoCycle => {
-                        fb.draw_texture_rectangle(rectangle)
+                        fb.try_draw_texture_rectangle(rectangle)?
                     }
                     // "In FILL mode this behaves identically to Fill
                     // Rectangle, the texturing properties are ignored."
@@ -968,7 +965,7 @@ impl ReferenceBackend {
                                 .expect("reference framebuffer width exceeds u16"),
                             address: 0,
                         });
-                        fb.draw_fill_rectangle(&rectangle.as_fill_cycle_rectangle(), target);
+                        fb.try_draw_fill_rectangle(&rectangle.as_fill_cycle_rectangle(), target)?;
                     }
                 }
                 state.depth_dirty |= rectangle.other_mode.depth_update_enabled();

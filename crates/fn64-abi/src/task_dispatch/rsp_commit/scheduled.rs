@@ -337,17 +337,32 @@ fn xbus_submission(
     fn64_render::OwnedRawDpcSubmission::from_ring_wrapped_xbus(segments)
 }
 
+/// Refuse an admitted range that no [`LiveDpcTransaction`] owns yet. The
+/// rollback cannot wait for the caller: nothing on its stack would cancel the
+/// token, and a parked guest keeps the DP busy for good.
+fn refuse_unowned_dpc_submission(
+    submission: fn64_runtime::DpcSubmission,
+    export: &'static str,
+    message: String,
+) -> crate::GuestCrashReport {
+    // host-invariant: the caller captured `submission` in this call and nothing has settled its token
+    with_host(|host| host.device_fabric.cancel_dpc_submission(submission.token))
+        .expect("refused raw DPC range must still own its transaction");
+    crate::guest_crash::record_fault(export, message)
+}
+
 /// Take the command that `words` ends inside off its end, or return `None`
-/// when the range is whole. A malformed opcode returns a typed recoverable
-/// guest fault.
+/// when the range is whole. A malformed opcode cancels `submission` and
+/// returns a typed recoverable guest fault.
 fn take_cut_raw_dpc_command(
-    start: u32,
+    submission: fn64_runtime::DpcSubmission,
     words: &mut Vec<u32>,
 ) -> Result<Option<CutRawDpcCommand>, crate::GuestCrashReport> {
     let scan = match fn64_render::count_raw_rdp_full_sync_sites(words) {
         Ok(scan) => scan,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(refuse_unowned_dpc_submission(
+                submission,
                 "dispatch_raw_rdp",
                 format!("dispatch_raw_rdp: {error}"),
             ));
@@ -363,7 +378,8 @@ fn take_cut_raw_dpc_command(
             let offset =
                 u32::try_from(command_start).expect("stalled raw-DPC command offset exceeds u32");
             Ok(Some(CutRawDpcCommand {
-                start: start
+                start: submission
+                    .start
                     .checked_add(offset)
                     .expect("stalled raw-DPC command address overflow"),
                 bytes_required,
@@ -426,7 +442,7 @@ pub(crate) unsafe fn try_dispatch_dpc_submission(
     // XBUS DMEM can change between END writes, so the bytes admitted with the
     // first END are the bytes that must be decoded.
     let mut words = unsafe { capture_raw_dpc_words(rdram, submission, retained_tail) };
-    let Some(cut) = take_cut_raw_dpc_command(submission.start, &mut words)? else {
+    let Some(cut) = take_cut_raw_dpc_command(submission, &mut words)? else {
         return unsafe { try_dispatch_whole_dpc_submission(rdram, submission, words) };
     };
     if cut.start == submission.start {
@@ -439,7 +455,8 @@ pub(crate) unsafe fn try_dispatch_dpc_submission(
     }) {
         Ok(whole) => whole,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(refuse_unowned_dpc_submission(
+                submission,
                 "dispatch_raw_rdp",
                 format!("splitting raw DPC transaction before a cut command: {error}"),
             ));
@@ -452,7 +469,7 @@ pub(crate) unsafe fn try_dispatch_dpc_submission(
     }) {
         Ok(rest) => rest,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "dispatch_raw_rdp",
                 format!("readmitting a cut raw DPC command: {error}"),
             ));
@@ -460,6 +477,45 @@ pub(crate) unsafe fn try_dispatch_dpc_submission(
     };
     cut.park(rest);
     Ok(())
+}
+
+/// Own an admitted range's captured words in the session's submission type.
+pub(crate) fn capture_admitted_dpc_words(
+    submission: fn64_runtime::DpcSubmission,
+    words: Vec<u32>,
+) -> Result<fn64_render::OwnedRawDpcSubmission, crate::GuestCrashReport> {
+    match submission.source {
+        fn64_runtime::DpcSubmissionSource::Rdram => {
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+                submission.start,
+                submission.end,
+                words,
+            )
+            .map_err(|error| {
+                refuse_unowned_dpc_submission(
+                    submission,
+                    "dispatch_raw_rdp",
+                    format!(
+                        "dispatch_raw_rdp: fabric-admitted DRAM range does not admit a T4 \
+                         capture: {error:?}"
+                    ),
+                )
+            })
+        }
+        fn64_runtime::DpcSubmissionSource::Dmem => {
+            let payload: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            xbus_submission(submission.start, &payload).map_err(|error| {
+                refuse_unowned_dpc_submission(
+                    submission,
+                    "dispatch_raw_rdp_xbus",
+                    format!(
+                        "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
+                         T4 capture: {error:?}"
+                    ),
+                )
+            })
+        }
+    }
 }
 
 /// Render and commit an admitted range that ends on a command boundary.
@@ -486,37 +542,7 @@ unsafe fn try_dispatch_whole_dpc_submission(
     // (which would cancel the still-wanted fabric submission), and rebuilt.
     let session_registered = RAW_DPC_SESSION.with(|cell| cell.borrow().is_some());
     if session_registered {
-        let owned_submission = match submission.source {
-            fn64_runtime::DpcSubmissionSource::Rdram => {
-                match fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words) {
-                    Ok(submission) => submission,
-                    Err(error) => {
-                        return Err(crate::guest_crash::raise_or_return_fault(
-                            "dispatch_raw_rdp",
-                            format!(
-                                "dispatch_raw_rdp: fabric-admitted DRAM range does not admit a T4 \
-                                 capture: {error:?}"
-                            ),
-                        ));
-                    }
-                }
-            }
-            fn64_runtime::DpcSubmissionSource::Dmem => {
-                let payload: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
-                match xbus_submission(start, &payload) {
-                    Ok(submission) => submission,
-                    Err(error) => {
-                        return Err(crate::guest_crash::raise_or_return_fault(
-                            "dispatch_raw_rdp_xbus",
-                            format!(
-                                "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
-                                 T4 capture: {error:?}"
-                            ),
-                        ));
-                    }
-                }
-            }
-        };
+        let owned_submission = capture_admitted_dpc_words(submission, words)?;
         let (transaction, ack) = LiveDpcTransaction::new(submission);
         // The session commits the fabric transaction and preflights FullSync.
         // This standalone submission has no RSP task to collect its evidence.
@@ -534,7 +560,7 @@ unsafe fn try_dispatch_whole_dpc_submission(
         record_rsp_rdp_observations(vec![observation]);
         if full_sync == fn64_render::DpFullSyncStatus::Reached {
             if let Err(error) = crate::pi::start_live_dp_full_sync() {
-                return Err(crate::guest_crash::raise_or_return_fault(
+                return Err(crate::guest_crash::record_fault(
                     "dispatch_raw_rdp",
                     format!("dispatch_raw_rdp: DP FullSync completion: {error}"),
                 ));

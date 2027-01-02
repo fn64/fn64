@@ -1434,7 +1434,7 @@ fn object_st_flips_reach_rectangle_matrix_and_rotating_paths() {
     };
     assert_eq!((rectangle.s, rectangle.dsdx), (3.0, -(1 << 10)));
     assert_eq!(
-        rectangle.texture.as_ref().unwrap().sample(rectangle.s, 0.0),
+        rectangle.texture.as_ref().unwrap().sample(rectangle.s, 0.0).unwrap(),
         [0, 0, 255, 255]
     );
     let RenderOp::TextureRectangle(relative) = &operations[1] else {

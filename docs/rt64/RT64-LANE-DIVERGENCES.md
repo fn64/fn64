@@ -1317,7 +1317,7 @@ unreachable today or blocked behind another row.
   four-bit TMEM loads are unsupported; load through a public 16-bit form."*
 - **reference** `crates/fn64-render-reference/src/gbi/tmem.rs:127-130`
   (`source_texel` 4-bit via `packed_nibble`), `:154`
-  (`assert_texture_source_range` 4-bit byte count), `:232-249` (the generic
+  (`check_texture_source_range` 4-bit byte count), `:232-249` (the generic
   LoadTile loop passes `timg_siz` through unchanged, so 4-bit works), and
   `crates/fn64-render-reference/src/gbi/state.rs:757-759` (`write_texel`
   `G_IM_SIZ_4B` → `write_nibble` with per-nibble validity masking).

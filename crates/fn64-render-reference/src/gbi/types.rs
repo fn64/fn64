@@ -5,6 +5,8 @@
 // imports; see the file-split PR notes.
 #![allow(unused_imports)]
 
+use crate::RasterFault;
+use fn64_render::RenderError;
 use sha2::Digest;
 use std::fmt::Write as _;
 use super::*;
@@ -933,7 +935,7 @@ pub(crate) struct TextureLodSelection {
 /// not trap. Match that here: quantize to the containing 1/32-texel cell and
 /// wrap the integer into the S10.5 register width, rather than panicking on a
 /// coordinate hardware handles routinely. A non-finite coordinate is still a
-/// genuine unsupported condition (no valid register value) and traps. This
+/// genuine unsupported condition (no valid register value) and is refused. This
 /// quantize-and-wrap is a bounded host policy until silicon
 /// reciprocal/quantization traces exist.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -943,12 +945,12 @@ impl TextureCoordinateS10_5 {
     const FRACTION_BITS: u32 = 5;
     const SCALE: i64 = 1 << Self::FRACTION_BITS;
 
-    pub(super) fn from_texels_bounded(coordinate: f32) -> Self {
+    pub(super) fn from_texels_bounded(coordinate: f32) -> Result<Self, RasterFault> {
         if !coordinate.is_finite() {
-            crate::render_unsupported_panic(
+            return Err(RasterFault::unsupported(
                 "render.gbi.texture-coordinate-range",
                 "non-finite coordinate reached RDP texture sampler",
-            );
+            ));
         }
         let scaled = f64::from(coordinate) * Self::SCALE as f64;
         let quantized = scaled.floor();
@@ -959,7 +961,7 @@ impl TextureCoordinateS10_5 {
         // In-range coordinates are unaffected (identical to the previous
         // exact conversion), so existing render-parity fixtures are unchanged.
         let wrapped = (quantized as i64 as u64 & 0xFFFF) as u16 as i16;
-        Self(wrapped)
+        Ok(Self(wrapped))
     }
 
     pub(super) fn shifted(self, encoded: u8) -> TextureCoordinateAccumulator5 {
@@ -1004,8 +1006,8 @@ impl TextureCoordinateAccumulator5 {
 pub(super) fn filter_three_nearest_s10_5(
     sf: i64,
     tf: i64,
-    mut texel: impl FnMut(i64, i64) -> [u8; 4],
-) -> [u8; 4] {
+    mut texel: impl FnMut(i64, i64) -> Result<[u8; 4], RasterFault>,
+) -> Result<[u8; 4], RasterFault> {
     const SCALE: i64 = TextureCoordinateS10_5::SCALE;
     debug_assert!((0..SCALE).contains(&sf));
     debug_assert!((0..SCALE).contains(&tf));
@@ -1020,13 +1022,13 @@ pub(super) fn filter_three_nearest_s10_5(
         if weight == 0 {
             continue;
         }
-        for (sum, channel) in sums.iter_mut().zip(texel(x, y)) {
+        for (sum, channel) in sums.iter_mut().zip(texel(x, y)?) {
             *sum += weight * i64::from(channel);
         }
     }
     // Weights sum to SCALE. Preserve the reference lane's round-to-nearest
     // policy; the silicon accumulator width and tie rule remain unsettled.
-    sums.map(|value| ((value + SCALE / 2) / SCALE) as u8)
+    Ok(sums.map(|value| ((value + SCALE / 2) / SCALE) as u8))
 }
 
 /// Which public texture-coordinate path owns clamp selection. Ordinary
@@ -1126,40 +1128,36 @@ impl Texture {
     /// clamp, mirror, and mask state per axis. Integer coordinates address
     /// texel centers in the public GBI coordinate domain; fractional parts
     /// select the same texel until the next integer boundary.
-    pub fn sample(&self, s: f32, t: f32) -> [u8; 4] {
-        self.sample_filtered(s, t, TextureFilter::Point)
+    pub fn sample(&self, s: f32, t: f32) -> Result<[u8; 4], RenderError> {
+        Ok(self.sample_filtered(s, t, TextureFilter::Point)?)
     }
 
     /// Point-sample through the copy-cycle coordinate path. Chapter 13.11,
     /// "Restrictions," specifies that copy implicitly disables clamping while
     /// retaining wrap/mirror for supported texel sizes.
-    pub(crate) fn sample_copy(&self, s: f32, t: f32) -> CopyTextureSample {
-        let (s, t) = self.relative_coordinates(s, t);
+    pub(crate) fn sample_copy(&self, s: f32, t: f32) -> Result<CopyTextureSample, RasterFault> {
+        let (s, t) = self.relative_coordinates(s, t)?;
         let (x, y) = self.address_texel(s.texel(), t.texel(), TextureAddressMode::Copy);
-        let rgba = self.sample_addressed(x, y);
+        let rgba = self.sample_addressed(x, y)?;
         let direct_8bit = if self.size != ColorImage::BITS_8 {
             None
         } else {
-            match self.format {
-                ColorImage::I_FORMAT | ColorImage::CI_FORMAT => Some(
-                    self.tmem
-                        .as_ref()
-                        .map_or(rgba[0], |tmem| tmem.raw_texel(x as usize, y as usize) as u8),
-                ),
-                ColorImage::IA_FORMAT => Some(self.tmem.as_ref().map_or_else(
-                    || {
-                        debug_assert_eq!(rgba[0], rgba[1]);
-                        debug_assert_eq!(rgba[0], rgba[2]);
-                        debug_assert_eq!(rgba[0] >> 4, rgba[0] & 0xf);
-                        debug_assert_eq!(rgba[3] >> 4, rgba[3] & 0xf);
-                        (rgba[0] & 0xf0) | (rgba[3] >> 4)
-                    },
-                    |tmem| tmem.raw_texel(x as usize, y as usize) as u8,
-                )),
+            match (self.format, self.tmem.as_ref()) {
+                (ColorImage::I_FORMAT | ColorImage::CI_FORMAT | ColorImage::IA_FORMAT, Some(tmem)) => {
+                    Some(tmem.raw_texel(x as usize, y as usize)? as u8)
+                }
+                (ColorImage::I_FORMAT | ColorImage::CI_FORMAT, None) => Some(rgba[0]),
+                (ColorImage::IA_FORMAT, None) => {
+                    debug_assert_eq!(rgba[0], rgba[1]);
+                    debug_assert_eq!(rgba[0], rgba[2]);
+                    debug_assert_eq!(rgba[0] >> 4, rgba[0] & 0xf);
+                    debug_assert_eq!(rgba[3] >> 4, rgba[3] & 0xf);
+                    Some((rgba[0] & 0xf0) | (rgba[3] >> 4))
+                }
                 _ => None,
             }
         };
-        CopyTextureSample { rgba, direct_8bit }
+        Ok(CopyTextureSample { rgba, direct_8bit })
     }
 
     /// Sample through the RDP texture-filter mode.
@@ -1170,7 +1168,12 @@ impl Texture {
     /// nearest samples selected by the sample's position in the 2x2 cell.
     /// Keeping this on `Texture` makes triangles and rectangles consume the
     /// same clean-room filter rather than growing backend-specific samplers.
-    pub fn sample_filtered(&self, s: f32, t: f32, filter: TextureFilter) -> [u8; 4] {
+    pub(crate) fn sample_filtered(
+        &self,
+        s: f32,
+        t: f32,
+        filter: TextureFilter,
+    ) -> Result<[u8; 4], RasterFault> {
         self.sample_filtered_with_address_mode(s, t, filter, TextureAddressMode::Programmed)
     }
 
@@ -1180,38 +1183,39 @@ impl Texture {
         t: f32,
         filter: TextureFilter,
         address_mode: TextureAddressMode,
-    ) -> [u8; 4] {
-        let texel = |x: i64, y: i64| -> [u8; 4] {
+    ) -> Result<[u8; 4], RasterFault> {
+        let texel = |x: i64, y: i64| -> Result<[u8; 4], RasterFault> {
             let (x, y) = self.address_texel(x, y, address_mode);
             self.sample_addressed(x, y)
         };
 
-        let (s, t) = self.relative_coordinates(s, t);
+        let (s, t) = self.relative_coordinates(s, t)?;
         let s0 = s.texel();
         let t0 = t.texel();
         if filter == TextureFilter::Point {
             return texel(s0, t0);
         }
-        assert_ne!(
-            filter,
-            TextureFilter::Reserved,
-            "reserved RDP texture-filter mode reached sampler"
-        );
+        if filter == TextureFilter::Reserved {
+            return Err(RasterFault::unsupported(
+                "render.rdp.texture-filter-mode",
+                "reserved RDP texture-filter mode reached sampler",
+            ));
+        }
 
         if filter == TextureFilter::Average {
             let samples = [
-                texel(s0, t0),
-                texel(s0 + 1, t0),
-                texel(s0, t0 + 1),
-                texel(s0 + 1, t0 + 1),
+                texel(s0, t0)?,
+                texel(s0 + 1, t0)?,
+                texel(s0, t0 + 1)?,
+                texel(s0 + 1, t0 + 1)?,
             ];
-            return std::array::from_fn(|channel| {
+            return Ok(std::array::from_fn(|channel| {
                 let sum = samples
                     .iter()
                     .map(|sample| u16::from(sample[channel]))
                     .sum::<u16>();
                 ((sum + 2) / 4) as u8
-            });
+            }));
         }
 
         filter_three_nearest_s10_5(s.fraction(), t.fraction(), |dx, dy| texel(s0 + dx, t0 + dy))
@@ -1221,14 +1225,14 @@ impl Texture {
         &self,
         s: f32,
         t: f32,
-    ) -> (TextureCoordinateAccumulator5, TextureCoordinateAccumulator5) {
-        let s = TextureCoordinateS10_5::from_texels_bounded(s)
+    ) -> Result<(TextureCoordinateAccumulator5, TextureCoordinateAccumulator5), RasterFault> {
+        let s = TextureCoordinateS10_5::from_texels_bounded(s)?
             .shifted(self.shift_s)
-            .relative_to(TextureCoordinateS10_5::from_texels_bounded(self.origin_s));
-        let t = TextureCoordinateS10_5::from_texels_bounded(t)
+            .relative_to(TextureCoordinateS10_5::from_texels_bounded(self.origin_s)?);
+        let t = TextureCoordinateS10_5::from_texels_bounded(t)?
             .shifted(self.shift_t)
-            .relative_to(TextureCoordinateS10_5::from_texels_bounded(self.origin_t));
-        (s, t)
+            .relative_to(TextureCoordinateS10_5::from_texels_bounded(self.origin_t)?);
+        Ok((s, t))
     }
 
     pub(super) fn address_texel(&self, x: i64, y: i64, address_mode: TextureAddressMode) -> (u32, u32) {
@@ -1252,32 +1256,31 @@ impl Texture {
         )
     }
 
-    pub(super) fn sample_addressed(&self, x: u32, y: u32) -> [u8; 4] {
+    pub(super) fn sample_addressed(&self, x: u32, y: u32) -> Result<[u8; 4], RasterFault> {
         if let Some(tmem) = &self.tmem {
             return tmem.sample(x as usize, y as usize);
         }
-        assert!(
-            x < self.width && y < self.height,
-            "G_SETTILE masks ({}, {}) address texel ({x}, {y}) outside decoded {}x{} fixture",
-            self.mask_s,
-            self.mask_t,
-            self.width,
-            self.height,
-        );
+        if x >= self.width || y >= self.height {
+            return Err(RasterFault::rejected(format!(
+                "G_SETTILE masks ({}, {}) address texel ({x}, {y}) outside decoded {}x{} fixture",
+                self.mask_s, self.mask_t, self.width, self.height,
+            )));
+        }
         let offset = ((y * self.width + x) * 4) as usize;
-        assert!(
-            offset + 4 <= self.texels.len(),
-            "texture sample ({x}, {y}) exceeds {}x{} RGBA buffer of {} bytes",
-            self.width,
-            self.height,
-            self.texels.len()
-        );
-        [
+        if offset + 4 > self.texels.len() {
+            return Err(RasterFault::rejected(format!(
+                "texture sample ({x}, {y}) exceeds {}x{} RGBA buffer of {} bytes",
+                self.width,
+                self.height,
+                self.texels.len()
+            )));
+        }
+        Ok([
             self.texels[offset],
             self.texels[offset + 1],
             self.texels[offset + 2],
             self.texels[offset + 3],
-        ]
+        ])
     }
 
     /// Run the public texture-filter conversion selection. `G_TC_CONV`
@@ -1289,12 +1292,25 @@ impl Texture {
         t: f32,
         other_mode: OtherMode,
         convert: ConvertState,
-    ) -> [u8; 4] {
+    ) -> Result<[u8; 4], RasterFault> {
         match other_mode.texture_convert() {
-            0 => convert.convert_texel(self.sample_filtered(s, t, TextureFilter::Point)),
-            5 => convert.convert_texel(self.sample_filtered(s, t, other_mode.texture_filter())),
+            0 => Ok(convert.convert_texel(self.sample_filtered(s, t, TextureFilter::Point)?)),
+            5 => Ok(convert.convert_texel(self.sample_filtered(s, t, other_mode.texture_filter())?)),
             6 => self.sample_filtered(s, t, other_mode.texture_filter()),
-            mode => panic!("reserved RDP texture-convert mode {mode} reached sampler"),
+            mode => Err(RasterFault::unsupported(
+                "render.rdp.texture-convert-mode",
+                format!("reserved RDP texture-convert mode {mode} reached sampler"),
+            )),
+        }
+    }
+
+    fn supported_detail(other_mode: OtherMode) -> Result<u8, RasterFault> {
+        match other_mode.texture_detail() {
+            3 => Err(RasterFault::unsupported(
+                "render.rdp.texture-detail-mode",
+                "reserved RDP texture-detail mode reached sampler",
+            )),
+            detail => Ok(detail),
         }
     }
 
@@ -1303,30 +1319,28 @@ impl Texture {
         derivatives: TextureDerivatives,
         other_mode: OtherMode,
         min_level: u8,
-    ) -> TextureLodSelection {
+    ) -> Result<TextureLodSelection, RasterFault> {
         if !other_mode.texture_lod() {
-            return TextureLodSelection {
+            return Ok(TextureLodSelection {
                 tile0: snapshot.primitive_tile,
                 tile1: snapshot.primitive_tile.wrapping_add(1) & 7,
                 fraction: 0.0,
-            };
+            });
         }
 
-        let detail = other_mode.texture_detail();
-        assert_ne!(
-            detail, 3,
-            "reserved RDP texture-detail mode reached sampler"
-        );
+        let detail = Self::supported_detail(other_mode)?;
         let lod = derivatives
             .dsdx
             .abs()
             .max(derivatives.dtdx.abs())
             .max(derivatives.dsdy.abs())
             .max(derivatives.dtdy.abs());
-        assert!(
-            lod.is_finite(),
-            "non-finite texture derivative reached RDP LOD"
-        );
+        if !lod.is_finite() {
+            return Err(RasterFault::unsupported(
+                "render.gbi.texture-coordinate-range",
+                "non-finite texture derivative reached RDP LOD",
+            ));
+        }
         let minimum = f32::from(min_level) / 255.0;
         let clamped = lod.max(minimum);
         let magnifying = clamped <= 1.0;
@@ -1364,11 +1378,11 @@ impl Texture {
             ),
             _ => unreachable!("texture detail field is two bits"),
         };
-        TextureLodSelection {
+        Ok(TextureLodSelection {
             tile0: snapshot.primitive_tile.wrapping_add(offset0) & 7,
             tile1: snapshot.primitive_tile.wrapping_add(offset1) & 7,
             fraction,
-        }
+        })
     }
 
     pub(crate) fn has_lod_snapshot(&self) -> bool {
@@ -1382,30 +1396,26 @@ impl Texture {
         request: TextureSampleRequest,
         st_dx: (f32, f32),
         st_dy: (f32, f32),
-    ) -> TextureLodSelection {
-        let snapshot = self.lod.as_deref().expect("G_TL_LOD rectangle needs a tile snapshot");
+    ) -> Result<TextureLodSelection, RasterFault> {
+        let snapshot = self.lod_snapshot("G_TL_LOD rectangle needs a tile snapshot")?;
         let TextureSampleRequest { s, t, derivatives, other_mode, min_level, .. } = request;
         let base = snapshot.primitive_tile;
         // An explicitly constructed high-level snapshot can carry a mip chain.
         if snapshot.max_level != 0 {
             return Self::lod_selection(snapshot, derivatives, other_mode, min_level);
         }
-        let detail = other_mode.texture_detail();
-        assert_ne!(
-            detail, 3,
-            "reserved RDP texture-detail mode reached sampler"
-        );
+        let detail = Self::supported_detail(other_mode)?;
 
-        let distance = |current, neighbor| {
-            let a = TextureCoordinateS10_5::from_texels_bounded(current).0;
-            let b = TextureCoordinateS10_5::from_texels_bounded(neighbor).0;
+        let distance = |current, neighbor| -> Result<i32, RasterFault> {
+            let a = TextureCoordinateS10_5::from_texels_bounded(current)?.0;
+            let b = TextureCoordinateS10_5::from_texels_bounded(neighbor)?.0;
             let delta = i32::from(b.wrapping_sub(a));
-            delta ^ (delta >> 31)
+            Ok(delta ^ (delta >> 31))
         };
-        let max_d = distance(s, st_dx.0)
-            .max(distance(t, st_dx.1))
-            .max(distance(s, st_dy.0))
-            .max(distance(t, st_dy.1));
+        let max_d = distance(s, st_dx.0)?
+            .max(distance(t, st_dx.1)?)
+            .max(distance(s, st_dy.0)?)
+            .max(distance(t, st_dy.1)?);
         let next = base.wrapping_add(1) & 7;
         let fraction = match detail {
             0 => 255,
@@ -1428,18 +1438,24 @@ impl Texture {
         } else {
             (base, base)
         };
-        TextureLodSelection {
+        Ok(TextureLodSelection {
             tile0,
             tile1,
             fraction: fraction as f32 / 256.0,
-        }
+        })
+    }
+
+    fn lod_snapshot(&self, missing: &'static str) -> Result<&TextureLodSnapshot, RasterFault> {
+        self.lod
+            .as_deref()
+            .ok_or_else(|| RasterFault::rejected(missing))
     }
 
     pub(crate) fn sample_rdp_pair(
         &self,
         fallback_texel1: Option<&Texture>,
         request: TextureSampleRequest,
-    ) -> ([u8; 4], [u8; 4], f32) {
+    ) -> Result<([u8; 4], [u8; 4], f32), RasterFault> {
         let TextureSampleRequest {
             s,
             t,
@@ -1450,21 +1466,26 @@ impl Texture {
             require_texel1,
         } = request;
         let Some(snapshot) = self.lod.as_deref() else {
-            assert!(
-                !other_mode.texture_lod() && other_mode.texture_detail() == 0,
-                "texture LOD/detail reached sampler without an immutable tile snapshot"
-            );
-            let texel0 = self.sample_rdp(s, t, other_mode, convert);
+            if other_mode.texture_lod() || other_mode.texture_detail() != 0 {
+                return Err(RasterFault::rejected(
+                    "texture LOD/detail reached sampler without an immutable tile snapshot",
+                ));
+            }
+            let texel0 = self.sample_rdp(s, t, other_mode, convert)?;
             let texel1 = if require_texel1 {
                 fallback_texel1
-                    .expect("RDP combiner selected TEXEL1 without a decoded tile+1 image")
-                    .sample_rdp(s, t, other_mode, convert)
+                    .ok_or_else(|| {
+                        RasterFault::rejected(
+                            "RDP combiner selected TEXEL1 without a decoded tile+1 image",
+                        )
+                    })?
+                    .sample_rdp(s, t, other_mode, convert)?
             } else {
                 texel0
             };
-            return (texel0, texel1, 0.0);
+            return Ok((texel0, texel1, 0.0));
         };
-        let selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
+        let selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level)?;
         self.sample_selected_pair(request, selection)
     }
 
@@ -1472,38 +1493,31 @@ impl Texture {
         &self,
         request: TextureSampleRequest,
         selection: TextureLodSelection,
-    ) -> ([u8; 4], [u8; 4], f32) {
+    ) -> Result<([u8; 4], [u8; 4], f32), RasterFault> {
         let TextureSampleRequest { s, t, other_mode, convert, require_texel1, .. } = request;
-        let snapshot = self.lod.as_deref().expect("selected tiles require a snapshot");
-        let tile0 = snapshot.tiles[usize::from(selection.tile0)]
-            .as_ref()
-            .unwrap_or_else(|| {
-                panic!(
-                    "RDP LOD selected tile {} without a decoded G_LOADBLOCK/G_LOADTILE image",
-                    selection.tile0
-                )
-            });
-        let texel0 = tile0.sample_rdp(s, t, other_mode, convert);
+        let snapshot = self.lod_snapshot("selected tiles require a snapshot")?;
+        let selected_tile = |tile: u8| {
+            snapshot.tiles[usize::from(tile)].as_ref().ok_or_else(|| {
+                RasterFault::rejected(format!(
+                    "RDP LOD selected tile {tile} without a decoded G_LOADBLOCK/G_LOADTILE image"
+                ))
+            })
+        };
+        let tile0 = selected_tile(selection.tile0)?;
+        let texel0 = tile0.sample_rdp(s, t, other_mode, convert)?;
         // With LOD disabled and no TEXEL1 combiner input, the second tile has
         // no observable consumer. Avoiding that complete filter/address/TMEM
         // read is especially material for the reference software rasterizer;
         // LOD mode retains both selected-tile validations below.
         if !other_mode.texture_lod() && !require_texel1 {
-            return (texel0, texel0, selection.fraction);
+            return Ok((texel0, texel0, selection.fraction));
         }
-        let tile1 = snapshot.tiles[usize::from(selection.tile1)]
-            .as_ref()
-            .unwrap_or_else(|| {
-                panic!(
-                    "RDP LOD selected tile {} without a decoded G_LOADBLOCK/G_LOADTILE image",
-                    selection.tile1
-                )
-            });
-        (
+        let tile1 = selected_tile(selection.tile1)?;
+        Ok((
             texel0,
-            tile1.sample_rdp(s, t, other_mode, convert),
+            tile1.sample_rdp(s, t, other_mode, convert)?,
             selection.fraction,
-        )
+        ))
     }
 }
 
@@ -1732,7 +1746,7 @@ impl ColorImage {
     /// This is a property of the RAMBUS bus rather than of one bus master, so
     /// it governs RDP writes exactly as it governs CPU writes.
     pub fn is_unbacked_rdram(self, rdram_len: usize) -> bool {
-        self.address as usize >= rdram_len
+        self.address as usize >= rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
     }
 
     pub const RGBA_FORMAT: u8 = 0;
@@ -1774,26 +1788,23 @@ impl ColorImage {
         }
     }
 
-    pub fn transition_to(self, next: Self) -> ColorImageLayoutTransition {
-        let from = self.layout().unwrap_or_else(|| {
-            crate::render_unsupported_panic(
-                "render.gbi.color-image-layout",
-                format!(
-                    "unsupported source color-image layout: format={} size={}",
-                    self.format, self.size
-                ),
-            )
-        });
-        let to = next.layout().unwrap_or_else(|| {
-            crate::render_unsupported_panic(
-                "render.gbi.color-image-layout",
-                format!(
-                    "unsupported destination color-image layout: format={} size={}",
-                    next.format, next.size
-                ),
-            )
-        });
-        ColorImageLayoutTransition { from, to }
+    pub fn transition_to(self, next: Self) -> Result<ColorImageLayoutTransition, RenderError> {
+        let layout = |image: Self, role: &str| {
+            image.layout().ok_or_else(|| {
+                crate::render_unsupported_error(
+                    "reference",
+                    "render.gbi.color-image-layout",
+                    format!(
+                        "unsupported {role} color-image layout: format={} size={}",
+                        image.format, image.size
+                    ),
+                )
+            })
+        };
+        Ok(ColorImageLayoutTransition {
+            from: layout(self, "source")?,
+            to: layout(next, "destination")?,
+        })
     }
 }
 

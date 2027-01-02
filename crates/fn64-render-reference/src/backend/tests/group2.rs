@@ -910,7 +910,7 @@ fn every_public_color_image_transition_commits_then_imports_exact_layouts() {
         for to in gbi::ColorImageLayout::ALL {
             let source = image(from, SOURCE);
             let destination = image(to, DESTINATION);
-            assert_eq!(source.transition_to(destination).from, from);
+            assert_eq!(source.transition_to(destination).unwrap().from, from);
 
             let mut rdram = vec![0xcc; 0x400];
             let mut hidden_bits = RdramHiddenBits::new();

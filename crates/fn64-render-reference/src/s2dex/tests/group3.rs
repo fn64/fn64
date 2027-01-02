@@ -74,7 +74,7 @@ fn segment_and_general_status_writes_drive_compound_objects_and_selected_lists()
     assert_eq!((callee.ulx, callee.uly), (0.0, 0.0));
     for rectangle in [relative, callee] {
         assert_eq!(
-            rectangle.texture.as_ref().unwrap().sample(0.0, 0.0),
+            rectangle.texture.as_ref().unwrap().sample(0.0, 0.0).unwrap(),
             [0, 0, 255, 255],
             "G_MW_GENSTAT must make the red compound reload a cache hit"
         );
@@ -114,7 +114,7 @@ fn segment_table_resolves_background_payload_and_image_together() {
         panic!("segmented background must remain a texture rectangle")
     };
     assert_eq!(
-        rectangle.texture.as_ref().unwrap().sample(0.0, 0.0),
+        rectangle.texture.as_ref().unwrap().sample(0.0, 0.0).unwrap(),
         [0, 255, 0, 255]
     );
 }
@@ -169,7 +169,7 @@ fn legacy_s2dex_move_word_packing_shares_segment_and_status_mechanisms() {
             panic!("legacy object rectangles must use the shared typed path")
         };
         assert_eq!(
-            rectangle.texture.as_ref().unwrap().sample(0.0, 0.0),
+            rectangle.texture.as_ref().unwrap().sample(0.0, 0.0).unwrap(),
             [0, 0, 255, 255],
             "legacy G_MW_GENSTAT must make the red reload a status hit"
         );
@@ -732,8 +732,8 @@ fn scaled_background_maps_source_gradient_and_is_transactional() {
     );
     assert_eq!((rectangle.dsdx, rectangle.dtdy), (2 << 10, 1 << 10));
     let texture = rectangle.texture.as_ref().unwrap();
-    assert_eq!(texture.sample(0.0, 0.0), [255, 0, 0, 255]);
-    assert_eq!(texture.sample(1.0, 0.0), [0, 0, 255, 255]);
+    assert_eq!(texture.sample(0.0, 0.0).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(1.0, 0.0).unwrap(), [0, 0, 255, 255]);
 
     fn64_runtime::RdramViewMut::from_storage(&mut rdram)
         .write_u16(fn64_runtime::RdramAddr::from_offset(BG + 4), 1);
@@ -884,7 +884,7 @@ fn admitted_s2dex_families_load_scaled_background_wrapped_point_windows_identica
                             let actual = rectangle.texture.as_ref().unwrap().sample(
                                 rectangle.s + local_x * f32::from(rectangle.dsdx) / 1024.0,
                                 rectangle.t,
-                            );
+                            ).unwrap();
                             let mapped_x = if flipped { 4 - output_x } else { output_x };
                             let source_s_10 = (3 * 32 + 16) * 32 + mapped_x * 1536;
                             let row_carry = source_s_10 / (4 * 1024);
@@ -970,7 +970,7 @@ fn tlut_and_ci4_tile_loads_feed_object_rectangle() {
     let operations = decode_ops(&rdram, DL as u32, &mut rdp).unwrap();
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [255, 0, 0, 255]
     );
 }
@@ -1006,7 +1006,7 @@ fn single_tlut_entry_copies_its_complete_native_storage_word() {
     let operations = decode_ops(&rdram, DL as u32, &mut rdp).unwrap();
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [255, 0, 0, 255]
     );
 }
@@ -1046,7 +1046,7 @@ fn object_status_match_skips_redundant_texture_load() {
     let operations = decode_ops(&rdram, DL as u32, &mut rdp).unwrap();
     let (texture, other_mode) = rectangle_texture(&operations[0]);
     assert_eq!(
-        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()),
+        texture.sample_rdp(0.0, 0.0, other_mode, ConvertState::default()).unwrap(),
         [255, 0, 0, 255],
         "matching (Status & mask) == flag must skip the blue reload"
     );

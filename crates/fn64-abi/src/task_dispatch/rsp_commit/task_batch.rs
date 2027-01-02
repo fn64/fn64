@@ -444,7 +444,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let closed_streams = match assemble_closed_dp_streams(runs) {
         Ok(streams) => streams,
         Err(incomplete) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "dispatch_raw_dpc_task_batch",
                 incomplete.to_string(),
             ));
@@ -583,7 +583,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let planned = match planned_result {
         Ok(planned) => planned,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "plan_raw_dpc_task_batch",
                 format!("plan_raw_dpc_task_batch: {error}"),
             ));
@@ -721,7 +721,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let bounds = match bounds_result {
         Ok(bounds) => bounds,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "task_batch_finalize_and_submit",
                 format!("task-batch finalize_and_submit: {error}"),
             ));
@@ -740,13 +740,13 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     }) {
         Ok(Some(active)) => active,
         Ok(None) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "activate_raw_dpc_task_batch",
                 "a completed RSP task cannot activate a frozen DPC reservation".to_owned(),
             ));
         }
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "activate_raw_dpc_task_batch",
                 format!("activating initial raw-DPC task member: {error}"),
             ));
@@ -799,7 +799,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let prepared = match prepared.result {
         Ok(prepared) => prepared,
         Err(error) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
+            return Err(crate::guest_crash::record_fault(
                 "execute_raw_dpc_task_batch",
                 format!("execute_raw_dpc_task_batch: {error}"),
             ));

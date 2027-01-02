@@ -1,5 +1,7 @@
+use crate::RasterFault;
 use crate::gbi::*;
 use crate::depth::EncodedDepth;
+use fn64_render::RenderError;
 use super::*;
 
 use super::coverage::*;
@@ -49,6 +51,15 @@ impl TextureSpan {
         std::array::from_fn(|i| {
             i64::from(self.origin[i].wrapping_add(delta.wrapping_mul(self.step[i])))
         })
+    }
+}
+
+/// The infallible `draw_*` entry points are for callers that built the
+/// primitive themselves, where a refusal is a caller bug. Guest streams go
+/// through the `try_draw_*` forms.
+fn accept_draw(result: Result<(), RenderError>) {
+    if let Err(error) = result {
+        panic!("{error}");
     }
 }
 
@@ -156,24 +167,39 @@ impl Framebuffer {
     /// RGBA32 color-image format. Fill cycle bypasses the pixel pipeline and
     /// includes the lower/right edge; one/two-cycle mode uses the combiner,
     /// blender, and exclusive lower/right edge.
+    ///
+    /// Panics on state [`Self::try_draw_fill_rectangle`] refuses.
     pub fn draw_fill_rectangle(&mut self, rect: &FillRectangle, target: ColorImage) {
-        let layout = target
-            .layout()
-            .expect("fill target must be I8/CI8, RGBA16, or RGBA32");
-        if rect.cycle_type == CycleType::Fill {
-            require_safe_fill_cycle_bypass(rect.other_mode, "G_FILLRECT");
+        accept_draw(self.try_draw_fill_rectangle(rect, target));
+    }
+
+    pub(crate) fn try_draw_fill_rectangle(
+        &mut self,
+        rect: &FillRectangle,
+        target: ColorImage,
+    ) -> Result<(), RenderError> {
+        let layout = target.layout().ok_or_else(|| {
+            crate::render_unsupported_error(
+                "reference",
+                "render.rdp.color-image-layout",
+                "fill target must be I8/CI8, RGBA16, or RGBA32",
+            )
+        })?;
+        match rect.cycle_type {
+            CycleType::Fill => require_safe_fill_cycle_bypass(rect.other_mode, "G_FILLRECT")?,
+            CycleType::Copy => {
+                return Err(crate::render_unsupported_error(
+                    "reference",
+                    "render.rdp.fill-rectangle-cycle",
+                    "G_FILLRECT in copy cycle has no guaranteed public result; use G_TEXRECT",
+                ));
+            }
+            CycleType::OneCycle | CycleType::TwoCycle => {
+                self.color_layout = layout;
+                return Ok(self.draw_combined_fill_rectangle(rect)?);
+            }
         }
-        assert_ne!(
-            rect.cycle_type,
-            CycleType::Copy,
-            "G_FILLRECT in copy cycle has no guaranteed public result; use G_TEXRECT"
-        );
         self.color_layout = layout;
-        if matches!(rect.cycle_type, CycleType::OneCycle | CycleType::TwoCycle) {
-            self.draw_combined_fill_rectangle(rect);
-            return;
-        }
-        debug_assert_eq!(rect.cycle_type, CycleType::Fill);
         let decode_16 = |pixel: u16| {
             let expand = |value: u16| -> u8 {
                 let value = value as u8;
@@ -250,7 +276,7 @@ impl Framebuffer {
             .min(clip_max_y - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
-            return;
+            return Ok(());
         }
 
         for y in min_y..=max_y {
@@ -264,10 +290,11 @@ impl Framebuffer {
                 self.coverage[index / 4] = coverages[fill_index];
             }
         }
+        Ok(())
     }
 
-    fn draw_combined_fill_rectangle(&mut self, rect: &FillRectangle) {
-        require_supported_alpha_compare(rect.other_mode, "combined G_FILLRECT");
+    fn draw_combined_fill_rectangle(&mut self, rect: &FillRectangle) -> Result<(), RasterFault> {
+        require_supported_alpha_compare(rect.other_mode, "combined G_FILLRECT")?;
         let scissor = rect
             .scissor
             .unwrap_or_else(|| ScissorRect::framebuffer(self.width, self.height));
@@ -281,7 +308,7 @@ impl Framebuffer {
             .min(pixel_min(scissor.lry) - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
-            return;
+            return Ok(());
         }
 
         let depth = DepthControl::from_other_mode(rect.other_mode);
@@ -327,9 +354,11 @@ impl Framebuffer {
                     continue;
                 }
                 if depth.compare || depth.update {
-                    let primitive = self.primitive_depth.expect(
-                        "depth-enabled fill rectangle selected primitive Z without G_SETPRIMDEPTH",
-                    );
+                    let primitive = self.primitive_depth.ok_or_else(|| {
+                        RasterFault::rejected(
+                            "depth-enabled fill rectangle selected primitive Z without G_SETPRIMDEPTH",
+                        )
+                    })?;
                     let encoded =
                         crate::depth::pack(u32::from(primitive.z & 0x7fff) << 3, primitive.delta_z);
                     self.set_depth_controlled_blended(
@@ -364,12 +393,22 @@ impl Framebuffer {
                 }
             }
         }
+        Ok(())
     }
 
     /// Clear software depth samples under a fill directed at the depth image.
     /// The coverage calculation intentionally mirrors `draw_fill_rectangle`.
+    ///
+    /// Panics on state [`Self::try_clear_depth_rectangle`] refuses.
     pub fn clear_depth_rectangle(&mut self, rect: &FillRectangle) {
-        require_safe_fill_cycle_bypass(rect.other_mode, "depth G_FILLRECT");
+        accept_draw(self.try_clear_depth_rectangle(rect));
+    }
+
+    pub(crate) fn try_clear_depth_rectangle(
+        &mut self,
+        rect: &FillRectangle,
+    ) -> Result<(), RenderError> {
+        require_safe_fill_cycle_bypass(rect.other_mode, "depth G_FILLRECT")?;
         let scissor = rect
             .scissor
             .unwrap_or_else(|| ScissorRect::framebuffer(self.width, self.height));
@@ -386,7 +425,7 @@ impl Framebuffer {
             .min(clip_max_y - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
-            return;
+            return Ok(());
         }
         let encoded = [
             EncodedDepth::from_fill_halfword((rect.fill_color >> 16) as u16),
@@ -403,18 +442,29 @@ impl Framebuffer {
                 self.encoded_depth[index] = Some(sample);
             }
         }
+        Ok(())
     }
 
     /// Execute the public GBI copy-cycle texture-rectangle path. Copy mode
     /// includes the lower/right bounds and emits four horizontal texels per
     /// clock, so raw `dsdx = 4<<10` advances one texel per output pixel.
+    ///
+    /// Panics on state [`Self::try_draw_copy_texture_rectangle`] refuses.
     pub fn draw_copy_texture_rectangle(&mut self, rect: &TextureRectangle) {
+        accept_draw(self.try_draw_copy_texture_rectangle(rect));
+    }
+
+    pub(crate) fn try_draw_copy_texture_rectangle(
+        &mut self,
+        rect: &TextureRectangle,
+    ) -> Result<(), RenderError> {
         assert_eq!(rect.other_mode.cycle_type(), CycleType::Copy);
-        require_supported_alpha_compare(rect.other_mode, "copy-cycle G_TEXRECT");
-        let texture = rect
-            .texture
-            .as_ref()
-            .expect("copy texture rectangle reached rasterizer without its tile texture");
+        require_supported_alpha_compare(rect.other_mode, "copy-cycle G_TEXRECT")?;
+        let texture = rect.texture.as_ref().ok_or_else(|| {
+            RasterFault::rejected(
+                "copy texture rectangle reached rasterizer without its tile texture",
+            )
+        })?;
         let scissor = rect
             .scissor
             .unwrap_or_else(|| ScissorRect::framebuffer(self.width, self.height));
@@ -431,7 +481,7 @@ impl Framebuffer {
             .min(scissor.lry as i32 - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
-            return;
+            return Ok(());
         }
         let origin_x = rect.ulx.floor();
         let origin_y = rect.uly.floor();
@@ -453,7 +503,7 @@ impl Framebuffer {
                 } else {
                     (rect.s + dx * ds_per_pixel, rect.t + dy * dt_per_pixel)
                 };
-                let sample = texture.sample_copy(s, t);
+                let sample = texture.sample_copy(s, t)?;
                 let texel = sample.rgba;
                 let noise = self.noise.next_sample();
                 if !copy_alpha_compare_value(
@@ -471,12 +521,15 @@ impl Framebuffer {
                     // direct 8-bit memory transfer after source-format alpha
                     // comparison. In particular, IA8 must retain both packed
                     // nibbles rather than store its expanded intensity lane.
-                    let byte = sample.direct_8bit.unwrap_or_else(|| {
-                        panic!(
-                            "copy-cycle 8-bit target reached rasterizer without a direct source byte (format={} size={})",
-                            texture.format, texture.size
+                    let byte = sample.direct_8bit.ok_or_else(|| {
+                        RasterFault::unsupported(
+                            "render.rdp.copy-source-layout",
+                            format!(
+                                "copy-cycle 8-bit target reached rasterizer without a direct source byte (format={} size={})",
+                                texture.format, texture.size
+                            ),
                         )
-                    });
+                    })?;
                     self.pixels[index..index + 4].copy_from_slice(&[byte, byte, byte, texel[3]]);
                 } else {
                     self.pixels[index..index + 4].copy_from_slice(&texel);
@@ -484,23 +537,32 @@ impl Framebuffer {
                 self.coverage[index / 4] = Coverage::FULL;
             }
         }
+        Ok(())
     }
 
     /// Execute a one/two-cycle texture rectangle through the shared texture
     /// filter, color combiner, alpha compare, and framebuffer blender. The
     /// public command excludes its lower/right edge in these cycle modes;
     /// `G_TEXRECTFLIP` swaps the screen axes driven by S and T.
+    ///
+    /// Panics on state [`Self::try_draw_texture_rectangle`] refuses.
     pub fn draw_texture_rectangle(&mut self, rect: &TextureRectangle) {
+        accept_draw(self.try_draw_texture_rectangle(rect));
+    }
+
+    pub(crate) fn try_draw_texture_rectangle(
+        &mut self,
+        rect: &TextureRectangle,
+    ) -> Result<(), RenderError> {
         let cycle_type = rect.other_mode.cycle_type();
         assert!(matches!(
             cycle_type,
             CycleType::OneCycle | CycleType::TwoCycle
         ));
-        require_supported_alpha_compare(rect.other_mode, "combined G_TEXRECT");
-        let texture0 = rect
-            .texture
-            .as_ref()
-            .expect("texture rectangle reached rasterizer without TEXEL0 tile");
+        require_supported_alpha_compare(rect.other_mode, "combined G_TEXRECT")?;
+        let texture0 = rect.texture.as_ref().ok_or_else(|| {
+            RasterFault::rejected("texture rectangle reached rasterizer without TEXEL0 tile")
+        })?;
         let scissor = rect
             .scissor
             .unwrap_or_else(|| ScissorRect::framebuffer(self.width, self.height));
@@ -524,7 +586,7 @@ impl Framebuffer {
             .min(clip(scissor.lry) - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
-            return;
+            return Ok(());
         }
 
         let origin_x = rect.ulx.floor();
@@ -583,10 +645,10 @@ impl Framebuffer {
                         request,
                         coordinates_at(x + 1, y),
                         coordinates_at(x, y + 1),
-                    );
-                    texture0.sample_selected_pair(request, pair)
+                    )?;
+                    texture0.sample_selected_pair(request, pair)?
                 } else {
-                    texture0.sample_rdp_pair(rect.texture1.as_ref(), request)
+                    texture0.sample_rdp_pair(rect.texture1.as_ref(), request)?
                 };
                 // Rectangle commands carry no shade attributes. Validation
                 // rejects programs selecting SHADE, so zero is an inert and
@@ -630,9 +692,11 @@ impl Framebuffer {
                 }
                 let depth = DepthControl::from_other_mode(rect.other_mode);
                 if depth.compare || depth.update {
-                    let primitive = self.primitive_depth.expect(
-                        "depth-enabled texture rectangle selected primitive Z without G_SETPRIMDEPTH",
-                    );
+                    let primitive = self.primitive_depth.ok_or_else(|| {
+                        RasterFault::rejected(
+                            "depth-enabled texture rectangle selected primitive Z without G_SETPRIMDEPTH",
+                        )
+                    })?;
                     let encoded =
                         crate::depth::pack(u32::from(primitive.z & 0x7fff) << 3, primitive.delta_z);
                     self.set_depth_controlled_blended(
@@ -667,6 +731,7 @@ impl Framebuffer {
                 }
             }
         }
+        Ok(())
     }
 
     fn blender_memory(&self, pixel: usize, mode: OtherMode) -> ReadFramebufferMemory {
@@ -825,7 +890,14 @@ impl Framebuffer {
     /// assert pure 2D fill. `draw_triangle_culled` layers culling + z-test on
     /// top for the real F3DEX2 scene path.
     pub fn draw_triangle(&mut self, tri: &Triangle) {
-        self.draw_triangle_impl(tri, CullMode::None, DepthControl::DISABLED);
+        accept_draw(self.try_draw_triangle(tri));
+    }
+
+    pub(crate) fn try_draw_triangle(
+        &mut self,
+        tri: &Triangle,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_triangle_impl(tri, CullMode::None, DepthControl::DISABLED)?)
     }
 
     /// Rasterize with F3DEX2 back/front-face culling (by screen-space signed
@@ -834,7 +906,15 @@ impl Framebuffer {
     /// occluded correctly and inside-out back faces don't overpaint front
     /// faces.
     pub fn draw_triangle_culled(&mut self, tri: &Triangle, cull: CullMode) {
-        self.draw_triangle_impl(tri, cull, DepthControl::from_other_mode(tri.other_mode));
+        accept_draw(self.try_draw_triangle_culled(tri, cull));
+    }
+
+    pub(crate) fn try_draw_triangle_culled(
+        &mut self,
+        tri: &Triangle,
+        cull: CullMode,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_triangle_impl(tri, cull, DepthControl::from_other_mode(tri.other_mode))?)
     }
 
     /// Same culling as [`draw_triangle_culled`] but with NO depth test
@@ -842,17 +922,39 @@ impl Framebuffer {
     /// instrumentation to prove that correct occlusion comes from the
     /// z-buffer, not draw order.
     pub fn draw_triangle_no_depth_culled(&mut self, tri: &Triangle, cull: CullMode) {
-        self.draw_triangle_impl(tri, cull, DepthControl::DISABLED);
+        accept_draw(self.try_draw_triangle_no_depth_culled(tri, cull));
+    }
+
+    pub(crate) fn try_draw_triangle_no_depth_culled(
+        &mut self,
+        tri: &Triangle,
+        cull: CullMode,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_triangle_impl(tri, cull, DepthControl::DISABLED)?)
     }
 
     /// Rasterize an F3DEX2/L3DEX line with the public width, shade, texture,
     /// scissor, blender, and read-only depth contract.
     pub fn draw_line(&mut self, line: &Line) {
-        self.draw_line_impl(line, DepthControl::for_line(line.other_mode));
+        accept_draw(self.try_draw_line(line));
+    }
+
+    pub(crate) fn try_draw_line(
+        &mut self,
+        line: &Line,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_line_impl(line, DepthControl::for_line(line.other_mode))?)
     }
 
     pub fn draw_line_no_depth(&mut self, line: &Line) {
-        self.draw_line_impl(line, DepthControl::DISABLED);
+        accept_draw(self.try_draw_line_no_depth(line));
+    }
+
+    pub(crate) fn try_draw_line_no_depth(
+        &mut self,
+        line: &Line,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_line_impl(line, DepthControl::DISABLED)?)
     }
 
     /// Rasterize a raw RDP triangle directly from its edge and attribute
@@ -865,18 +967,32 @@ impl Framebuffer {
     /// silicon lookup and fixed-width accumulator truncation remain separate
     /// fidelity work.
     pub fn draw_raw_rdp_triangle(&mut self, triangle: &RawRdpTriangle) {
-        self.draw_raw_rdp_triangle_impl(
-            triangle,
-            DepthControl::from_other_mode(triangle.other_mode),
-        );
+        accept_draw(self.try_draw_raw_rdp_triangle(triangle));
+    }
+
+    pub(crate) fn try_draw_raw_rdp_triangle(
+        &mut self,
+        triangle: &RawRdpTriangle,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_raw_rdp_triangle_impl(triangle, DepthControl::from_other_mode(triangle.other_mode))?)
     }
 
     pub fn draw_raw_rdp_triangle_no_depth(&mut self, triangle: &RawRdpTriangle) {
-        self.draw_raw_rdp_triangle_impl(triangle, DepthControl::DISABLED);
+        accept_draw(self.try_draw_raw_rdp_triangle_no_depth(triangle));
     }
 
-    fn draw_raw_rdp_triangle_impl(&mut self, triangle: &RawRdpTriangle, depth: DepthControl) {
-        require_supported_alpha_compare(triangle.other_mode, "raw RDP triangle");
+    pub(crate) fn try_draw_raw_rdp_triangle_no_depth(
+        &mut self,
+        triangle: &RawRdpTriangle,
+    ) -> Result<(), RenderError> {
+        Ok(self.draw_raw_rdp_triangle_impl(triangle, DepthControl::DISABLED)?)
+    }
+
+    fn draw_raw_rdp_triangle_impl(
+        &mut self,
+        triangle: &RawRdpTriangle,
+        depth: DepthControl,
+    ) -> Result<(), RasterFault> {
         let edge = triangle.edge;
         let yh_eighth = i32::from(edge.yh) * 2;
         let yl_eighth = i32::from(edge.yl) * 2;
@@ -952,6 +1068,7 @@ impl Framebuffer {
                 {
                     continue;
                 }
+                require_fragment_pipeline(triangle.other_mode, "raw RDP triangle")?;
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
                 let sample_y_eighth = y * 8 + sample_y_eighth;
@@ -1049,7 +1166,7 @@ impl Framebuffer {
                                     min_level: triangle.combiner.min_lod_level,
                                     require_texel1,
                                 },
-                            )
+                            )?
                     } else {
                         ([255; 4], [255; 4], 0.0)
                     };
@@ -1093,9 +1210,10 @@ impl Framebuffer {
                         blender: triangle.blender,
                         depth,
                     },
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     fn write_combined_fragment(
@@ -1104,17 +1222,19 @@ impl Framebuffer {
         y: i32,
         fragment: FragmentInputs,
         pipeline: FragmentPipeline,
-    ) -> bool {
+    ) -> Result<bool, RasterFault> {
         let mut fragment = fragment;
         if fragment.coverage.count() == 0 {
-            return false;
+            return Ok(false);
         }
         if pipeline.other_mode.primitive_depth_source()
             && (pipeline.depth.compare || pipeline.depth.update)
         {
-            let primitive = self
-                .primitive_depth
-                .expect("depth-enabled primitive selected primitive Z without G_SETPRIMDEPTH");
+            let primitive = self.primitive_depth.ok_or_else(|| {
+                RasterFault::rejected(
+                    "depth-enabled primitive selected primitive Z without G_SETPRIMDEPTH",
+                )
+            })?;
             let encoded =
                 crate::depth::pack(u32::from(primitive.z & 0x7fff) << 3, primitive.delta_z);
             fragment.z = (u32::from(primitive.z & 0x7fff) << 3) as f32;
@@ -1137,7 +1257,7 @@ impl Framebuffer {
         let (mut rgba, coverage) =
             apply_coverage_alpha(pipeline.other_mode, rgba, fragment.coverage);
         if coverage.count() == 0 {
-            return false;
+            return Ok(false);
         }
         if !pipeline.other_mode.alpha_coverage_select() {
             rgba[3] = apply_alpha_dither(
@@ -1155,9 +1275,9 @@ impl Framebuffer {
             pipeline.other_mode.blend_color_alpha,
             noise,
         ) {
-            return false;
+            return Ok(false);
         }
-        if pipeline.depth.compare || pipeline.depth.update {
+        Ok(if pipeline.depth.compare || pipeline.depth.update {
             self.set_depth_controlled_blended(
                 x,
                 y,
@@ -1187,11 +1307,15 @@ impl Framebuffer {
                 pipeline.blender,
                 pipeline.other_mode,
             )
-        }
+        })
     }
 
-    fn draw_triangle_impl(&mut self, tri: &Triangle, cull: CullMode, depth: DepthControl) {
-        require_supported_alpha_compare(tri.other_mode, "F3DEX2 triangle");
+    fn draw_triangle_impl(
+        &mut self,
+        tri: &Triangle,
+        cull: CullMode,
+        depth: DepthControl,
+    ) -> Result<(), RasterFault> {
         let [a, b, c] = tri.v;
         if tri.texture.is_some() {
             assert!(
@@ -1231,7 +1355,7 @@ impl Framebuffer {
 
         let area = edge(a, b, c);
         if area == 0.0 {
-            return; // degenerate triangle: zero screen-space area.
+            return Ok(()); // degenerate triangle: zero screen-space area.
         }
 
         // Back/front-face cull by the sign of the screen-space signed area.
@@ -1247,7 +1371,7 @@ impl Framebuffer {
             CullMode::Both => true,
         };
         if culled {
-            return;
+            return Ok(());
         }
 
         // Primitive-constant sampler inputs, hoisted out of the pixel loop.
@@ -1265,6 +1389,7 @@ impl Framebuffer {
                 if coverage.count() == 0 {
                     continue;
                 }
+                require_fragment_pipeline(tri.other_mode, "F3DEX2 triangle")?;
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
                 let p = Vertex {
@@ -1335,7 +1460,7 @@ impl Framebuffer {
                             min_level: tri.combiner.min_lod_level,
                             require_texel1,
                         },
-                    )
+                    )?
                 } else {
                     ([255; 4], [255; 4], 0.0)
                 };
@@ -1370,13 +1495,13 @@ impl Framebuffer {
                         blender: tri.blender,
                         depth,
                     },
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
-    fn draw_line_impl(&mut self, line: &Line, depth: DepthControl) {
-        require_supported_alpha_compare(line.other_mode, "F3DEX2/L3DEX line");
+    fn draw_line_impl(&mut self, line: &Line, depth: DepthControl) -> Result<(), RasterFault> {
         let [a, b] = line.v;
         if line.texture.is_some() {
             assert!(
@@ -1445,6 +1570,7 @@ impl Framebuffer {
                 if coverage.count() == 0 {
                     continue;
                 }
+                require_fragment_pipeline(line.other_mode, "F3DEX2/L3DEX line")?;
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
                 let sample_x = x as f32 + sample_x_eighth as f32 / 8.0;
@@ -1480,7 +1606,7 @@ impl Framebuffer {
                             min_level: line.combiner.min_lod_level,
                             require_texel1,
                         },
-                    )
+                    )?
                 } else {
                     ([255; 4], [255; 4], 0.0)
                 };
@@ -1504,8 +1630,9 @@ impl Framebuffer {
                         blender: line.blender,
                         depth,
                     },
-                );
+                )?;
             }
         }
+        Ok(())
     }
 }

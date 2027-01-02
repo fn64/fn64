@@ -1,24 +1,49 @@
+use crate::RasterFault;
 use crate::gbi::*;
 use super::*;
 
-pub(super) fn require_supported_alpha_compare(other_mode: OtherMode, primitive: &str) {
+pub(super) fn require_supported_alpha_compare(
+    other_mode: OtherMode,
+    primitive: &str,
+) -> Result<(), RasterFault> {
     match other_mode.alpha_compare() {
-        AlphaCompare::None | AlphaCompare::Threshold | AlphaCompare::Dither => {}
-        AlphaCompare::Reserved => {
-            panic!("{primitive} selected reserved G_AC alpha-compare mode 2")
-        }
+        AlphaCompare::None | AlphaCompare::Threshold | AlphaCompare::Dither => Ok(()),
+        AlphaCompare::Reserved => Err(RasterFault::unsupported(
+            "render.rdp.alpha-compare",
+            format!("{primitive} selected reserved G_AC alpha-compare mode 2"),
+        )),
     }
 }
 
-pub(super) fn require_safe_fill_cycle_bypass(other_mode: OtherMode, primitive: &str) {
-    if let Err(hazards) = other_mode.validate_fill_cycle_bypass() {
-        crate::render_unsupported_panic(
+/// State the one/two-cycle fragment pipeline needs before it can shade.
+/// Callers ask at the first covered fragment: a primitive that covers nothing
+/// is a valid zero-pixel draw whatever its modes hold.
+pub(super) fn require_fragment_pipeline(
+    other_mode: OtherMode,
+    primitive: &str,
+) -> Result<(), RasterFault> {
+    require_supported_alpha_compare(other_mode, primitive)?;
+    match other_mode.cycle_type() {
+        CycleType::OneCycle | CycleType::TwoCycle => Ok(()),
+        cycle @ (CycleType::Copy | CycleType::Fill) => Err(RasterFault::unsupported(
+            "render.rdp.fragment-cycle",
+            format!("{primitive} reached the color combiner in {cycle:?} cycle"),
+        )),
+    }
+}
+
+pub(super) fn require_safe_fill_cycle_bypass(
+    other_mode: OtherMode,
+    primitive: &str,
+) -> Result<(), RasterFault> {
+    other_mode.validate_fill_cycle_bypass().map_err(|hazards| {
+        RasterFault::unsupported(
             "render.rdp.fill-cycle-hazard-state",
             format!(
                 "{primitive} in Fill cycle retains unsafe {hazards} state; the public fill contract requires G_RM_NOOP/G_RM_NOOP2, and retaining Z/framebuffer consumers is outside that safe contract (a depth read can hang the RDP)"
             ),
-        );
-    }
+        )
+    })
 }
 
 /// Screen-registered three-bit thresholds for the two ordered RGB modes.
