@@ -11,8 +11,8 @@ use egui::{
 
 pub use super::model::{ControllerFamily, InputGlyphSet};
 use super::theme::{
-    mono_medium, ui_regular, ALERT, BUILDING, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY,
-    TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    font_caption_mono, font_legend, ALERT, BUILDING, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
+    RADIUS_XS, RAISED, READY, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
 
 /// Semantic UI action rendered through the active [`InputGlyphSet`].
@@ -53,7 +53,9 @@ impl InputGlyphSet {
             (Self::StandardAbxy, UiAction::Navigate) => "D-Pad",
             (Self::StandardAbxy, UiAction::Select) => "A",
             (Self::StandardAbxy, UiAction::Back) => "B",
-            (Self::StandardAbxy, UiAction::QuickMenu) => "Menu",
+            // Menu/Start goes to the game's Start button; the in-game menu opens
+            // via the Home/Guide button or holding Start+Select.
+            (Self::StandardAbxy, UiAction::QuickMenu) => "Home / Hold Start+Select",
             (Self::StandardAbxy, UiAction::Skip) => "Menu",
             (Self::StandardAbxy, UiAction::Save) => "RB",
             (Self::StandardAbxy, UiAction::Load) => "LB",
@@ -65,7 +67,9 @@ impl InputGlyphSet {
             (Self::ShapeButtons, UiAction::Navigate) => "D-Pad",
             (Self::ShapeButtons, UiAction::Select) => "Cross",
             (Self::ShapeButtons, UiAction::Back) => "Circle",
-            (Self::ShapeButtons, UiAction::QuickMenu) => "Options",
+            // Options goes to the game's Start button; the in-game menu opens
+            // via the Home button or holding Start+Select.
+            (Self::ShapeButtons, UiAction::QuickMenu) => "Home / Hold Start+Select",
             (Self::ShapeButtons, UiAction::Skip) => "Options",
             (Self::ShapeButtons, UiAction::Save) => "R1",
             (Self::ShapeButtons, UiAction::Load) => "L1",
@@ -77,7 +81,8 @@ impl InputGlyphSet {
             (Self::ClassicSixButton, UiAction::Navigate) => "D-Pad",
             (Self::ClassicSixButton, UiAction::Select) => "A",
             (Self::ClassicSixButton, UiAction::Back) => "B",
-            (Self::ClassicSixButton, UiAction::QuickMenu) => "ZR",
+            // N64 pads open the in-game menu via Home or holding L+Start.
+            (Self::ClassicSixButton, UiAction::QuickMenu) => "Home / Hold L+Start",
             (Self::ClassicSixButton, UiAction::Skip) => "Start",
             (Self::ClassicSixButton, UiAction::Save) => "R",
             (Self::ClassicSixButton, UiAction::Load) => "L",
@@ -85,6 +90,16 @@ impl InputGlyphSet {
             (Self::ClassicSixButton, UiAction::RoomChat) => "Z",
             (Self::ClassicSixButton, UiAction::PrevTab) => "L",
             (Self::ClassicSixButton, UiAction::NextTab) => "R",
+        }
+    }
+
+    /// Accurate single-device-pure gesture phrase for opening or closing the
+    /// in-game menu (matching `fn64-shell`'s Home button and hold-chord rules).
+    pub const fn menu_open_gesture(self) -> &'static str {
+        match self {
+            Self::KeyboardMouse => "Esc / F1",
+            Self::StandardAbxy | Self::ShapeButtons => "Home or Hold Start+Select",
+            Self::ClassicSixButton => "Home or Hold L+Start",
         }
     }
 
@@ -173,9 +188,8 @@ fn glyph_style(glyph_set: InputGlyphSet, action: UiAction) -> VectorGlyph {
         (InputGlyphSet::StandardAbxy, UiAction::Back) => VectorGlyph::CircleText {
             accent: ALERT.gamma_multiply(0.8),
         },
-        (InputGlyphSet::StandardAbxy, UiAction::QuickMenu | UiAction::Skip) => {
-            VectorGlyph::MenuBars
-        }
+        (InputGlyphSet::StandardAbxy, UiAction::QuickMenu) => VectorGlyph::CapsulePill,
+        (InputGlyphSet::StandardAbxy, UiAction::Skip) => VectorGlyph::MenuBars,
         (InputGlyphSet::StandardAbxy, UiAction::Screenshot | UiAction::RoomChat) => {
             VectorGlyph::ViewWindows
         }
@@ -250,13 +264,13 @@ pub fn paint_glyph_cap(ui: &mut Ui, glyph_set: InputGlyphSet, action: UiAction) 
 fn paint_keycap(ui: &mut Ui, label: &str) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), mono_medium(10.5), TEXT_SECONDARY);
+        .layout_no_wrap(label.to_owned(), font_caption_mono(), TEXT_SECONDARY);
     let size = Vec2::new((galley.size().x + 12.0).max(22.0), 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
     painter.rect(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(RADIUS_XS),
         RAISED,
         Stroke::new(1.0, HAIRLINE_STRONG),
         StrokeKind::Inside,
@@ -278,7 +292,7 @@ fn paint_keycap(ui: &mut Ui, label: &str) -> Response {
 fn paint_circle_text(ui: &mut Ui, label: &str, accent: Color32) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), mono_medium(11.0), TEXT);
+        .layout_no_wrap(label.to_owned(), font_caption_mono(), TEXT);
     let diameter = (galley.size().x + 11.0).max(21.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
     let painter = ui.painter();
@@ -400,7 +414,7 @@ fn paint_pill(
 ) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), mono_medium(10.5), TEXT_SECONDARY);
+        .layout_no_wrap(label.to_owned(), font_caption_mono(), TEXT_SECONDARY);
     let size = Vec2::new((galley.size().x + 16.0).max(26.0), 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -441,7 +455,7 @@ pub fn paint_action_hint(ui: &mut Ui, glyph_set: InputGlyphSet, hint: UiActionHi
     paint_glyph_cap(ui, glyph_set, hint.action);
     ui.label(
         RichText::new(hint.label)
-            .font(ui_regular(11.5))
+            .font(font_legend())
             .color(TEXT_MUTED),
     );
 }
@@ -486,10 +500,36 @@ mod tests {
 
     #[test]
     fn quick_menu_and_skip_glyphs_match_spec_per_device_family() {
-        assert_eq!(InputGlyphSet::KeyboardMouse.cap_label(UiAction::QuickMenu), "F1");
-        assert_eq!(InputGlyphSet::StandardAbxy.cap_label(UiAction::QuickMenu), "Menu");
-        assert_eq!(InputGlyphSet::ShapeButtons.cap_label(UiAction::QuickMenu), "Options");
-        assert_eq!(InputGlyphSet::ClassicSixButton.cap_label(UiAction::QuickMenu), "ZR");
+        assert_eq!(
+            InputGlyphSet::KeyboardMouse.cap_label(UiAction::QuickMenu),
+            "F1"
+        );
+        assert_eq!(
+            InputGlyphSet::StandardAbxy.cap_label(UiAction::QuickMenu),
+            "Home / Hold Start+Select"
+        );
+        assert_eq!(
+            InputGlyphSet::ShapeButtons.cap_label(UiAction::QuickMenu),
+            "Home / Hold Start+Select"
+        );
+        assert_eq!(
+            InputGlyphSet::ClassicSixButton.cap_label(UiAction::QuickMenu),
+            "Home / Hold L+Start"
+        );
+
+        assert_eq!(InputGlyphSet::KeyboardMouse.menu_open_gesture(), "Esc / F1");
+        assert_eq!(
+            InputGlyphSet::StandardAbxy.menu_open_gesture(),
+            "Home or Hold Start+Select"
+        );
+        assert_eq!(
+            InputGlyphSet::ShapeButtons.menu_open_gesture(),
+            "Home or Hold Start+Select"
+        );
+        assert_eq!(
+            InputGlyphSet::ClassicSixButton.menu_open_gesture(),
+            "Home or Hold L+Start"
+        );
 
         assert_eq!(InputGlyphSet::KeyboardMouse.cap_label(UiAction::Skip), "Esc");
         assert_eq!(InputGlyphSet::StandardAbxy.cap_label(UiAction::Skip), "Menu");
@@ -503,8 +543,20 @@ mod tests {
             "F1", "F5", "F9", "F12", "Esc", "Enter", "Tab", "Arrows", "PgUp", "PgDn",
         ];
         let pad_only = [
-            "D-Pad", "ZR", "Options", "Cross", "Circle", "RB", "LB", "R1", "L1", "Menu", "View",
-            "Touchpad", "Capture",
+            "D-Pad",
+            "Home / Hold Start+Select",
+            "Home / Hold L+Start",
+            "Options",
+            "Cross",
+            "Circle",
+            "RB",
+            "LB",
+            "R1",
+            "L1",
+            "Menu",
+            "View",
+            "Touchpad",
+            "Capture",
         ];
 
         for set in ALL_SETS {

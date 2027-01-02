@@ -28,9 +28,14 @@ use super::room::{
 };
 use super::save_cards::{draw_saves_manager_from_snapshot, SaveCardsState};
 use super::theme::{
-    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING,
-    CTA_BG, CTA_FG, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAIL_BG, RAIL_BORDER, RAIL_CARD_BG,
-    RAIL_CARD_HOVER, READY, SURFACE, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    color_with_alpha, current_ui_scale_mode, focus_ring_stroke, font_body_semibold, font_caption,
+    font_caption_medium, font_caption_mono, font_caption_semibold, font_display, font_label,
+    font_label_semibold, font_legend, font_title, ALERT, ALERT_BG, ALERT_BORDER_STRONG, BUILDING,
+    BUILDING_BG, BUILDING_BORDER, CTA_BADGE_BG, CTA_BADGE_BORDER, CTA_BADGE_TEXT, CTA_BG, CTA_FG,
+    FORM_RADIUS_PILL, FORM_RADIUS_TRACK, HAIRLINE, HAIRLINE_STRONG, RADIUS_LG, RADIUS_MD,
+    RADIUS_PILL, RADIUS_XS, RAIL_BG, RAIL_BORDER, RAIL_CARD_BG, RAIL_CARD_HOVER, RAIL_SCRIM, READY,
+    READY_BG, READY_BORDER, READY_ROW_BG, READY_ROW_BORDER, READY_ROW_HOVER, READY_TEXT, SURFACE,
+    TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
 #[cfg(test)]
 use super::theme::SURFACE_ELEVATED;
@@ -68,6 +73,7 @@ pub(super) struct DrawerState {
     pub quick_opened_at: Option<Instant>,
     pub focus_resume_next_frame: bool,
     pub confirm_leave_match: bool,
+    pub focus_stay_next_frame: bool,
     pub chat_input: String,
     pub cheat_input: String,
     pub save_cards: SaveCardsState,
@@ -82,6 +88,7 @@ impl DrawerState {
         self.quick_opened_at = Some(Instant::now());
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
+        self.focus_stay_next_frame = false;
         self.advanced_engine_open = false;
     }
 
@@ -90,6 +97,7 @@ impl DrawerState {
         self.quick_opened_at = Some(Instant::now());
         self.focus_resume_next_frame = subview == QuickSubview::Root;
         self.confirm_leave_match = false;
+        self.focus_stay_next_frame = false;
         self.advanced_engine_open = false;
     }
 
@@ -97,6 +105,7 @@ impl DrawerState {
         self.quick_subview = QuickSubview::Root;
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
+        self.focus_stay_next_frame = false;
         self.advanced_engine_open = false;
     }
 
@@ -156,9 +165,9 @@ pub(super) fn draw_quick_drawer(
     paint_right_edge_vignette(ui, rect, progress);
 
     let alpha = (RAIL_BG.a() as f32 * progress).round() as u8;
-    let fill = Color32::from_rgba_unmultiplied(11, 13, 18, alpha);
+    let fill = color_with_alpha(RAIL_SCRIM, alpha);
     let border_alpha = (RAIL_BORDER.a() as f32 * progress).round() as u8;
-    let border = Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha);
+    let border = color_with_alpha(Color32::WHITE, border_alpha);
 
     ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     ui.painter()
@@ -191,8 +200,8 @@ pub(super) fn draw_quick_drawer(
         return outcome;
     }
 
-    // Reserve pinned footer for Quit to Library + adaptive input legend.
-    let footer_h = if compact { 74.0 } else { 84.0 };
+    // Reserve pinned footer for Quit to Library + menu gesture + adaptive input legend.
+    let footer_h = if compact { 84.0 } else { 94.0 };
     let available = ui.available_rect_before_wrap();
     let split = (available.bottom() - footer_h).max(available.top());
     let body_rect = Rect::from_min_max(available.min, Pos2::new(available.right(), split));
@@ -207,7 +216,7 @@ pub(super) fn draw_quick_drawer(
             ui.add(
                 egui::Label::new(
                     RichText::new(snapshot.game_title.unwrap_or("fn64"))
-                        .font(display_font(if compact { 18.0 } else { 20.0 }))
+                        .font(if compact { font_title() } else { font_display() })
                         .color(TEXT),
                 )
                 .truncate(),
@@ -240,8 +249,11 @@ pub(super) fn draw_quick_drawer(
             outcome.close_quick = true;
         }
 
+        let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
+
         if !snapshot.in_match {
             state.confirm_leave_match = false;
+            state.focus_stay_next_frame = false;
         }
         if state.confirm_leave_match && snapshot.in_match {
             ui.add_space(8.0);
@@ -252,18 +264,31 @@ pub(super) fn draw_quick_drawer(
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("Leave this online match and return to Library?")
-                            .font(ui_medium(12.5))
+                            .font(font_label())
                             .color(TEXT),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if destructive_button(ui, "Leave Match").clicked() {
+                        let confirm_leave = destructive_button(ui, "Leave Match");
+                        zone.register_with_rect(confirm_leave.id, confirm_leave.rect);
+                        if confirm_leave.clicked() {
                             state.confirm_leave_match = false;
+                            state.focus_stay_next_frame = false;
                             commands.push(CouchCommand::ReturnToLibrary);
                         }
-                        if form_secondary_button(ui, "Stay").clicked() {
+                        let stay = form_secondary_button(ui, "Stay");
+                        zone.register_with_rect(stay.id, stay.rect);
+                        if std::mem::take(&mut state.focus_stay_next_frame) {
+                            // Transfer focus immediately to Stay so pressing A/Confirm
+                            // cannot stay stranded on the footer Leave Match trigger.
+                            stay.request_focus();
+                            ui.scroll_to_rect(stay.rect, Some(egui::Align::Center));
+                        }
+                        if stay.clicked() {
                             state.confirm_leave_match = false;
+                            state.focus_stay_next_frame = false;
+                            state.focus_resume_next_frame = true;
                         }
                     });
                 });
@@ -277,7 +302,6 @@ pub(super) fn draw_quick_drawer(
             14.0
         });
 
-        let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
         let row_gap = if tight {
             3.0
         } else if compact {
@@ -368,7 +392,7 @@ pub(super) fn draw_quick_drawer(
             ui.add_space(row_gap);
             let clip = draw_rail_action_button(ui, super::enhancements_panel::SAVE_CLIP, compact);
             zone.register(clip.id);
-            if clip.clicked() {
+            if activated_by_click_or_gamepad(ui, &clip) {
                 commands.push(CouchCommand::SaveInstantReplay);
             }
         }
@@ -377,11 +401,11 @@ pub(super) fn draw_quick_drawer(
         focus.register_zone(zone);
     });
 
-    // Pinned bottom footer: End Match / Quit to Library + adaptive input legend.
+    // Pinned bottom footer: End Match / Quit to Library + menu gesture + adaptive input legend.
     let mut footer = child_at(ui, footer_rect);
     footer.spacing_mut().item_spacing.y = 0.0;
     hline(&footer, rect, footer.cursor().top());
-    footer.add_space(if compact { 8.0 } else { 12.0 });
+    footer.add_space(if compact { 6.0 } else { 8.0 });
     let footer_label = if snapshot.in_match {
         if snapshot.room.is_some_and(|r| r.is_host) {
             "End Match"
@@ -391,18 +415,36 @@ pub(super) fn draw_quick_drawer(
     } else {
         "Quit to Library"
     };
-    let quit = draw_rail_action_button(&mut footer, footer_label, compact);
-    if quit.clicked() {
+    let footer_action_enabled = !(state.confirm_leave_match && snapshot.in_match);
+    let quit = draw_rail_action_button_enabled(&mut footer, footer_label, compact, footer_action_enabled);
+    if footer_action_enabled && activated_by_click_or_gamepad(&footer, &quit) {
         if snapshot.in_match {
             state.confirm_leave_match = true;
+            state.focus_stay_next_frame = true;
+            quit.surrender_focus();
+            footer.ctx().request_repaint();
         } else {
             commands.push(CouchCommand::ReturnToLibrary);
         }
     }
-    footer.add_space(if compact { 7.0 } else { 10.0 });
+    footer.add_space(if compact { 5.0 } else { 6.0 });
+    let menu_hint = [format!("Menu: {}", glyph_set.menu_open_gesture())];
+    let (menu_rect, _) = footer.allocate_exact_size(
+        Vec2::new(footer.available_width(), 18.0),
+        Sense::hover(),
+    );
+    paint_dot_separated_text(
+        footer.painter(),
+        menu_rect.center(),
+        Align2::CENTER_CENTER,
+        &menu_hint,
+        font_legend(),
+        TEXT_SECONDARY,
+    );
+    footer.add_space(if compact { 3.0 } else { 4.0 });
     let legend_parts = root_input_legend_parts(snapshot, glyph_set);
     let (legend_rect, _) = footer.allocate_exact_size(
-        Vec2::new(footer.available_width(), 16.0),
+        Vec2::new(footer.available_width(), 19.0),
         Sense::hover(),
     );
     paint_dot_separated_text(
@@ -410,7 +452,7 @@ pub(super) fn draw_quick_drawer(
         legend_rect.center(),
         Align2::CENTER_CENTER,
         &legend_parts,
-        mono_medium(10.5),
+        font_legend(),
         TEXT_MUTED,
     );
 
@@ -440,11 +482,12 @@ fn paint_right_edge_vignette(ui: &Ui, rail_rect: Rect, progress: f32) {
         painter.rect_filled(
             strip,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(11, 13, 18, alpha),
+            color_with_alpha(RAIL_SCRIM, alpha),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_subview(
     ui: &mut Ui,
     rail_rect: Rect,
@@ -467,9 +510,9 @@ fn draw_subview(
     let footer_height = if is_display {
         if compact { 64.0 } else { 72.0 }
     } else if compact {
-        26.0
-    } else {
         30.0
+    } else {
+        34.0
     };
     let (body_rect, footer_rect) = available.split_top_bottom_at_y(
         (available.bottom() - footer_height).max(available.top()),
@@ -526,13 +569,13 @@ fn draw_subview(
         footer.spacing_mut().item_spacing.y = 0.0;
         if is_display {
             hline(&footer, rail_rect, footer.cursor().top());
-            footer.add_space(if compact { 7.0 } else { 10.0 });
-            draw_display_live_readout_card(&mut footer, snapshot);
-            footer.add_space(if compact { 5.0 } else { 8.0 });
+            footer.add_space(if compact { 6.0 } else { 8.0 });
+            draw_display_live_readout_card(&mut footer, snapshot, compact);
+            footer.add_space(if compact { 4.0 } else { 6.0 });
             let back_cap = glyph_set.cap_label(UiAction::Back);
             let parts = [format!("{back_cap} Back"), "Changes apply live".to_owned()];
             let (legend_rect, _) = footer.allocate_exact_size(
-                Vec2::new(footer.available_width(), 16.0),
+                Vec2::new(footer.available_width(), 20.0),
                 Sense::hover(),
             );
             paint_dot_separated_text(
@@ -540,7 +583,7 @@ fn draw_subview(
                 legend_rect.center(),
                 Align2::CENTER_CENTER,
                 &parts,
-                mono_medium(10.5),
+                font_legend(),
                 TEXT_MUTED,
             );
         } else {
@@ -554,7 +597,7 @@ fn draw_subview(
                 vec![format!("{back_cap} Back")]
             };
             let (legend_rect, _) = footer.allocate_exact_size(
-                Vec2::new(footer.available_width(), 16.0),
+                Vec2::new(footer.available_width(), 20.0),
                 Sense::hover(),
             );
             paint_dot_separated_text(
@@ -562,7 +605,7 @@ fn draw_subview(
                 legend_rect.center(),
                 Align2::CENTER_CENTER,
                 &parts,
-                mono_medium(10.5),
+                font_legend(),
                 TEXT_MUTED,
             );
         }
@@ -646,24 +689,9 @@ fn draw_rail_engine_strip(
         _ => {}
     }
     let (dot_color, bg_fill, stroke_color, text_color) = match pill.tone {
-        EnginePillTone::Native => (
-            READY,
-            Color32::from_rgba_unmultiplied(52, 199, 123, 24),
-            Color32::from_rgba_unmultiplied(52, 199, 123, 82),
-            Color32::from_rgb(0x88, 0xE6, 0xB3),
-        ),
-        EnginePillTone::Building => (
-            BUILDING,
-            Color32::from_rgba_unmultiplied(229, 169, 60, 22),
-            Color32::from_rgba_unmultiplied(229, 169, 60, 82),
-            TEXT,
-        ),
-        EnginePillTone::Failed => (
-            ALERT,
-            Color32::from_rgba_unmultiplied(229, 107, 111, 22),
-            Color32::from_rgba_unmultiplied(229, 107, 111, 88),
-            ALERT,
-        ),
+        EnginePillTone::Native => (READY, READY_BG, READY_BORDER, READY_TEXT),
+        EnginePillTone::Building => (BUILDING, BUILDING_BG, BUILDING_BORDER, TEXT),
+        EnginePillTone::Failed => (ALERT, ALERT_BG, ALERT_BORDER_STRONG, ALERT),
         EnginePillTone::InstantPlay => (TEXT_MUTED, RAIL_CARD_BG, HAIRLINE_STRONG, TEXT_SECONDARY),
     };
     ui.horizontal_wrapped(|ui| {
@@ -673,13 +701,13 @@ fn draw_rail_engine_strip(
         let resp = egui::Frame::new()
             .fill(bg_fill)
             .stroke(Stroke::new(1.0, stroke_color))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(RADIUS_LG))
             .inner_margin(egui::Margin::symmetric(9, 3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     status_dot(ui, dot_color);
-                    let font = mono_medium(11.0);
+                    let font = font_caption_mono();
                     let text_w: f32 = pill_parts
                         .iter()
                         .map(|p| {
@@ -691,7 +719,7 @@ fn draw_rail_engine_strip(
                         .sum::<f32>()
                         + 12.0 * (pill_parts.len().saturating_sub(1) as f32);
                     let (trect, _) =
-                        ui.allocate_exact_size(Vec2::new(text_w.ceil(), 15.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(text_w.ceil(), 16.0), Sense::hover());
                     paint_dot_separated_text(
                         ui.painter(),
                         Pos2::new(trect.left(), trect.center().y),
@@ -710,12 +738,12 @@ fn draw_rail_engine_strip(
             egui::Frame::new()
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(RADIUS_LG))
                 .inner_margin(egui::Margin::symmetric(9, 3))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("Delay {} ms", link.delay_ms))
-                            .font(mono_medium(11.0))
+                            .font(font_caption_mono())
                             .color(TEXT_SECONDARY),
                     );
                 });
@@ -738,7 +766,7 @@ fn draw_rail_engine_strip(
     {
         ui.label(
             RichText::new("Leave the match to restart in native.")
-                .font(ui_regular(11.5))
+                .font(font_caption())
                 .color(TEXT_MUTED),
         );
     } else if let Some(note) = pill.detail.as_deref() {
@@ -747,7 +775,7 @@ fn draw_rail_engine_strip(
         } else {
             TEXT_MUTED
         };
-        ui.label(RichText::new(note).font(ui_regular(11.5)).color(color));
+        ui.label(RichText::new(note).font(font_caption()).color(color));
     }
 }
 
@@ -771,7 +799,7 @@ fn draw_rail_subview_header(
         let (rect, response) = ui.allocate_exact_size(back_size, Sense::CLICK | Sense::FOCUSABLE);
         if response.hovered() || response.has_focus() {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), RAIL_CARD_HOVER);
+                .rect_filled(rect, CornerRadius::same(FORM_RADIUS_PILL), RAIL_CARD_HOVER);
         }
         paint_focus_ring(ui, &response);
         let icon_rect = Rect::from_center_size(
@@ -783,7 +811,7 @@ fn draw_rail_subview_header(
             Pos2::new(icon_rect.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            display_font(16.5),
+            font_title(),
             TEXT,
         );
         if activated_by_click_or_gamepad(ui, &response) {
@@ -795,7 +823,7 @@ fn draw_rail_subview_header(
                 let reset = ui.add(
                     egui::Button::new(
                         RichText::new("Reset")
-                            .font(ui_medium(12.0))
+                            .font(font_caption_medium())
                             .color(TEXT_SECONDARY),
                     )
                     .frame(false),
@@ -821,7 +849,7 @@ fn draw_rail_subview_header(
                     {
                         ui.label(
                             RichText::new(format!("{save} / {load}"))
-                                .font(mono_medium(11.0))
+                                .font(font_caption_mono())
                                 .color(TEXT_MUTED),
                         );
                     }
@@ -871,7 +899,7 @@ fn draw_resume_button(
         CTA_BG
     };
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), fill);
+        .rect_filled(rect, CornerRadius::same(FORM_RADIUS_TRACK), fill);
     paint_focus_ring(ui, &response);
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.left() + 20.0, rect.center().y),
@@ -882,32 +910,36 @@ fn draw_resume_button(
         Pos2::new(rect.left() + 34.0, rect.center().y),
         Align2::LEFT_CENTER,
         "Resume",
-        ui_semibold(14.0),
+        font_body_semibold(),
         CTA_FG,
     );
 
     // Single-device-pure Back/Resume keycap badge on the right edge (Esc on KB, B/Circle on pad).
     let cap_label = glyph_set.cap_label(UiAction::Back);
-    let badge_w = (cap_label.len() as f32 * 6.8 + 14.0).max(26.0);
+    let cap_galley = ui.painter().layout_no_wrap(
+        cap_label.to_owned(),
+        font_caption_mono(),
+        CTA_BADGE_TEXT,
+    );
+    let badge_w = (cap_galley.size().x + 14.0).max(28.0);
     let badge = Rect::from_center_size(
         Pos2::new(rect.right() - 10.0 - badge_w * 0.5, rect.center().y),
         Vec2::new(badge_w, 22.0),
     );
-    let badge_radius = if glyph_set.is_gamepad() { 11 } else { 5 };
+    let badge_radius = if glyph_set.is_gamepad() {
+        RADIUS_PILL
+    } else {
+        RADIUS_XS
+    };
     ui.painter().rect(
         badge,
         CornerRadius::same(badge_radius),
-        Color32::from_rgba_unmultiplied(11, 13, 18, 18),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(11, 13, 18, 38)),
+        CTA_BADGE_BG,
+        Stroke::new(1.0, CTA_BADGE_BORDER),
         StrokeKind::Inside,
     );
-    ui.painter().text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        cap_label,
-        mono_medium(10.5),
-        Color32::from_rgb(0x30, 0x35, 0x42),
-    );
+    let cap_pos = Align2::CENTER_CENTER.align_size_within_rect(cap_galley.size(), badge);
+    ui.painter().galley(cap_pos.min, cap_galley, CTA_BADGE_TEXT);
     activated_by_click_or_gamepad(ui, &response)
 }
 
@@ -923,6 +955,7 @@ fn draw_rail_menu_row(
     draw_rail_menu_row_accent(ui, title, preview_parts, dot, false, compact, tight, zone)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_rail_menu_row_accent(
     ui: &mut Ui,
     title: &str,
@@ -950,9 +983,9 @@ fn draw_rail_menu_row_accent(
     zone.register_enabled_with_rect(response.id, true, rect);
     let fill = if emerald_accent {
         if response.hovered() || response.has_focus() {
-            Color32::from_rgba_unmultiplied(24, 52, 42, 238)
+            READY_ROW_HOVER
         } else {
-            Color32::from_rgba_unmultiplied(17, 38, 31, 230)
+            READY_ROW_BG
         }
     } else if response.hovered() || response.has_focus() {
         RAIL_CARD_HOVER
@@ -960,9 +993,9 @@ fn draw_rail_menu_row_accent(
         RAIL_CARD_BG
     };
     let stroke = if response.has_focus() {
-        Stroke::new(1.5, FOCUS_RING)
+        focus_ring_stroke(current_ui_scale_mode(ui.ctx()))
     } else if emerald_accent {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(52, 199, 123, 96))
+        Stroke::new(1.0, READY_ROW_BORDER)
     } else if response.hovered() {
         Stroke::new(1.0, HAIRLINE_STRONG)
     } else {
@@ -970,7 +1003,7 @@ fn draw_rail_menu_row_accent(
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(FORM_RADIUS_TRACK),
         fill,
         stroke,
         StrokeKind::Inside,
@@ -1000,12 +1033,12 @@ fn draw_rail_menu_row_accent(
         Align2::RIGHT_CENTER,
         preview_parts,
         if emerald_accent {
-            mono_medium(if compact { 10.5 } else { 11.0 })
+            font_caption_mono()
         } else {
-            ui_regular(if compact { 11.5 } else { 12.0 })
+            font_caption()
         },
         if emerald_accent {
-            Color32::from_rgb(0x88, 0xE6, 0xB3)
+            READY_TEXT
         } else {
             TEXT_MUTED
         },
@@ -1024,7 +1057,7 @@ fn draw_rail_menu_row_accent(
     let title_max_w = (right_edge - title_x - 10.0).max(24.0);
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
-        ui_medium(if compact { 13.0 } else { 13.5 }),
+        font_label(),
         TEXT,
     );
     title_job.wrap = egui::text::TextWrapping::truncate_at_width(title_max_w);
@@ -1039,27 +1072,41 @@ fn draw_rail_menu_row_accent(
 }
 
 fn draw_rail_action_button(ui: &mut Ui, label: &str, compact: bool) -> egui::Response {
+    draw_rail_action_button_enabled(ui, label, compact, true)
+}
+
+fn draw_rail_action_button_enabled(
+    ui: &mut Ui,
+    label: &str,
+    compact: bool,
+    enabled: bool,
+) -> egui::Response {
     let height = if compact { 32.0 } else { 38.0 };
     let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let rect = outer.shrink2(Vec2::new(2.0, 0.0));
-    let response = ui.interact(
-        rect,
-        ui.make_persistent_id(("fn64-rail-action", label)),
-        Sense::CLICK | Sense::FOCUSABLE,
-    );
-    let fill = if response.hovered() || response.has_focus() {
+    let sense = if enabled {
+        Sense::CLICK | Sense::FOCUSABLE
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.make_persistent_id(("fn64-rail-action", label)), sense);
+    let fill = if !enabled {
+        SURFACE
+    } else if response.hovered() || response.has_focus() {
         RAIL_CARD_HOVER
     } else {
         RAIL_CARD_BG
     };
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5, FOCUS_RING)
+    let stroke = if !enabled {
+        Stroke::new(1.0, HAIRLINE)
+    } else if response.has_focus() {
+        focus_ring_stroke(current_ui_scale_mode(ui.ctx()))
     } else {
         Stroke::new(1.0, HAIRLINE_STRONG)
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(FORM_RADIUS_TRACK),
         fill,
         stroke,
         StrokeKind::Inside,
@@ -1068,8 +1115,8 @@ fn draw_rail_action_button(ui: &mut Ui, label: &str, compact: bool) -> egui::Res
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        ui_medium(if compact { 12.5 } else { 13.0 }),
-        TEXT,
+        font_label(),
+        if enabled { TEXT } else { TEXT_MUTED },
     );
     response
 }
@@ -1269,7 +1316,7 @@ fn draw_display_subview(
     }
     if let Some(msg) = snapshot.preset_message {
         ui.add_space(4.0);
-        ui.label(RichText::new(msg).font(ui_regular(11.5)).color(TEXT_MUTED));
+        ui.label(RichText::new(msg).font(font_caption()).color(TEXT_MUTED));
     }
 
     ui.add_space(gap);
@@ -1461,13 +1508,13 @@ fn draw_display_subview(
 fn rail_field_label(ui: &mut Ui, label: &str) {
     ui.label(
         RichText::new(label)
-            .font(ui_medium(12.0))
+            .font(font_caption_medium())
             .color(TEXT_SECONDARY),
     );
     ui.add_space(5.0);
 }
 
-fn draw_display_live_readout_card(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
+fn draw_display_live_readout_card(ui: &mut Ui, snapshot: &GameSnapshot<'_>, compact: bool) {
     let raster = snapshot
         .visuals
         .predicted_raster
@@ -1498,15 +1545,16 @@ fn draw_display_live_readout_card(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
         backend.to_owned(),
     ];
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    let card_h = if compact { 30.0 } else { 32.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h), Sense::hover());
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(RADIUS_MD),
         RAIL_CARD_BG,
         Stroke::new(1.0, HAIRLINE),
         StrokeKind::Inside,
     );
-    let font = mono_medium(11.5);
+    let font = font_caption_mono();
     let text_w: f32 = parts
         .iter()
         .map(|p| {
@@ -1603,16 +1651,34 @@ fn draw_audio_subview(
             commands.push(CouchCommand::SetLatencyPreset(preset));
         }
         ui.add_space(6.0);
-        let note = if latency.audio_available {
+        if latency.audio_available {
             let delta = latency.audio_underrun_delta.unwrap_or(0);
-            format!(
+            let plain_summary = if delta > 0 {
+                "Audio hiccups detected — try Safe (80 ms)."
+            } else {
+                "Audio buffer steady."
+            };
+            ui.label(
+                RichText::new(plain_summary)
+                    .font(font_caption())
+                    .color(if delta > 0 { BUILDING } else { TEXT_SECONDARY }),
+            );
+            let technical = format!(
                 "Queue target: {} ms / Underruns +{delta}",
                 latency.audio_target_ms
-            )
+            );
+            ui.label(
+                RichText::new(technical)
+                    .font(font_caption_mono())
+                    .color(TEXT_MUTED),
+            );
         } else {
-            "Audio output inactive.".to_owned()
-        };
-        ui.label(RichText::new(note).font(mono_medium(11.0)).color(TEXT_MUTED));
+            ui.label(
+                RichText::new("Audio output inactive.")
+                    .font(font_caption())
+                    .color(TEXT_MUTED),
+            );
+        }
     }
 
     if snapshot.room.is_some() {
@@ -1638,7 +1704,7 @@ fn draw_cheats_subview(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Offline cheats are disabled during online matches.")
-                    .font(ui_regular(12.5))
+                    .font(font_caption())
                     .color(TEXT_SECONDARY),
             );
         });
@@ -1649,7 +1715,7 @@ fn draw_cheats_subview(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Offline cheats are disabled during online matches.")
-                    .font(ui_regular(12.5))
+                    .font(font_caption())
                     .color(TEXT_SECONDARY),
             );
         });
@@ -1662,7 +1728,7 @@ fn draw_cheats_subview(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Offline cheats require a ROM profile.")
-                    .font(ui_regular(12.5))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         });
@@ -1726,7 +1792,7 @@ fn draw_online_room_subview(
                 status_dot(ui, READY);
                 ui.label(
                     RichText::new(format!("Room {}", room.code))
-                        .font(ui_semibold(13.5))
+                        .font(font_label_semibold())
                         .color(TEXT),
                 );
             });
@@ -1758,7 +1824,7 @@ fn draw_online_room_subview(
             egui::Frame::new()
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1773,7 +1839,7 @@ fn draw_online_room_subview(
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(port.name)
-                                            .font(ui_semibold(13.0))
+                                            .font(font_label_semibold())
                                             .color(TEXT),
                                     )
                                     .truncate(),
@@ -1781,7 +1847,7 @@ fn draw_online_room_subview(
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(port_status(port))
-                                            .font(ui_regular(11.5))
+                                            .font(font_caption())
                                             .color(TEXT_MUTED),
                                     )
                                     .truncate(),
@@ -1817,14 +1883,14 @@ fn draw_online_room_subview(
             egui::Frame::new()
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(
                         RichText::new(format!("Watching: {}", member.name))
-                            .font(ui_regular(12.0))
+                            .font(font_caption())
                             .color(TEXT_MUTED),
                     );
                     if !member.me {
@@ -1862,13 +1928,13 @@ fn draw_online_room_subview(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.label(
                     RichText::new(format!("Push-to-Talk: Key {key_lbl} / Pad {pad_lbl}"))
-                        .font(mono_medium(11.0))
+                        .font(font_caption_mono())
                         .color(TEXT_MUTED),
                 );
                 if controls.ptt_listening_keyboard {
                     ui.label(
                         RichText::new("Press a key...")
-                            .font(mono_medium(11.0))
+                            .font(font_caption_mono())
                             .color(BUILDING),
                     );
                     let cancel = form_compact_button(ui, "Cancel", 26.0, false);
@@ -1888,7 +1954,7 @@ fn draw_online_room_subview(
         ui.add_space(8.0);
         ui.label(
             RichText::new("ROOM CHAT")
-                .font(ui_semibold(11.5))
+                .font(font_caption_semibold())
                 .color(TEXT_MUTED),
         );
         if snapshot.chat.is_empty() {
@@ -1903,7 +1969,7 @@ fn draw_online_room_subview(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Open fn64 to host or join online rooms.")
-                    .font(ui_regular(12.5))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         });
@@ -1912,13 +1978,13 @@ fn draw_online_room_subview(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Playing Solo")
-                    .font(ui_semibold(13.5))
+                    .font(font_label_semibold())
                     .color(TEXT),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Host or join an online room from the Library Online tab.")
-                    .font(ui_regular(12.0))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         });
@@ -1959,7 +2025,7 @@ fn section(ui: &mut Ui, label: &str) {
     ui.add_space(8.0);
     ui.label(
         RichText::new(label)
-            .font(ui_semibold(11.5))
+            .font(font_caption_semibold())
             .color(TEXT_MUTED),
     );
 }
@@ -2183,7 +2249,7 @@ pub(super) fn draw_smooth_motion_card(
                 .checkbox(
                     &mut enabled,
                     RichText::new("Smooth 3D motion")
-                        .font(ui_medium(13.0))
+                        .font(font_label())
                         .color(TEXT),
                 )
                 .changed()
@@ -2192,7 +2258,7 @@ pub(super) fn draw_smooth_motion_card(
             }
             ui.label(
                 RichText::new(crate::model::SMOOTH_3D_MOTION_DISCLOSURE)
-                    .font(ui_regular(11.0))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
             if sm.enabled {
@@ -2206,20 +2272,20 @@ pub(super) fn draw_smooth_motion_card(
                             "Active{rate_suffix} / Guest {} / Subframes {}",
                             sm.guest_frames, sm.interpolated_subframes
                         ))
-                        .font(mono_medium(11.0))
+                        .font(font_caption_mono())
                         .color(READY),
                     );
                 } else if let Some(reason) = sm.inactive_reason {
                     ui.label(
                         RichText::new(format!("Inactive: {reason}"))
-                            .font(ui_regular(11.0))
+                            .font(font_caption())
                             .color(BUILDING),
                     );
                 }
             } else if let Some(reason) = sm.inactive_reason {
                 ui.label(
                     RichText::new(reason)
-                        .font(ui_regular(11.0))
+                        .font(font_caption())
                         .color(TEXT_MUTED),
                 );
             }
@@ -2236,7 +2302,7 @@ fn draw_textures_section(
     let Some(pack) = snapshot.textures else {
         ui.label(
             RichText::new("Texture packs need a game profile.")
-                .font(ui_regular(11.5))
+                .font(font_caption())
                 .color(TEXT_MUTED),
         );
         return;
@@ -2249,7 +2315,7 @@ fn draw_textures_section(
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(drop_stroke)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2259,7 +2325,7 @@ fn draw_textures_section(
                 "Drop an RT64/fn64 folder, .rtz, .zip, or .nrm here."
             };
             let color = if pack.drop_hovered { READY } else { TEXT_MUTED };
-            ui.label(RichText::new(prompt).font(ui_regular(12.0)).color(color));
+            ui.label(RichText::new(prompt).font(font_caption()).color(color));
         });
 
     ui.add_space(4.0);
@@ -2318,26 +2384,26 @@ fn draw_textures_section(
         };
         ui.label(
             RichText::new(label)
-                .font(ui_medium(12.0))
+                .font(font_caption_medium())
                 .color(TEXT),
         );
     }
     if pack.busy {
-        ui.label(RichText::new("Working...").font(ui_regular(12.0)).color(TEXT_MUTED));
+        ui.label(RichText::new("Working...").font(font_caption()).color(TEXT_MUTED));
     } else if pack.import_preview.is_some() {
         ui.label(
             RichText::new("Open Advanced to review or cancel this import.")
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_SECONDARY),
         );
     } else if pack.rejected_preview || pack.message_is_error {
         ui.label(
             RichText::new("Couldn't load this pack. See Advanced for details.")
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(ALERT),
         );
     } else if let Some(reason) = pack.inactive_reason {
-        ui.label(RichText::new(reason).font(ui_regular(12.0)).color(TEXT_MUTED));
+        ui.label(RichText::new(reason).font(font_caption()).color(TEXT_MUTED));
     } else if let Some(count) = pack.indexed {
         let summary = if pack.loaded_on_gpu > 0 {
             format!("{count} textures available ({} loaded)", pack.loaded_on_gpu)
@@ -2346,7 +2412,7 @@ fn draw_textures_section(
         };
         ui.label(
             RichText::new(summary)
-                .font(mono_medium(11.5))
+                .font(font_caption_mono())
                 .color(TEXT_SECONDARY),
         );
     }
@@ -2391,7 +2457,7 @@ fn draw_texture_tools(
         }
         ui.label(
             RichText::new(summary)
-                .font(mono_medium(11.5))
+                .font(font_caption_mono())
                 .color(TEXT_SECONDARY),
         );
     }
@@ -2424,7 +2490,7 @@ fn draw_texture_tools(
     ui.add(
         egui::Label::new(
             RichText::new(pack.folder)
-                .font(mono_medium(11.0))
+                .font(font_caption_mono())
                 .color(TEXT_MUTED),
         )
         .selectable(true)
@@ -2444,26 +2510,26 @@ fn draw_texture_tools(
         }
         ui.label(
             RichText::new(progress)
-                .font(mono_medium(11.5))
+                .font(font_caption_mono())
                 .color(TEXT_MUTED),
         );
     }
     ui.label(
         RichText::new(format!("Dumps in {}", pack.dumps))
-            .font(ui_regular(11.0))
+            .font(font_caption())
             .color(TEXT_MUTED),
     );
     if pack.observed_tiles > 0 || pack.observations_invalidated.is_some() {
         ui.label(
             RichText::new(format!("Observed tiles (session): {}", pack.observed_tiles))
-                .font(mono_medium(11.5))
+                .font(font_caption_mono())
                 .color(TEXT_MUTED),
         );
     }
     if let Some(inv) = pack.observations_invalidated {
         ui.label(
             RichText::new(inv)
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_SECONDARY),
         );
     }
@@ -2471,7 +2537,7 @@ fn draw_texture_tools(
         let short_tree = &tree_hash[..tree_hash.len().min(12)];
         ui.label(
             RichText::new(format!("Imported tree: {short_tree}..."))
-                .font(mono_medium(11.5))
+                .font(font_caption_mono())
                 .color(READY),
         );
     }
@@ -2479,7 +2545,7 @@ fn draw_texture_tools(
     ui.add_space(4.0);
     ui.label(
         RichText::new("IMPORT & INSPECT PACKS")
-            .font(ui_semibold(11.0))
+            .font(font_caption_semibold())
             .color(TEXT_MUTED),
     );
     ui.horizontal_wrapped(|ui| {
@@ -2514,7 +2580,7 @@ fn draw_texture_tools(
             };
             ui.label(
                 RichText::new(title)
-                    .font(ui_semibold(12.0))
+                    .font(font_caption_semibold())
                     .color(if preview.inspection_only {
                         TEXT_SECONDARY
                     } else {
@@ -2524,7 +2590,7 @@ fn draw_texture_tools(
             ui.add(
                 egui::Label::new(
                     RichText::new(preview.source_label)
-                        .font(ui_regular(12.0))
+                        .font(font_caption())
                         .color(TEXT_MUTED),
                 )
                 .truncate(),
@@ -2534,21 +2600,21 @@ fn draw_texture_tools(
                 if !nrm.game_id.is_empty() {
                     id_line.push_str(&format!(" / game_id: {}", nrm.game_id));
                 }
-                ui.label(RichText::new(id_line).font(mono_medium(11.5)).color(TEXT));
+                ui.label(RichText::new(id_line).font(font_caption_mono()).color(TEXT));
                 if let Some(name) = nrm.display_name {
-                    ui.label(RichText::new(name).font(ui_regular(12.0)).color(TEXT));
+                    ui.label(RichText::new(name).font(font_caption()).color(TEXT));
                 }
                 if !nrm.authors.is_empty() {
                     ui.label(
                         RichText::new(format!("Authors: {}", nrm.authors))
-                            .font(ui_regular(11.0))
+                            .font(font_caption())
                             .color(TEXT_MUTED),
                     );
                 }
                 if !nrm.dependencies.is_empty() {
                     ui.label(
                         RichText::new(format!("Dependencies: {}", nrm.dependencies))
-                            .font(ui_regular(12.0))
+                            .font(font_caption())
                             .color(TEXT_SECONDARY),
                     );
                 }
@@ -2558,14 +2624,14 @@ fn draw_texture_tools(
                             "Unknown fields (not granted): {}",
                             nrm.unknown_fields
                         ))
-                        .font(ui_regular(11.0))
+                        .font(font_caption())
                         .color(TEXT_MUTED),
                     );
                 }
                 if let Some(reason) = nrm.metadata_only_reason {
                     ui.label(
                         RichText::new(reason)
-                            .font(ui_regular(12.0))
+                            .font(font_caption())
                             .color(TEXT_SECONDARY),
                     );
                 }
@@ -2581,14 +2647,14 @@ fn draw_texture_tools(
                 preview.invalid_count,
                 preview.unsafe_count
             );
-            ui.label(RichText::new(counts_line).font(mono_medium(11.0)).color(TEXT));
+            ui.label(RichText::new(counts_line).font(font_caption_mono()).color(TEXT));
             if preview.coalesced_duplicates > 0 {
                 ui.label(
                     RichText::new(format!(
                         "Coalesced {} byte-identical duplicate(s).",
                         preview.coalesced_duplicates
                     ))
-                    .font(ui_regular(11.0))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
                 );
             }
@@ -2608,7 +2674,7 @@ fn draw_texture_tools(
                         "[{}] {}{}: {}",
                         row.category, row.source_path, key_suffix, row.detail
                     ))
-                    .font(ui_regular(12.0))
+                    .font(font_caption())
                     .color(tone),
                 );
             }
@@ -2618,7 +2684,7 @@ fn draw_texture_tools(
                         "Showing first {} of {} total rows.",
                         preview.displayed_cap, preview.total_rows
                     ))
-                    .font(ui_regular(11.0))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
                 );
             }
@@ -2642,7 +2708,7 @@ fn draw_texture_tools(
                             preview.page_index + 1,
                             preview.page_count
                         ))
-                        .font(mono_medium(11.0))
+                        .font(font_caption_mono())
                         .color(TEXT_MUTED),
                     );
                     let can_next = preview.page_index + 1 < preview.page_count && !pack.busy;
@@ -2679,7 +2745,7 @@ fn draw_texture_tools(
             if let Some(reason) = preview.confirm_blocked_reason {
                 ui.label(
                     RichText::new(reason)
-                        .font(ui_regular(12.0))
+                        .font(font_caption())
                         .color(TEXT_SECONDARY),
                 );
             }
@@ -2705,7 +2771,7 @@ fn draw_texture_tools(
                         form_secondary_button(ui, "Cancel Import")
                     })
                     .inner;
-                if let Some(z) = zone.as_deref_mut() {
+                if let Some(z) = zone {
                     z.register_enabled_with_rect(cancel.id, !pack.busy, cancel.rect);
                 }
                 if cancel.clicked() {
@@ -2725,7 +2791,7 @@ fn draw_texture_tools(
     if pack.rejected_preview {
         ui.label(
             RichText::new("Last scan rejected - previous pack kept active.")
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(ALERT),
         );
     }
@@ -2734,7 +2800,7 @@ fn draw_texture_tools(
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!("Invalid files ({})", pack.invalid_total))
-                .font(ui_semibold(12.0))
+                .font(font_caption_semibold())
                 .color(ALERT),
         );
         for bad in pack.invalid {
@@ -2743,7 +2809,7 @@ fn draw_texture_tools(
                     "{}: {} - {}",
                     bad.file_name, bad.category, bad.detail
                 ))
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(ALERT),
             );
         }
@@ -2753,7 +2819,7 @@ fn draw_texture_tools(
                     "+{} more invalid",
                     pack.invalid_total - pack.invalid.len()
                 ))
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_MUTED),
             );
         }
@@ -2763,7 +2829,7 @@ fn draw_texture_tools(
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!("Format conflicts ({})", pack.conflicts_total))
-                .font(ui_semibold(12.0))
+                .font(font_caption_semibold())
                 .color(TEXT_SECONDARY),
         );
         for conflict in pack.conflicts {
@@ -2772,7 +2838,7 @@ fn draw_texture_tools(
                     "{} shadows {}",
                     conflict.winner_file, conflict.shadowed_file
                 ))
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_MUTED),
             );
         }
@@ -2782,7 +2848,7 @@ fn draw_texture_tools(
                     "+{} more conflicts",
                     pack.conflicts_total - pack.conflicts.len()
                 ))
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_MUTED),
             );
         }
@@ -2792,7 +2858,7 @@ fn draw_texture_tools(
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!("Matched keys ({})", pack.matched_total))
-                .font(ui_semibold(12.0))
+                .font(font_caption_semibold())
                 .color(TEXT_MUTED),
         );
         for item in pack.matched {
@@ -2805,7 +2871,7 @@ fn draw_texture_tools(
             } else {
                 format!("{short_hash}... - {} - validating...", item.format)
             };
-            ui.label(RichText::new(label).font(mono_medium(11.5)).color(TEXT));
+            ui.label(RichText::new(label).font(font_caption_mono()).color(TEXT));
         }
         if pack.matched_total > pack.matched.len() {
             ui.label(
@@ -2813,7 +2879,7 @@ fn draw_texture_tools(
                     "+{} more matched",
                     pack.matched_total - pack.matched.len()
                 ))
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_MUTED),
             );
         }
@@ -2846,12 +2912,12 @@ pub(super) fn draw_offline_cheats_section(
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Offline only")
-                    .font(ui_semibold(11.5))
+                    .font(font_caption_semibold())
                     .color(BUILDING),
             );
             ui.label(
                 RichText::new("Saved per game without modifying your ROM.")
-                    .font(ui_regular(11.5))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         });
@@ -2899,7 +2965,7 @@ pub(super) fn draw_offline_cheats_section(
         if let Some(status) = cheats.status {
             ui.label(
                 RichText::new(status)
-                    .font(ui_regular(11.5))
+                    .font(font_caption())
                     .color(if cheats.status_is_error { ALERT } else { READY }),
             );
         }
@@ -2907,7 +2973,7 @@ pub(super) fn draw_offline_cheats_section(
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Restart the game to apply cheat changes.")
-                        .font(ui_regular(11.5))
+                        .font(font_caption())
                         .color(BUILDING),
                 );
                 if form_compact_button(ui, "Restart Now", 30.0, false).clicked() {
@@ -2918,7 +2984,7 @@ pub(super) fn draw_offline_cheats_section(
         if cheats.entries.is_empty() {
             ui.label(
                 RichText::new("No offline cheats added for this game yet.")
-                    .font(ui_regular(11.5))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         } else {
@@ -2978,7 +3044,7 @@ fn draw_export_tab(
             status_dot(ui, READY);
             ui.label(
                 RichText::new("Native AOT active")
-                    .font(ui_medium(12.5))
+                    .font(font_label())
                     .color(TEXT),
             );
         });
@@ -2987,7 +3053,7 @@ fn draw_export_tab(
         if snapshot.native.in_progress() {
             ui.label(
                 RichText::new("Native builds apply after a restart, not mid-session.")
-                    .font(ui_regular(12.0))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
         }
@@ -3025,13 +3091,13 @@ fn draw_export_tab(
         if *advanced_engine_open {
             ui.label(
                 RichText::new("Only needed if this game has an issue on Native AOT.")
-                    .font(ui_regular(11.5))
+                    .font(font_caption())
                     .color(TEXT_MUTED),
             );
             if match_first {
                 ui.label(
                     RichText::new("Leave the match to switch engines.")
-                        .font(ui_regular(11.5))
+                        .font(font_caption())
                         .color(TEXT_MUTED),
                 );
             } else {
@@ -3083,9 +3149,9 @@ pub(super) fn draw_controls_body(
 ) {
     ui.spacing_mut().item_spacing.y = 6.0;
     let profile_sub = if controls.per_game_profile {
-        "Overrides layer over global input.toml; omitted controls inherit global."
+        "Custom controls for this game only; unchanged buttons use your global setup."
     } else {
-        "Inheriting global input.toml."
+        "Using your global controller setup."
     };
     if let Some(next) = form_toggle_row(
         ui,
@@ -3134,7 +3200,7 @@ pub(super) fn draw_controls_body(
     let hyst_out = form_slider_row(
         ui,
         "controls-rstick-hysteresis",
-        "Hysteresis",
+        "Release Buffer",
         &mut hyst_pct,
         FormSliderOptions::range(0.0, 40.0)
             .with_step(1.0)
@@ -3229,7 +3295,7 @@ pub(super) fn draw_controls_body(
                 } else {
                     "Close drawer (Tab) and click game to capture. Esc or focus loss releases."
                 })
-                .font(ui_regular(11.0))
+                .font(font_caption())
                 .color(TEXT_MUTED),
             );
         }
@@ -3262,13 +3328,13 @@ pub(super) fn draw_controls_body(
     if let Some(reason) = controls.fast_forward_blocked {
         ui.label(
             RichText::new(reason)
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(TEXT_SECONDARY),
         );
     } else if controls.fast_forward_active {
         ui.label(
             RichText::new("Fast-forward active (audio muted).")
-                .font(ui_regular(12.0))
+                .font(font_caption())
                 .color(READY),
         );
     } else if !glyph_set.is_gamepad() {
@@ -3540,5 +3606,102 @@ mod controls_and_accessories_tests {
                     .iter()
                     .all(|c| !matches!(c, CouchCommand::RestorePakBackup { .. }))
         );
+    }
+
+    #[test]
+    fn p1_14_leave_match_prompt_focuses_stay_and_confirm_dismisses_without_reopening() {
+        use super::super::model::InputGlyphSet;
+        use crate::GamepadNavEvent;
+
+        let mut ui = CouchUi::new();
+        ui.set_quick_drawer_open(true);
+        let snap = GameSnapshot {
+            in_match: true,
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..GameSnapshot::default()
+        };
+
+        // Initial paint registers the root controls and focuses Resume.
+        let mut frame = ui.run_game((1280, 720), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+
+        // Wrap backwards from Resume to footer "Leave Match" and activate it.
+        let _ = ui.handle_gamepad_nav(GamepadNavEvent::Up);
+        let mut moved = ui.run_game((1280, 720), 1.0, &snap);
+        moved.full_output.textures_delta.clear();
+
+        let _ = ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let mut activated = ui.run_game((1280, 720), 1.0, &snap);
+        activated.full_output.textures_delta.clear();
+        assert!(
+            activated.commands.is_empty(),
+            "opening confirmation must not emit ReturnToLibrary"
+        );
+
+        // Next frame renders the confirmation prompt and transfers focus immediately to Stay.
+        let mut confirm_frame = ui.run_game((1280, 720), 1.0, &snap);
+        let confirm_texts = extract_texts(&confirm_frame);
+        confirm_frame.full_output.textures_delta.clear();
+        assert!(confirm_texts
+            .iter()
+            .any(|t| t == "Leave this online match and return to Library?"));
+        assert!(confirm_texts.iter().any(|t| t == "Stay"));
+
+        // Pressing A / Confirm right after opening Leave Match MUST activate Stay
+        // (dismissing the prompt cleanly) and must NOT reopen the prompt or leave.
+        let _ = ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let mut after_confirm = ui.run_game((1280, 720), 1.0, &snap);
+        after_confirm.full_output.textures_delta.clear();
+        assert!(
+            after_confirm.commands.is_empty(),
+            "Confirm on Stay must not leave the match: {:?}",
+            after_confirm.commands
+        );
+        let mut post_dismiss = ui.run_game((1280, 720), 1.0, &snap);
+        let post_texts = extract_texts(&post_dismiss);
+        post_dismiss.full_output.textures_delta.clear();
+        assert!(post_dismiss.commands.is_empty());
+        assert!(
+            !post_texts
+                .iter()
+                .any(|t| t == "Leave this online match and return to Library?"),
+            "Confirm after opening Leave Match must dismiss via Stay, not keep/reopen prompt"
+        );
+    }
+
+    #[test]
+    fn p1_13_controls_jargon_replaced_with_plain_labels() {
+        use super::super::theme::apply_couch_theme;
+        use super::InputGlyphSet;
+
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let controls = ControlsState {
+            per_game_profile: true,
+            can_use_per_game: true,
+            right_stick_threshold: 0.55,
+            right_stick_hysteresis: 0.12,
+            ..ControlsState::default()
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(320.0);
+            let mut commands = Vec::new();
+            super::draw_controls_body(
+                ui,
+                controls,
+                InputGlyphSet::KeyboardMouse,
+                None,
+                &mut commands,
+            );
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            collect_shape_text(&shape.shape, &mut texts);
+        }
+        let joined = texts.join(" | ");
+        assert!(joined.contains("Release Buffer"), "missing plain Release Buffer label: {joined}");
+        assert!(!joined.contains("Hysteresis"), "jargon 'Hysteresis' still visible: {joined}");
+        assert!(!joined.contains("input.toml"), "jargon 'input.toml' still visible: {joined}");
     }
 }

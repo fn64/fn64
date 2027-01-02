@@ -1,0 +1,74 @@
+{
+  "_doc": "Per-file baseline ratchet for scripts/lint-ui-tokens.py: `relative_path` -> allowed `{sub_12pt_fonts, raw_colors}` counts. Unlisted files have an implicit baseline of 0 / 0; migrated first-adopter files (crates/fn64-ui/src/couch/drawer.rs) are explicitly pinned at 0 / 0. Counts may only decrease as modules adopt couch/theme.rs semantic tokens. Regenerate after reductions with `python3 scripts/lint-ui-tokens.py --write-baseline`.",
+  "schema": "fn64.ui-token-baseline.v1",
+  "counts": {
+    "crates/fn64-ui/src/controls/glyphs.rs": {
+      "sub_12pt_fonts": 7,
+      "raw_colors": 22
+    },
+    "crates/fn64-ui/src/controls/panel.rs": {
+      "sub_12pt_fonts": 6,
+      "raw_colors": 9
+    },
+    "crates/fn64-ui/src/couch/controller_panel.rs": {
+      "sub_12pt_fonts": 19,
+      "raw_colors": 5
+    },
+    "crates/fn64-ui/src/couch/drawer.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 0
+    },
+    "crates/fn64-ui/src/couch/enhancements_panel.rs": {
+      "sub_12pt_fonts": 11,
+      "raw_colors": 2
+    },
+    "crates/fn64-ui/src/couch/free_games_modal.rs": {
+      "sub_12pt_fonts": 16,
+      "raw_colors": 7
+    },
+    "crates/fn64-ui/src/couch/ftue.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 16
+    },
+    "crates/fn64-ui/src/couch/home.rs": {
+      "sub_12pt_fonts": 81,
+      "raw_colors": 56
+    },
+    "crates/fn64-ui/src/couch/join_modal.rs": {
+      "sub_12pt_fonts": 6,
+      "raw_colors": 1
+    },
+    "crates/fn64-ui/src/couch/logo.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 2
+    },
+    "crates/fn64-ui/src/couch/profile_picker.rs": {
+      "sub_12pt_fonts": 2,
+      "raw_colors": 4
+    },
+    "crates/fn64-ui/src/couch/profile_picker/portraits.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 1
+    },
+    "crates/fn64-ui/src/couch/room.rs": {
+      "sub_12pt_fonts": 63,
+      "raw_colors": 56
+    },
+    "crates/fn64-ui/src/couch/save_cards.rs": {
+      "sub_12pt_fonts": 38,
+      "raw_colors": 5
+    },
+    "crates/fn64-ui/src/input_visualizer.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 10
+    },
+    "crates/fn64-ui/src/overlay.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 17
+    },
+    "crates/fn64-ui/src/rom_linker.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 1
+    }
+  }
+}

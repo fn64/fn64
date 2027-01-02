@@ -17,13 +17,34 @@ pub const CANVAS: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
 pub(crate) const HOME_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x13);
 pub(crate) const TOPBAR_BG: Color32 = Color32::from_rgb(0x0F, 0x12, 0x19);
 pub(crate) const DOCK_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
+/// Const helper to build a premultiplied `Color32` from unmultiplied sRGBA channels.
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
+    let pg = ((g as u16 * a as u16 + 127) / 255) as u8;
+    let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(pr, pg, pb, a)
+}
+
 pub(crate) const CTA_BG: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFA);
+pub(crate) const CTA_BG_ACTIVE: Color32 = Color32::from_rgb(0xE2, 0xE6, 0xEE);
 pub(crate) const CTA_FG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-pub(crate) const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
+pub(crate) const CTA_BADGE_BG: Color32 = rgba(11, 13, 18, 18);
+pub(crate) const CTA_BADGE_BORDER: Color32 = rgba(11, 13, 18, 38);
+pub(crate) const CTA_BADGE_TEXT: Color32 = Color32::from_rgb(0x30, 0x35, 0x42);
+/// Backwards-compatible alias for the single unified titanium-ivory focus ring.
+pub(crate) const HOME_FOCUS_RING: Color32 = FOCUS_RING;
+/// Semantic recessed surface well (`#10131B`), interactive chip surface
+/// (`#181D28`), and hover surface (`#1B202C`).
+#[allow(dead_code)]
+pub const SURFACE_SUBTLE: Color32 = Color32::from_rgb(0x10, 0x13, 0x1B);
+#[allow(dead_code)]
+pub const SURFACE_INTERACTIVE: Color32 = Color32::from_rgb(0x18, 0x1D, 0x28);
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2C);
 /// Overlaid right-edge Esc Command Rail tokens (Obsidian Cinema, solid/alpha only).
+pub(crate) const RAIL_SCRIM: Color32 = CTA_FG;
 pub(crate) const RAIL_BG: Color32 = Color32::from_rgba_premultiplied(10, 12, 17, 240);
 pub(crate) const RAIL_CARD_BG: Color32 = Color32::from_rgb(0x13, 0x16, 0x1F);
-pub(crate) const RAIL_CARD_HOVER: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2C);
+pub(crate) const RAIL_CARD_HOVER: Color32 = SURFACE_HOVER;
 pub(crate) const RAIL_BORDER: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
 pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
@@ -34,17 +55,54 @@ pub const GLASS: Color32 = Color32::from_rgba_premultiplied(9, 10, 14, 235);
 pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 /// Elevated panel strokes and drawer frame (`rgba(255, 255, 255, 0.14)`).
 pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
-/// Pure titanium-ivory focus ring, primary action fill, and active tab underline.
+/// Pure titanium-ivory focus ring.
+///
+/// Visual rule across shelf, rail, and form controls:
+/// **white ring = focus, fill = selected**.
 pub const FOCUS_RING: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
+/// Selected-state fills paired with `FOCUS_RING` (fill = selected, white ring = focus).
+#[allow(dead_code)]
+pub(crate) const SELECTED_FILL: Color32 = CTA_BG;
+#[allow(dead_code)]
+pub(crate) const SELECTED_FG: Color32 = CTA_FG;
+#[allow(dead_code)]
+pub(crate) const SELECTED_ROW_FILL: Color32 = RAISED;
+pub(crate) const HOVER_WASH: Color32 = rgba(255, 255, 255, 14);
+pub(crate) const DROP_ZONE_HOVER_FILL: Color32 = rgba(244, 245, 247, 18);
 pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB4, 0xBA, 0xC7);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x84, 0x8B, 0x9B);
 /// Semantic ready accent — strictly status dots and positive badges.
 pub const READY: Color32 = Color32::from_rgb(0x34, 0xC7, 0x7B);
+pub(crate) const READY_BG: Color32 = rgba(52, 199, 123, 24);
+pub(crate) const READY_BORDER: Color32 = rgba(52, 199, 123, 82);
+pub(crate) const READY_TEXT: Color32 = Color32::from_rgb(0x88, 0xE6, 0xB3);
+pub(crate) const READY_ROW_BG: Color32 = rgba(17, 38, 31, 230);
+pub(crate) const READY_ROW_HOVER: Color32 = rgba(24, 52, 42, 238);
+pub(crate) const READY_ROW_BORDER: Color32 = rgba(52, 199, 123, 96);
 /// Semantic building accent — strictly 7 px status dots and 3 px progress hairlines.
 pub const BUILDING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3C);
+pub(crate) const BUILDING_BG: Color32 = rgba(229, 169, 60, 22);
+pub(crate) const BUILDING_BORDER: Color32 = rgba(229, 169, 60, 82);
 /// Semantic alert accent — errors, desync banners, and destructive actions.
 pub const ALERT: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x6F);
+pub(crate) const ALERT_BG: Color32 = rgba(229, 107, 111, 22);
+pub(crate) const ALERT_BORDER_STRONG: Color32 = rgba(229, 107, 111, 88);
+pub(crate) const ALERT_HOVER_TINT: Color32 = rgba(229, 107, 111, 28);
+
+/// Derive an unmultiplied translucent variant from a semantic `Color32` token.
+pub(crate) fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+// ── Corner Radius Tokens ──────────────────────────────────
+
+pub const RADIUS_XS: u8 = 5;
+pub const RADIUS_SM: u8 = 6;
+pub const RADIUS_MD: u8 = 8;
+pub const RADIUS_LG: u8 = 12;
+pub const RADIUS_PILL: u8 = 99;
 
 /// Shared Obsidian Cinema form tokens (recessed inputs, destructive tints,
 /// and unified control geometry shared across Settings, Modals, and Command Rail).
@@ -57,7 +115,7 @@ pub(crate) const ALERT_BORDER: Color32 = Color32::from_rgba_premultiplied(86, 40
 #[allow(dead_code)]
 pub(crate) const FORM_RADIUS_PILL: u8 = 7;
 #[allow(dead_code)]
-pub(crate) const FORM_RADIUS_CONTROL: u8 = 8;
+pub(crate) const FORM_RADIUS_CONTROL: u8 = RADIUS_MD;
 #[allow(dead_code)]
 pub(crate) const FORM_RADIUS_TRACK: u8 = 9;
 #[allow(dead_code)]
@@ -68,6 +126,71 @@ pub(crate) const FORM_INPUT_HEIGHT: f32 = 34.0;
 pub(crate) const FORM_MENU_ROW_HEIGHT: f32 = 34.0;
 #[allow(dead_code)]
 pub(crate) const FORM_TOGGLE_MIN_HEIGHT: f32 = 38.0;
+
+// ── Semantic Typography Scale (Strict 12 pt Floor / 14 pt Legend Floor) ─────
+
+/// Hero and top-level view headings.
+pub const TYPE_DISPLAY: f32 = 22.0;
+/// Panel titles, subview headers, and compact rail headings.
+pub const TYPE_TITLE: f32 = 18.0;
+/// Primary body copy and primary CTA labels.
+pub const TYPE_BODY: f32 = 14.0;
+/// Interactive control labels, menu rows, and form triggers.
+pub const TYPE_LABEL: f32 = 13.0;
+/// Captions, badges, status pills, and section headers (strict 12 pt floor).
+pub const TYPE_CAPTION: f32 = 12.0;
+/// Footer and rail button legends (strict 14 pt couch/TV legibility floor).
+pub const TYPE_LEGEND: f32 = 14.0;
+
+const _: () = {
+    assert!(TYPE_CAPTION >= 12.0);
+    assert!(TYPE_LEGEND >= 14.0);
+    assert!(TYPE_DISPLAY > TYPE_TITLE);
+    assert!(TYPE_TITLE > TYPE_BODY);
+    assert!(TYPE_BODY > TYPE_LABEL);
+    assert!(TYPE_LABEL > TYPE_CAPTION);
+};
+
+// ── Unified Focus Ring Geometry ───────────────────────────
+
+/// Consistent outer focus ring weight across shelf cards, rail rows, and form
+/// controls in Compact/Couch density.
+pub const FOCUS_RING_WIDTH_BASE: f32 = 1.5;
+/// Elevated focus ring weight for 10-foot living-room TV legibility.
+pub const FOCUS_RING_WIDTH_TV: f32 = 2.0;
+
+/// Focus ring stroke width for `scale`, keeping shelf/panels unified and
+/// scaling cleanly in TV mode.
+pub const fn focus_ring_width(scale: UiScaleMode) -> f32 {
+    match scale {
+        UiScaleMode::Compact | UiScaleMode::Couch => FOCUS_RING_WIDTH_BASE,
+        UiScaleMode::Tv => FOCUS_RING_WIDTH_TV,
+    }
+}
+
+/// Unified focus ring stroke: **white ring = focus, fill = selected**.
+pub const fn focus_ring_stroke(scale: UiScaleMode) -> Stroke {
+    Stroke {
+        width: focus_ring_width(scale),
+        color: FOCUS_RING,
+    }
+}
+
+const UI_SCALE_MODE_DATA_KEY: &str = "fn64-ui-scale-mode";
+
+/// Store the active [`UiScaleMode`] on `ctx` so shared focus-ring painters
+/// scale ring weight automatically in TV mode.
+#[allow(dead_code)]
+pub(crate) fn set_ctx_ui_scale_mode(ctx: &egui::Context, mode: UiScaleMode) {
+    let id = egui::Id::new(UI_SCALE_MODE_DATA_KEY);
+    ctx.data_mut(|d| d.insert_temp(id, mode));
+}
+
+/// Read the active [`UiScaleMode`] from `ctx`, defaulting to [`UiScaleMode::Couch`].
+pub(crate) fn current_ui_scale_mode(ctx: &egui::Context) -> UiScaleMode {
+    let id = egui::Id::new(UI_SCALE_MODE_DATA_KEY);
+    ctx.data(|d| d.get_temp::<UiScaleMode>(id).unwrap_or_default())
+}
 
 /// Legacy token aliases preserved for callers outside `fn64-ui`.
 pub const AMBER: Color32 = BUILDING;
@@ -179,6 +302,66 @@ pub(crate) fn mono_medium(size: f32) -> FontId {
 
 pub(crate) fn mono_semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAMILY_MONO_SB.into()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_display() -> FontId {
+    display_font(TYPE_DISPLAY)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_title() -> FontId {
+    display_font(TYPE_TITLE)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_body() -> FontId {
+    ui_regular(TYPE_BODY)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_body_semibold() -> FontId {
+    ui_semibold(TYPE_BODY)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_label() -> FontId {
+    ui_medium(TYPE_LABEL)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_label_semibold() -> FontId {
+    ui_semibold(TYPE_LABEL)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_caption() -> FontId {
+    ui_regular(TYPE_CAPTION)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_caption_medium() -> FontId {
+    ui_medium(TYPE_CAPTION)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_caption_semibold() -> FontId {
+    ui_semibold(TYPE_CAPTION)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_caption_mono() -> FontId {
+    mono_medium(TYPE_CAPTION)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_legend() -> FontId {
+    ui_medium(TYPE_LEGEND)
+}
+
+#[allow(dead_code)]
+pub(crate) fn font_legend_mono() -> FontId {
+    mono_medium(TYPE_LEGEND)
 }
 
 /// Build `egui`'s default [`FontDefinitions`] with the verified OS
@@ -296,14 +479,14 @@ pub(crate) fn apply_couch_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = SURFACE_ELEVATED;
     visuals.override_text_color = Some(TEXT);
     visuals.window_stroke = Stroke::new(1.0, HAIRLINE_STRONG);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(244, 245, 247, 38);
     visuals.selection.stroke = Stroke::new(1.0, FOCUS_RING);
     visuals.widgets.noninteractive.bg_fill = SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_MD);
 
     for (widget, fill, stroke, fg) in [
         (&mut visuals.widgets.inactive, RAISED, HAIRLINE, TEXT),
@@ -321,17 +504,17 @@ pub(crate) fn apply_couch_theme(ctx: &egui::Context) {
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0, stroke);
         widget.fg_stroke = Stroke::new(1.0, fg);
-        widget.corner_radius = CornerRadius::same(8);
+        widget.corner_radius = CornerRadius::same(RADIUS_MD);
     }
 
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         for (text_style, font_id) in [
-            (TextStyle::Small, ui_regular(12.0)),
-            (TextStyle::Body, ui_regular(14.0)),
-            (TextStyle::Button, ui_medium(13.5)),
-            (TextStyle::Monospace, mono_medium(12.5)),
-            (TextStyle::Heading, display_font(22.0)),
+            (TextStyle::Small, font_caption()),
+            (TextStyle::Body, font_body()),
+            (TextStyle::Button, font_label()),
+            (TextStyle::Monospace, font_caption_mono()),
+            (TextStyle::Heading, font_display()),
         ] {
             style.text_styles.insert(text_style, font_id);
         }
@@ -432,5 +615,39 @@ mod tests {
         assert_eq!(UiScaleMode::Compact.toggled(), UiScaleMode::Couch);
         assert_eq!(UiScaleMode::Couch.toggled(), UiScaleMode::Tv);
         assert_eq!(UiScaleMode::Tv.toggled(), UiScaleMode::Compact);
+    }
+
+    #[test]
+    fn semantic_typography_and_surface_tokens_enforce_floors_and_unification() {
+        const {
+            assert!(TYPE_CAPTION >= 12.0);
+            assert!(TYPE_LEGEND >= 14.0);
+        }
+        assert_eq!(font_display().size, TYPE_DISPLAY);
+        assert_eq!(font_title().size, TYPE_TITLE);
+        assert_eq!(font_body().size, TYPE_BODY);
+        assert_eq!(font_label().size, TYPE_LABEL);
+        assert_eq!(font_caption().size, TYPE_CAPTION);
+        assert_eq!(font_legend().size, TYPE_LEGEND);
+
+        // Unified focus ring and surface tokens.
+        assert_eq!(HOME_FOCUS_RING, FOCUS_RING);
+        assert_eq!(RAIL_CARD_HOVER, SURFACE_HOVER);
+        assert_eq!(SURFACE_SUBTLE, Color32::from_rgb(0x10, 0x13, 0x1B));
+        assert_eq!(SURFACE_INTERACTIVE, Color32::from_rgb(0x18, 0x1D, 0x28));
+        assert_eq!(SURFACE_HOVER, Color32::from_rgb(0x1B, 0x20, 0x2C));
+
+        // Focus ring weight scales cleanly in TV mode while staying consistent at Compact/Couch.
+        assert!((focus_ring_width(UiScaleMode::Compact) - 1.5).abs() < f32::EPSILON);
+        assert!((focus_ring_width(UiScaleMode::Couch) - 1.5).abs() < f32::EPSILON);
+        assert!((focus_ring_width(UiScaleMode::Tv) - 2.0).abs() < f32::EPSILON);
+        assert_eq!(focus_ring_stroke(UiScaleMode::Couch), Stroke::new(1.5, FOCUS_RING));
+        assert_eq!(focus_ring_stroke(UiScaleMode::Tv), Stroke::new(2.0, FOCUS_RING));
+
+        // Context scale helper propagates TV ring width.
+        let ctx = egui::Context::default();
+        assert_eq!(current_ui_scale_mode(&ctx), UiScaleMode::Couch);
+        set_ctx_ui_scale_mode(&ctx, UiScaleMode::Tv);
+        assert_eq!(current_ui_scale_mode(&ctx), UiScaleMode::Tv);
     }
 }

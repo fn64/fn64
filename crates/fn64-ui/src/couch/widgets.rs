@@ -14,11 +14,15 @@ use super::model::{
     CouchCommand, CouchPort, EnginePillTone, EngineStatusPill, NativeStatus, PortOccupant, Toast,
 };
 use super::theme::{
-    mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, ALERT_BG_HOVER, ALERT_BORDER,
-    BUILDING, CANVAS, CTA_BG, CTA_FG, FOCUS_RING, FORM_BUTTON_HEIGHT, FORM_INPUT_HEIGHT,
-    FORM_MENU_ROW_HEIGHT, FORM_RADIUS_CONTROL, FORM_RADIUS_PILL, FORM_RADIUS_TRACK,
-    FORM_TOGGLE_MIN_HEIGHT, HAIRLINE, HAIRLINE_STRONG, INPUT_BG, RAIL_CARD_BG, RAIL_CARD_HOVER,
-    RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    current_ui_scale_mode, focus_ring_stroke, font_body, font_body_semibold, font_caption,
+    font_caption_mono, font_caption_semibold, font_label, font_label_semibold, mono_medium,
+    ui_medium, ui_regular, ui_semibold, UiScaleMode, ALERT, ALERT_BG_HOVER, ALERT_BORDER,
+    ALERT_HOVER_TINT, BUILDING, CANVAS, CTA_BG, CTA_BG_ACTIVE, CTA_FG, DROP_ZONE_HOVER_FILL,
+    FOCUS_RING, FORM_BUTTON_HEIGHT, FORM_INPUT_HEIGHT, FORM_MENU_ROW_HEIGHT, FORM_RADIUS_CONTROL,
+    FORM_RADIUS_PILL, FORM_RADIUS_TRACK, FORM_TOGGLE_MIN_HEIGHT, GLASS, HAIRLINE, HAIRLINE_STRONG,
+    HOVER_WASH, INPUT_BG, RADIUS_LG, RADIUS_SM, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY,
+    SELECTED_FILL, SELECTED_FG, SELECTED_ROW_FILL, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
+    TEXT_SECONDARY, TYPE_CAPTION, TYPE_LABEL,
 };
 
 /// Text tab with a titanium-ivory underline when selected.
@@ -26,9 +30,9 @@ use super::theme::{
 pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let color = if selected { TEXT } else { TEXT_MUTED };
     let font = if selected {
-        ui_semibold(14.0)
+        font_body_semibold()
     } else {
-        ui_medium(14.0)
+        font_body()
     };
     let response = ui.add(
         egui::Button::new(RichText::new(label).font(font).color(color))
@@ -50,12 +54,20 @@ pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
     response.clicked()
 }
 
-/// Paint a radius-aware outer focus ring directly around `rect`.
+/// Paint a radius-aware outer focus ring directly around `rect` at `scale`.
+///
+/// Visual rule across shelf, rail, and form controls:
+/// **white ring = focus, fill = selected**.
 ///
 /// The ring expands `rect` by 2.0 pt and rounds corners to
 /// `corner_radius.saturating_add(2)`, clamped to half the expanded minimum
 /// dimension so circular badges and full pills never over-radius.
-pub(crate) fn paint_focus_ring_rect(ui: &Ui, rect: Rect, corner_radius: u8) {
+pub(crate) fn paint_focus_ring_rect_for_scale(
+    ui: &Ui,
+    rect: Rect,
+    corner_radius: u8,
+    scale: UiScaleMode,
+) {
     // with_clip_rect intersects the existing clip and cannot widen it.
     let mut painter = ui.painter().clone();
     painter.set_clip_rect(ui.clip_rect().expand(4.0));
@@ -67,9 +79,15 @@ pub(crate) fn paint_focus_ring_rect(ui: &Ui, rect: Rect, corner_radius: u8) {
     painter.rect_stroke(
         expanded,
         CornerRadius::same(ring_radius),
-        Stroke::new(1.5, FOCUS_RING),
+        focus_ring_stroke(scale),
         StrokeKind::Outside,
     );
+}
+
+/// Paint a radius-aware outer focus ring directly around `rect`, scaling ring
+/// weight automatically from the context's active [`UiScaleMode`].
+pub(crate) fn paint_focus_ring_rect(ui: &Ui, rect: Rect, corner_radius: u8) {
+    paint_focus_ring_rect_for_scale(ui, rect, corner_radius, current_ui_scale_mode(ui.ctx()));
 }
 
 /// Paint an outer focus ring around `response` matching its corner geometry.
@@ -104,12 +122,12 @@ pub(crate) fn form_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
         v.widgets.hovered.weak_bg_fill = Color32::WHITE;
         v.widgets.hovered.bg_fill = Color32::WHITE;
         v.widgets.hovered.bg_stroke = Stroke::NONE;
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(0xE2, 0xE6, 0xEE);
-        v.widgets.active.bg_fill = Color32::from_rgb(0xE2, 0xE6, 0xEE);
+        v.widgets.active.weak_bg_fill = CTA_BG_ACTIVE;
+        v.widgets.active.bg_fill = CTA_BG_ACTIVE;
         v.widgets.active.bg_stroke = Stroke::NONE;
         let ink = if ui.is_enabled() { CTA_FG } else { TEXT_MUTED };
         let response = ui.add(
-            egui::Button::new(RichText::new(label).font(ui_semibold(13.5)).color(ink))
+            egui::Button::new(RichText::new(label).font(font_label_semibold()).color(ink))
                 .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
@@ -225,9 +243,9 @@ pub(crate) fn form_compact_button_enabled(
             Stroke::new(1.0, HAIRLINE_STRONG)
         };
         let hover_tint = if destructive {
-            Color32::from_rgba_unmultiplied(ALERT.r(), ALERT.g(), ALERT.b(), 28)
+            ALERT_HOVER_TINT
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            HOVER_WASH
         };
         ui.painter().rect(
             response.rect,
@@ -355,7 +373,7 @@ pub(super) fn engine_status_pill(
         EnginePillTone::Failed => (ALERT, ALERT.gamma_multiply(0.55), ALERT),
         EnginePillTone::InstantPlay => (TEXT_MUTED, HAIRLINE_STRONG, TEXT_SECONDARY),
     };
-    let font_size = if compact { 11.5 } else { 12.5 };
+    let font_size = if compact { TYPE_CAPTION } else { TYPE_LABEL };
     let margin = if compact {
         egui::Margin::symmetric(8, 2)
     } else {
@@ -364,7 +382,7 @@ pub(super) fn engine_status_pill(
     let response = egui::Frame::new()
         .fill(SURFACE_ELEVATED)
         .stroke(Stroke::new(1.0, stroke_color))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -391,11 +409,15 @@ pub(super) fn engine_status_pill(
 /// and at the top of the in-game Quick Drawer.
 pub(super) fn compact_action_button(ui: &mut Ui, label: &str) -> egui::Response {
     let response = ui.add(
-        egui::Button::new(RichText::new(label).font(ui_semibold(11.5)).color(TEXT))
-            .min_size(Vec2::new(0.0, 24.0))
-            .fill(RAISED)
-            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-            .corner_radius(CornerRadius::same(12)),
+        egui::Button::new(
+            RichText::new(label)
+                .font(font_caption_semibold())
+                .color(TEXT),
+        )
+        .min_size(Vec2::new(0.0, 24.0))
+        .fill(RAISED)
+        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+        .corner_radius(CornerRadius::same(RADIUS_LG)),
     );
     paint_focus_ring(ui, &response);
     response
@@ -405,7 +427,7 @@ pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
         .inner_margin(egui::Margin::same(14))
 }
 
@@ -413,7 +435,7 @@ pub(super) fn elevated_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE_ELEVATED)
         .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
         .inner_margin(egui::Margin::same(14))
 }
 
@@ -449,7 +471,7 @@ fn paint_badge(ui: &Ui, rect: Rect, index: usize, port: &CouchPort<'_>) {
     };
     painter.rect(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(RADIUS_SM),
         fill,
         Stroke::new(if port.speaking { 1.5 } else { 1.0 }, stroke_color),
         StrokeKind::Inside,
@@ -458,7 +480,7 @@ fn paint_badge(ui: &Ui, rect: Rect, index: usize, port: &CouchPort<'_>) {
         rect.center(),
         Align2::CENTER_CENTER,
         format!("P{}", index + 1),
-        mono_medium(11.0),
+        font_caption_mono(),
         if occupied { TEXT } else { TEXT_MUTED },
     );
     if port.occupant == PortOccupant::Remote {
@@ -479,9 +501,9 @@ pub(super) fn drop_zone(ui: &Ui, rect: Rect, hovering: bool) {
     );
     ui.painter().rect(
         rect,
-        CornerRadius::same(12),
+        CornerRadius::same(RADIUS_LG),
         if hovering {
-            Color32::from_rgba_unmultiplied(244, 245, 247, 18)
+            DROP_ZONE_HOVER_FILL
         } else {
             SURFACE
         },
@@ -505,8 +527,8 @@ pub(super) fn draw_toast(ui: &Ui, area: Rect, toast: &Toast<'_>) -> Rect {
     );
     ui.painter().rect(
         pill,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(10, 11, 15, 235),
+        CornerRadius::same(RADIUS_LG),
+        GLASS,
         Stroke::new(
             1.0,
             if toast.failed {
@@ -722,10 +744,11 @@ pub(crate) fn form_segmented<T: Copy + PartialEq>(
                     z.register_enabled_with_rect(resp.id, enabled, rect);
                 }
 
+                // Visual rule: fill = selected, white outer ring = focus.
                 let fill = if active && enabled {
-                    CTA_BG
+                    SELECTED_FILL
                 } else if active {
-                    RAISED
+                    SELECTED_ROW_FILL
                 } else if enabled && resp.hovered() {
                     RAIL_CARD_HOVER
                 } else {
@@ -736,7 +759,7 @@ pub(crate) fn form_segmented<T: Copy + PartialEq>(
                 paint_focus_ring_with_radius(ui, &resp, FORM_RADIUS_PILL);
 
                 let text_color = match (enabled, active) {
-                    (true, true) => CTA_FG,
+                    (true, true) => SELECTED_FG,
                     (true, false) => TEXT_SECONDARY,
                     (false, true) => TEXT_SECONDARY,
                     (false, false) => TEXT_MUTED,
@@ -943,7 +966,7 @@ pub(crate) fn form_toggle_row(
         layout_single_line_truncated(
             ui.painter(),
             status,
-            mono_medium(11.0),
+            font_caption_mono(),
             status_color,
             status_max_w,
         )
@@ -958,7 +981,7 @@ pub(crate) fn form_toggle_row(
     let title_galley = layout_single_line_truncated(
         ui.painter(),
         label,
-        ui_medium(13.0),
+        font_label(),
         title_color,
         text_max_w,
     );
@@ -966,7 +989,7 @@ pub(crate) fn form_toggle_row(
         layout_wrapped_bounded(
             ui.painter(),
             sub,
-            ui_regular(11.5),
+            font_caption(),
             TEXT_MUTED,
             text_max_w,
             3,
@@ -1266,13 +1289,14 @@ pub(crate) fn form_multiline_input(
     draw_form_text_input(ui, id_salt, value, options, true, None, zone)
 }
 
+#[allow(clippy::type_complexity)]
 fn draw_form_text_input<'a>(
     ui: &mut Ui,
     id_salt: impl Hash + Debug,
     value: &mut String,
     options: FormTextInputOptions<'_>,
     multiline: bool,
-    mut layouter: Option<&'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>>,
+    layouter: Option<&'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>>,
     zone: Option<&mut FocusZone>,
 ) -> FormTextOutput {
     let enabled = options.enabled && ui.is_enabled();
@@ -1325,7 +1349,7 @@ fn draw_form_text_input<'a>(
                             .font(font.clone())
                             .text_color(if enabled { TEXT } else { TEXT_MUTED })
                             .interactive(enabled);
-                        if let Some(layout_fn) = layouter.as_deref_mut() {
+                        if let Some(layout_fn) = layouter {
                             edit = edit.layouter(layout_fn);
                         }
                         if !options.placeholder.is_empty() {
@@ -1371,7 +1395,7 @@ fn draw_form_text_input<'a>(
             let border_stroke = if options.error.is_some() {
                 Stroke::new(1.5, ALERT)
             } else if is_focused {
-                Stroke::new(1.5, FOCUS_RING)
+                focus_ring_stroke(current_ui_scale_mode(ui.ctx()))
             } else if enabled {
                 Stroke::new(1.0, HAIRLINE_STRONG)
             } else {
@@ -1397,7 +1421,7 @@ fn draw_form_text_input<'a>(
                 ui.add(
                     egui::Label::new(
                         RichText::new(err)
-                            .font(ui_regular(11.5))
+                            .font(font_caption())
                             .color(ALERT),
                     )
                     .wrap(),
@@ -1844,18 +1868,20 @@ pub(crate) fn form_select_row_state<T: Copy + PartialEq>(
                             Vec2::new(row_w, 30.0),
                             Sense::CLICK | Sense::FOCUSABLE,
                         );
+                        // Visual rule: fill = selected, white ring = focus.
                         let opt_fill = if opt_resp.hovered() || opt_resp.has_focus() {
                             RAIL_CARD_HOVER
                         } else if active {
-                            RAISED
+                            SELECTED_ROW_FILL
                         } else {
                             Color32::TRANSPARENT
                         };
                         ui.painter().rect_filled(
                             opt_rect,
-                            CornerRadius::same(6),
+                            CornerRadius::same(RADIUS_SM),
                             opt_fill,
                         );
+                        paint_focus_ring_with_radius(ui, &opt_resp, RADIUS_SM);
                         let opt_color = if active { TEXT } else { TEXT_SECONDARY };
                         let opt_galley = layout_single_line_truncated(
                             ui.painter(),
@@ -1988,7 +2014,7 @@ pub(crate) fn form_disclosure<R>(
                 let sum_galley = layout_single_line_truncated(
                     ui.painter(),
                     sum,
-                    mono_medium(11.0),
+                    font_caption_mono(),
                     TEXT_MUTED,
                     sum_max_w,
                 );
@@ -3504,5 +3530,60 @@ mod primitive_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn focus_ring_scales_in_tv_mode_and_segmented_uses_fill_for_selected() {
+        use crate::couch::theme::{
+            set_ctx_ui_scale_mode, UiScaleMode, FOCUS_RING_WIDTH_BASE, FOCUS_RING_WIDTH_TV,
+        };
+
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(120.0, 36.0));
+
+        for (mode, expected_w) in [
+            (UiScaleMode::Compact, FOCUS_RING_WIDTH_BASE),
+            (UiScaleMode::Couch, FOCUS_RING_WIDTH_BASE),
+            (UiScaleMode::Tv, FOCUS_RING_WIDTH_TV),
+        ] {
+            set_ctx_ui_scale_mode(&ctx, mode);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                paint_focus_ring_rect(ui, rect, FORM_RADIUS_TRACK);
+            });
+            out.textures_delta.clear();
+            let found = out.shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Rect(r)
+                        if r.rect == rect.expand(2.0)
+                            && r.stroke == Stroke::new(expected_w, FOCUS_RING)
+                            && r.stroke_kind == StrokeKind::Outside
+                )
+            });
+            assert!(found, "expected {expected_w}pt FOCUS_RING for {mode:?}");
+        }
+
+        // Visual rule: fill = selected, white ring = focus (unfocused selected pill paints fill, no ring).
+        set_ctx_ui_scale_mode(&ctx, UiScaleMode::Couch);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let _ = form_segmented(
+                ui,
+                "visual-rule-seg",
+                0u8,
+                &[(0u8, "Authentic"), (1u8, "Crisp HD")],
+                FormSegmentedOptions::full_width(),
+                None,
+            );
+        });
+        out.textures_delta.clear();
+        let has_selected_fill = out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SELECTED_FILL)
+        });
+        let has_focus_ring = out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == FOCUS_RING && r.stroke_kind == StrokeKind::Outside)
+        });
+        assert!(has_selected_fill, "selected segment must paint SELECTED_FILL");
+        assert!(!has_focus_ring, "unfocused selected segment must not paint FOCUS_RING");
     }
 }
