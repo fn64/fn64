@@ -676,6 +676,16 @@ impl FocusGraph {
         }
     }
 
+    /// Mirror the directional highlight state (`active_zone`, `active_control`,
+    /// `input_mode`) from an authoritative graph so sub-views holding their own
+    /// painting [`FocusGraph`] (such as `HomeState::focus`) render matching
+    /// directional focus rings for highlighted `TextEdit` controls.
+    pub fn mirror_visual_focus_from(&mut self, source: &Self) {
+        self.active_zone = source.active_zone;
+        self.active_control = source.active_control;
+        self.input_mode = source.input_mode;
+    }
+
     /// Clear the active zone and control (for example when returning focus to
     /// the Library cover grid shelf where selection is owned by `HomeState`).
     pub fn clear_active(&mut self) {
