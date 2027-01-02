@@ -1,9 +1,11 @@
 //! One member's view of a running match: everyone's pads and state digests by
-//! poll, merged into what its own runner needs next.
+//! poll, merged into what its own runner needs next. A match that negotiated
+//! speculation reads the same log one seat at a time, through [`SeatLog`].
 
 use super::message::{
     pad_bytes, pad_from_bytes, HeldInput, Hex, MatchFrame, MatchPlan, MemberId, MessageError,
 };
+use super::speculation::SeatLog;
 use fn64_runtime::{
     ContInput, ControllerPollOrdinal, ControllerPort, ControllerPortSet, InputBundle,
     NetplaySessionId, SimulationStateDigest,
@@ -13,8 +15,11 @@ use std::collections::BTreeMap;
 struct Player {
     ports: ControllerPortSet,
     inputs: BTreeMap<u64, Vec<ContInput>>,
-    /// First poll with no input yet. Input arrives in poll order.
+    /// First poll with no input yet.
     next_input: u64,
+    /// Hold input that arrives ahead of a gap. Delayed lockstep ignores it:
+    /// its transport keeps each sender's order.
+    reorder: bool,
     digests: BTreeMap<u64, SimulationStateDigest>,
     frozen: bool,
     /// Idle from this poll on.
@@ -31,9 +36,12 @@ impl Player {
     }
 
     fn accept(&mut self, poll: u64, pads: Vec<ContInput>) {
-        if poll == self.next_input && pads.len() == self.ports.len() {
-            self.inputs.insert(poll, pads);
-            self.next_input += 1;
+        let wanted = poll == self.next_input || (self.reorder && poll > self.next_input);
+        if wanted && pads.len() == self.ports.len() {
+            self.inputs.entry(poll).or_insert(pads);
+            while self.inputs.contains_key(&self.next_input) {
+                self.next_input += 1;
+            }
         }
     }
 }
@@ -68,6 +76,15 @@ pub struct Lockstep {
 impl Lockstep {
     /// Admit a well-formed plan for one of its members, including watchers.
     pub fn new(plan: &MatchPlan, me: MemberId) -> Result<Self, MessageError> {
+        Self::admit(plan, me, false)
+    }
+
+    /// The same match played with rollback, read through [`SeatLog`].
+    pub fn speculative(plan: &MatchPlan, me: MemberId) -> Result<Self, MessageError> {
+        Self::admit(plan, me, true)
+    }
+
+    fn admit(plan: &MatchPlan, me: MemberId, reorder: bool) -> Result<Self, MessageError> {
         // Local host proposals bypass wire decoding. Check uniqueness before
         // collecting into a map or port set, both of which collapse duplicates.
         if !plan.is_well_formed() {
@@ -83,6 +100,7 @@ impl Lockstep {
                         ports: player.ports(),
                         inputs: BTreeMap::new(),
                         next_input: 0,
+                        reorder,
                         digests: BTreeMap::new(),
                         frozen: false,
                         dropped_from: None,
@@ -189,6 +207,20 @@ impl Lockstep {
                 player.digests.entry(poll).or_insert(digest);
             }
         }
+        self.follow_seats();
+    }
+
+    /// A speculating runner takes pads seat by seat, so no one reports merged
+    /// bundles as sent. Stall attribution still needs the merged frontier.
+    fn follow_seats(&mut self) {
+        if !self.local.reorder {
+            return;
+        }
+        let players = self.remotes.values().chain([&self.local]);
+        let end = players.map(|player| player.next_input).max().unwrap_or(0);
+        while self.next_remote_input < end && self.remote_input().is_some() {
+            self.remote_input_sent();
+        }
     }
 
     /// The next poll's pads for every port the local runner does not own, once
@@ -249,7 +281,8 @@ impl Lockstep {
         player.frozen = true;
         let held = player
             .inputs
-            .iter()
+            // No one has used input past a gap, so no one needs to keep it.
+            .range(..player.next_input)
             .map(|(&poll, pads)| HeldInput {
                 poll,
                 pads: pads.iter().map(|pad| Hex(pad_bytes(*pad))).collect(),
@@ -273,6 +306,33 @@ impl Lockstep {
         }
         player.frozen = true;
         player.dropped_from = Some(effective);
+        self.follow_seats();
+    }
+}
+
+impl SeatLog for Lockstep {
+    fn authority(&self, port: ControllerPort, poll: u64) -> Option<ContInput> {
+        let mut players = self.remotes.values().chain([&self.local]);
+        let player = players.find(|player| player.ports.contains(port))?;
+        // Input past a gap stays hidden. Exact interleaving closed here: this
+        // member plays such an input -> its sender is dropped before the gap
+        // fills -> everyone else plays that seat idle from the gap on.
+        let dropped = player.dropped_from.is_some_and(|from| poll >= from);
+        if !dropped && poll >= player.next_input {
+            return None;
+        }
+        let seat = player.ports.iter().position(|own| own == port)?;
+        Some(player.pads(poll)?[seat])
+    }
+
+    fn local_input(&mut self, poll: u64, pads: Vec<ContInput>) {
+        self.local.accept(poll, pads.clone());
+        self.outbound.inputs.push((poll, pads));
+        self.follow_seats();
+    }
+
+    fn local_digest(&mut self, poll: u64, digest: SimulationStateDigest) {
+        Self::local_digest(self, poll, digest);
     }
 }
 

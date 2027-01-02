@@ -7,6 +7,8 @@ use fn64_runtime::{
     ControllerPollOrdinal as Poll, ControllerPort, ControllerPortSet, NetplaySessionId,
 };
 
+mod peers;
+
 const SESSION: NetplaySessionId = NetplaySessionId::from_bytes([37; 16]);
 
 fn ports() -> ControllerPortSet {
@@ -90,13 +92,17 @@ fn install_poll_program() {
 }
 
 fn boot() -> Rollback {
+    boot_with(ports())
+}
+
+fn boot_with(ports: ControllerPortSet) -> Rollback {
     let (gpu, dpc) = renderer(DpcReadbackMode::MaterializeHostDigest);
     let session = Rollback::start(
         synthetic_kernel().install(),
         gpu,
         dpc,
         SESSION,
-        ports(),
+        ports,
         Some((
             fn64_abi::CartridgeSaveType::Eeprom4k,
             InMemorySaveStorage::new(512),
@@ -192,28 +198,41 @@ struct Trace {
     digests: Vec<SimulationStateDigest>,
     audio: Vec<AudioEvent>,
     pcm: Vec<i16>,
-    motors: Vec<bool>,
+    motors: Vec<RumbleEvent>,
     saves: Vec<Vec<u8>>,
+    paks: Vec<(usize, Vec<u8>)>,
     frames: Vec<[u8; 32]>,
 }
 
 impl Trace {
     fn collect(&mut self, session: &mut Rollback) {
-        session.drain_confirmed(|out| {
-            assert_eq!(out.poll.get(), self.digests.len() as u64);
-            self.digests.push(out.digest);
-            self.audio.extend_from_slice(out.audio);
-            self.pcm.extend_from_slice(out.pcm);
-            if let Some(on) = out.rumble[1] {
-                assert_ne!(self.motors.last(), Some(&on));
-                self.motors.push(on);
-            }
-            if let Some(bytes) = out.cartridge {
-                assert_ne!(self.saves.last().map(Vec::as_slice), Some(bytes));
-                self.saves.push(bytes.to_vec());
-            }
-        });
+        session.drain_confirmed(|out| self.record(&out));
         session.drain_confirmed(|_| panic!("duplicate publication"));
+    }
+
+    fn record(&mut self, out: &Confirmed<'_>) {
+        assert_eq!(out.poll.get(), self.digests.len() as u64);
+        self.digests.push(out.digest);
+        self.audio.extend_from_slice(out.audio);
+        self.pcm.extend_from_slice(out.pcm);
+        for event in out.rumble {
+            // A replay that re-announced a motor would repeat its state.
+            let last = self.motors.iter().rev().find(|e| e.port == event.port);
+            assert_eq!(last.is_some_and(|e| e.on), !event.on);
+            assert!(last.is_none_or(|e| e.at < event.at));
+            self.motors.push(*event);
+        }
+        for (port, bytes) in out.paks.iter().enumerate() {
+            if let Some(bytes) = bytes {
+                let last = self.paks.iter().rev().find(|(p, _)| *p == port);
+                assert_ne!(last.map(|(_, b)| b.as_slice()), Some(*bytes));
+                self.paks.push((port, bytes.to_vec()));
+            }
+        }
+        if let Some(bytes) = out.cartridge {
+            assert_ne!(self.saves.last().map(Vec::as_slice), Some(bytes));
+            self.saves.push(bytes.to_vec());
+        }
     }
 
     fn frame(&mut self) {
@@ -308,7 +327,7 @@ fn run(path: Path) -> Trace {
         }
         assert_eq!(trace.digests.len(), 9);
         assert!(trace.pcm.iter().any(|&v| v != 0));
-        assert!(trace.motors.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!(trace.motors.len() >= 2);
         assert!(trace.saves.windows(2).any(|pair| pair[0] != pair[1]));
         assert!(trace.frames.windows(2).any(|pair| pair[0] != pair[1]));
         let mut dma = 0;
@@ -681,4 +700,373 @@ fn rollback_corrects_an_rsp_batch_spanning_vi() {
         corrected.digests.len(),
         corrected.pcm.len()
     );
+}
+
+fn write_words(address: u32, words: &[u32]) {
+    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+    assert!(fn64_abi::recompiled::write_guest_physical(address, &bytes));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Branch {
+    /// The authoritative poll-1 pad makes the guest skip its next poll.
+    SkipPoll,
+    /// The stale prediction jumps into an MMIO page, which kills the guest.
+    Crash,
+    /// The stale prediction turns the VI off, so no later field ends.
+    VideoOff,
+}
+
+// The MI handler runs this once per VI, before it reads the pad response. The
+// matched button byte is cleared so one pad branches exactly once.
+fn install_branch(branch: Branch) {
+    let (matched, taken) = match branch {
+        Branch::SkipPoll => (2, [0x0800_1002, 0, 0, 0]),
+        Branch::Crash => (1, [0x3c1a_a460, 0x0340_0008, 0, 0]),
+        Branch::VideoOff => (1, [0x3c1a_a440, 0xaf40_0000, 0x0800_1002, 0]),
+    };
+    write_words(0x1a_0014, &[0x0806_8040, 0x3c1a_a030]);
+    write_words(
+        0x1a_0100,
+        &[
+            0x935b_0003, // previous P1 button high byte
+            0x3b7b_0000 | matched,
+            0x1360_0003,
+            0x3c13_a031,
+            0x0806_8007, // unmatched: back into the poll program
+            0,
+            0xa340_0003,
+        ],
+    );
+    write_words(0x1a_011c, &taken);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    OnTime,
+    /// Poll 1 arrives once its prediction has played up to this boundary.
+    At(Boundary),
+    /// Poll 1 arrives once its prediction may not run any further.
+    Horizon,
+}
+
+/// Commit every poll through `until`, accepting any boundary sequence.
+fn play_through(session: &mut Rollback, trace: &mut Trace, until: u64) {
+    for _ in 0..64 {
+        for n in session.first.get()..=until {
+            if session.index(Poll::new(n)).is_ok() {
+                ready(session, n);
+            }
+        }
+        if session.next.get() > until && session.unconfirmed().is_none() {
+            return;
+        }
+        session.advance().unwrap();
+        trace.collect(session);
+    }
+    panic!("guest never reached poll {until}");
+}
+
+fn speculate(session: &mut Rollback, late: Late) {
+    for _ in 0..8 {
+        match (session.advance(), late) {
+            (Ok(now), Late::At(stop)) if now == stop => return,
+            (Err(Error::Horizon(poll)), Late::Horizon) => {
+                assert_eq!(poll, Poll::new(1));
+                return;
+            }
+            (result, _) => result.map(drop).unwrap(),
+        }
+    }
+    panic!("the prediction never reached {late:?}");
+}
+
+fn late_run(install: fn(), late: Late) -> Trace {
+    on_session_thread(move || {
+        let mut session = boot();
+        let mut trace = Trace::default();
+        wait(&mut session, 0);
+        play_through(&mut session, &mut trace, 0);
+        wait(&mut session, 1);
+        install();
+        if !matches!(late, Late::OnTime) {
+            speculate(&mut session, late);
+            trace.collect(&mut session);
+            assert_eq!(trace.digests.len(), 1);
+        }
+        ready(&mut session, 1);
+        session.reconcile().unwrap();
+        trace.collect(&mut session);
+        play_through(&mut session, &mut trace, 7);
+        assert_eq!(trace.digests.len(), 8);
+        trace
+    })
+}
+
+fn assert_converges(install: fn(), stops: &[Late]) -> Trace {
+    let reference = late_run(install, Late::OnTime);
+    assert!(reference.pcm.iter().any(|&sample| sample != 0));
+    for &stop in stops {
+        let got = late_run(install, stop);
+        assert_eq!(got.digests, reference.digests, "{stop:?}");
+        assert!(got == reference, "{stop:?}");
+    }
+    reference
+}
+
+#[test]
+fn rollback_shifted_poll_cadence() {
+    // The abandoned timeline polls in a field where the corrected one does not.
+    assert_converges(
+        || install_branch(Branch::SkipPoll),
+        &[
+            Late::At(Boundary::Field),
+            Late::At(Boundary::Waiting(Poll::new(2))),
+            Late::At(Boundary::Committed(Poll::new(2))),
+            Late::Horizon,
+        ],
+    );
+}
+
+#[test]
+fn rollback_speculative_guest_crash() {
+    assert_converges(
+        || install_branch(Branch::Crash),
+        &[Late::At(Boundary::Faulted(Poll::new(1)))],
+    );
+}
+
+#[test]
+fn rollback_prediction_without_video_stays_bounded() {
+    assert_converges(|| install_branch(Branch::VideoOff), &[Late::Horizon]);
+}
+
+#[test]
+fn rollback_speculative_host_fault() {
+    let run = |late| {
+        on_session_thread(move || {
+            let mut session = boot();
+            let mut trace = Trace::default();
+            wait(&mut session, 0);
+            play_through(&mut session, &mut trace, 0);
+            wait(&mut session, 1);
+            if late {
+                session.advance().unwrap();
+                // A device fault raised while the guest is parked latches the
+                // executor without touching the coroutine.
+                let fault =
+                    std::panic::catch_unwind(|| fn64_abi::write_live_device_mmio(0xa460_0002, 0));
+                assert!(fault.is_err());
+                assert!(fn64_abi::session_crash().is_some());
+                let held = Boundary::Faulted(Poll::new(1));
+                assert_eq!(session.advance().unwrap(), held);
+            }
+            play_through(&mut session, &mut trace, 7);
+            trace
+        })
+    };
+    assert!(run(true) == run(false));
+}
+
+#[test]
+fn rollback_real_guest_crash_stays_fatal() {
+    for predicted in [false, true] {
+        on_session_thread(move || {
+            let mut session = boot();
+            let mut trace = Trace::default();
+            wait(&mut session, 0);
+            play_through(&mut session, &mut trace, 0);
+            wait(&mut session, 1);
+            install_branch(Branch::Crash);
+            if predicted {
+                speculate(&mut session, Late::At(Boundary::Faulted(Poll::new(1))));
+                // Holding must not run, publish or checkpoint the dead guest.
+                let at = fn64_abi::sim_time();
+                session.advance().unwrap();
+                assert_eq!(fn64_abi::sim_time(), at);
+                trace.collect(&mut session);
+                assert_eq!(trace.digests.len(), 1);
+                let mut probe = Checkpoint::new(OWNER_BYTES);
+                assert!(session.machine.capture(&mut probe).is_err());
+            }
+            // Authority agrees with the prediction, so the crash is real.
+            for port in ports().iter() {
+                session.submit(Poll::new(1), port, pad(0, port)).unwrap();
+            }
+            let error = loop {
+                match session.advance() {
+                    Ok(Boundary::Faulted(_)) => panic!("no prediction is left"),
+                    Ok(_) => (),
+                    Err(error) => break error,
+                }
+            };
+            assert!(matches!(error, Error::Guest(_)));
+            assert!(matches!(session.advance(), Err(Error::Guest(_))));
+            trace.collect(&mut session);
+            assert_eq!(trace.digests.len(), 2);
+        });
+    }
+}
+
+#[test]
+fn rollback_audio_capacity_precedes_admission() {
+    on_session_thread(|| {
+        let mut session = boot();
+        wait(&mut session, 0);
+        ready(&mut session, 0);
+        let held = |session: &Rollback| {
+            (
+                session.next,
+                session.boundary,
+                session.ring[0].used,
+                fn64_abi::sim_time(),
+                fn64_abi::controller_input_wait(),
+                fn64_abi::authoritative_controller_poll_ordinal(),
+            )
+        };
+        let before = held(&session);
+        session.pending.borrow_mut().overflow = true;
+        for _ in 0..2 {
+            assert!(matches!(session.advance(), Err(Error::AudioCapacity)));
+            assert_eq!(held(&session), before);
+        }
+        session.pending.borrow_mut().overflow = false;
+        assert_eq!(session.advance().unwrap(), Boundary::Committed(Poll::ZERO));
+    });
+}
+
+#[test]
+fn rollback_abandons_an_overflowed_prediction() {
+    let run = |late| {
+        on_session_thread(move || {
+            let mut session = boot();
+            let mut trace = Trace::default();
+            wait(&mut session, 0);
+            play_through(&mut session, &mut trace, 0);
+            wait(&mut session, 1);
+            if late {
+                session.advance().unwrap();
+                session.pending.borrow_mut().overflow = true;
+                for _ in 0..2 {
+                    assert!(matches!(session.advance(), Err(Error::AudioCapacity)));
+                }
+            }
+            play_through(&mut session, &mut trace, 7);
+            trace
+        })
+    };
+    assert!(run(true) == run(false));
+}
+
+#[test]
+fn rollback_zero_fields_is_delayed_lockstep() {
+    on_session_thread(|| {
+        let mut session = boot();
+        assert!(matches!(session.limit_fields(3), Err(Error::Input)));
+        session.limit_fields(0).unwrap();
+        wait(&mut session, 0);
+        ready(&mut session, 0);
+        session.advance().unwrap();
+        wait(&mut session, 1);
+        let at = fn64_abi::sim_time();
+        assert!(matches!(session.advance(), Err(Error::Missing(p)) if p == Poll::new(1)));
+        assert_eq!(fn64_abi::sim_time(), at);
+        assert_eq!(session.unconfirmed(), None);
+        ready(&mut session, 1);
+        session.advance().unwrap();
+    });
+}
+
+// Once per VI, before the pad poll, write every port's accessory twice. The
+// first block ends in P1's previous button byte. The second, with `clear`,
+// ends in zero, so a motor can start and stop between two polls.
+fn accessory_writes(address: [u8; 2], clear: bool) -> Vec<u32> {
+    for k in 0..8u32 {
+        let port = k as usize / 2;
+        let mut packet = [0u8; 64];
+        packet[port..port + 5].copy_from_slice(&[35, 1, 3, address[0], address[1]]);
+        packet[port + 38] = 0xfe;
+        packet[63] = 1;
+        if k % 2 != 0 && !clear {
+            packet = [0xfe; 64];
+        }
+        let at = 0x32_0000 + 64 * k;
+        assert!(fn64_abi::recompiled::write_guest_physical(at, &packet));
+    }
+    let mut code = Vec::new();
+    for k in 0..8u32 {
+        if k % 2 == 0 {
+            code.extend([
+                0x3c13_a030,
+                0x927b_0004, // P1 button low byte
+                0x3c13_a032,
+                0xa27b_0000 | (64 * k + k / 2 + 36),
+            ]);
+        }
+        code.extend([0x3c1a_a480, 0x3c1b_0032, 0x377b_0000 | (64 * k)]);
+        for start in [0xaf5b_0010, 0xaf5b_0004] {
+            code.extend([
+                0xaf5b_0000, // SI_DRAM_ADDR
+                0x3c1b_1fc0,
+                0x377b_07c0,
+                start, // RDRAM to PIF, then the response to 0x330000
+                0x8f53_0018,
+                0x3273_0003,
+                0x1660_fffd,
+                0, // wait until idle
+                0x3c1b_0033,
+            ]);
+        }
+    }
+    code
+}
+
+/// Run `code` once per VI, just before the poll program reads the response.
+fn hook_poll_program(code: &[u32]) {
+    write_words(0x1a_0200, code);
+    let resume = [0x3c13_a031, 0x3c1a_a030, 0x0806_8007, 0];
+    write_words(0x1a_0200 + 4 * code.len() as u32, &resume);
+    write_words(0x1a_0014, &[0x0806_8080, 0]);
+}
+
+#[test]
+fn rollback_publishes_every_rumble_pulse_on_all_ports() {
+    let trace = assert_converges(
+        || {
+            for port in 0..4 {
+                let state = fn64_runtime::PortState::StandardControllerRumblePak;
+                fn64_abi::set_controller_port_state(port, state);
+            }
+            hook_poll_program(&accessory_writes([0xc0, 0x1b], true));
+        },
+        &[Late::At(Boundary::Committed(Poll::new(2))), Late::Horizon],
+    );
+    for port in [Port::PORT_1, Port::PORT_3, Port::PORT_4] {
+        let pulses: Vec<_> = trace.motors.iter().filter(|e| e.port == port).collect();
+        assert!(pulses.len() >= 4, "{port:?}: {pulses:?}");
+        for [start, stop] in pulses.as_chunks().0 {
+            assert!(start.on && !stop.on);
+            // Two SI transactions apart: both edges fall between two polls.
+            assert!(stop.at - start.at < FIELD_CYCLES / 10);
+        }
+    }
+}
+
+#[test]
+fn rollback_publishes_controller_paks_on_all_ports() {
+    let trace = assert_converges(
+        || {
+            for port in 0..4 {
+                let state = fn64_runtime::PortState::StandardControllerControllerPak;
+                fn64_abi::set_controller_port_state(port, state);
+                fn64_abi::attach_controller_pak(port, fn64_runtime::ControllerPak::new());
+            }
+            hook_poll_program(&accessory_writes([0, 0], false));
+        },
+        &[Late::At(Boundary::Committed(Poll::new(2))), Late::Horizon],
+    );
+    for port in 0..4 {
+        let images = trace.paks.iter().filter(|(p, _)| *p == port).count();
+        assert!(images >= 4, "port {port}: {images}");
+    }
 }

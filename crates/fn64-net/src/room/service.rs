@@ -10,6 +10,9 @@ use super::message::{
     MatchPlayer, Member, MemberId, MemberName, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage,
     Roster, Seat, StartBlock, decode_offer,
 };
+use super::speculation::{
+    MAX_SPECULATIVE_FIELDS, ROLLBACK_CAPABILITY_VERSION, agreed_delay, negotiate,
+};
 use super::view::{
     ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView,
     StallAttribution,
@@ -82,6 +85,11 @@ pub enum RoomCommand {
         policy: OnlineCheatsPolicy,
     },
     ConfirmPolicy(Hex<32>),
+    /// Host: let later matches predict up to this many fields, if every player
+    /// supports it. Zero, the default, plays delayed lockstep.
+    SetRollback {
+        max_speculative_fields: u8,
+    },
     StartMatch,
     EndMatch,
     LeaveRoom,
@@ -125,6 +133,7 @@ pub enum RunnerExit {
 
 struct ActiveMatch {
     plan: MatchPlan,
+    max_speculative_fields: u8,
     /// Present while this member's own runner takes part.
     lockstep: Option<Lockstep>,
     saves: Vec<BootSave>,
@@ -178,6 +187,8 @@ struct Link {
     last_heard: Instant,
     recent_ms: VecDeque<u32>,
     pongs: SendWindow,
+    /// Host: fields this member offered to predict, in this version.
+    rollback: u8,
 }
 
 impl Link {
@@ -219,6 +230,12 @@ pub struct RoomService {
     peers: BTreeMap<MemberId, Link>,
     /// Host: the slowest round trip each member reported.
     reported_ms: BTreeMap<MemberId, u32>,
+    /// Fields this app's runner can predict. Zero until the app says so.
+    rollback_support: u8,
+    /// Host: the room's opt-in.
+    rollback_wanted: u8,
+    /// Guest: the host asked, so a later change of support is news to it.
+    rollback_probed: bool,
     chat: VecDeque<ChatEntry>,
     active: Option<ActiveMatch>,
     outcome: Option<MatchOutcome>,
@@ -260,6 +277,9 @@ impl RoomService {
             confirmed: None,
             peers: BTreeMap::new(),
             reported_ms: BTreeMap::new(),
+            rollback_support: 0,
+            rollback_wanted: 0,
+            rollback_probed: false,
             chat: VecDeque::new(),
             active: None,
             outcome: None,
@@ -302,6 +322,45 @@ impl RoomService {
     /// The match this member's runner takes part in.
     pub fn lockstep(&mut self) -> Option<&mut Lockstep> {
         self.active.as_mut()?.lockstep.as_mut()
+    }
+
+    /// Fields the current match may predict. Zero is delayed lockstep.
+    pub fn speculative_fields(&self) -> u8 {
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.max_speculative_fields)
+    }
+
+    /// Say how far this app's runner can predict and rewind. Rooms play
+    /// delayed lockstep unless the host opts in and every player says so.
+    pub fn set_rollback_support(&mut self, max_speculative_fields: u8) {
+        self.rollback_support = max_speculative_fields.min(MAX_SPECULATIVE_FIELDS);
+        if self.rollback_probed {
+            self.report_rollback_support();
+        }
+    }
+
+    fn report_rollback_support(&mut self) {
+        self.send_to_host(ControlMessage::RollbackSupport {
+            version: ROLLBACK_CAPABILITY_VERSION,
+            max_speculative_fields: self.rollback_support,
+        });
+    }
+
+    /// Host: ask a newcomer, unless this room plays delayed lockstep anyway.
+    fn probe_rollback(&mut self, member: MemberId) {
+        if self.rollback_wanted != 0 && member != self.me {
+            let version = ROLLBACK_CAPABILITY_VERSION;
+            self.send(member, ControlMessage::RollbackProbe { version });
+        }
+    }
+
+    fn negotiated_rollback(&self, players: &[MatchPlayer]) -> u8 {
+        let support = players.iter().map(|player| match player.id == self.me {
+            true => self.rollback_support,
+            false => self.peers.get(&player.id).map_or(0, |link| link.rollback),
+        });
+        negotiate(self.rollback_wanted, support)
     }
 
     /// Queue everything the runner produced since the last call.
@@ -408,6 +467,7 @@ impl RoomService {
             last_heard: now,
             recent_ms: VecDeque::new(),
             pongs: SendWindow::default(),
+            rollback: 0,
         });
         if self.active.is_none() {
             self.next_ping = self.next_ping.min(now + WARMUP_PING_INTERVAL);
@@ -584,6 +644,20 @@ impl RoomService {
                     binding,
                 });
             }
+            RoomCommand::SetRollback {
+                max_speculative_fields,
+            } if self.is_host()
+                && self.active.is_none()
+                && max_speculative_fields <= MAX_SPECULATIVE_FIELDS =>
+            {
+                let asked = std::mem::replace(&mut self.rollback_wanted, max_speculative_fields);
+                if asked == 0 && max_speculative_fields != 0 {
+                    let members: Vec<_> = self.roster.members.iter().map(|m| m.id).collect();
+                    for member in members {
+                        self.probe_rollback(member);
+                    }
+                }
+            }
             RoomCommand::StartMatch => match self.start_block() {
                 None => self.out.push(Output::ReadSaves),
                 Some(block) => self.outcome = Some(MatchOutcome::Refused(block)),
@@ -607,6 +681,7 @@ impl RoomService {
             | RoomCommand::BanPeer { .. }
             | RoomCommand::SetCheats { .. }
             | RoomCommand::ConfirmPolicy(_)
+            | RoomCommand::SetRollback { .. }
             | RoomCommand::SelectGame(_) => {}
         }
     }
@@ -733,17 +808,24 @@ impl RoomService {
         let game = self.roster.game.as_ref().expect("checked by start_block");
         let own = self.peers.values().filter_map(Link::typical);
         let worst = self.reported_ms.values().copied().chain(own).max();
+        let players = self.planned_players();
+        let max_speculative_fields = self.negotiated_rollback(&players);
         let plan = MatchPlan {
             id,
             rom_sha256: game.rom_sha256,
-            players: self.planned_players(),
-            delay: delay_for(worst.unwrap_or(0)),
+            players,
+            delay: agreed_delay(delay_for(worst.unwrap_or(0)), max_speculative_fields),
             saves: saves.iter().map(BootSave::reference).collect(),
             cold_aot: self.negotiated_cold_aot(),
         };
         let players = plan.players.clone();
         let binding = self.roster.policy_binding();
-        self.announce(ControlMessage::MatchPropose { plan, binding }, now);
+        let propose = ControlMessage::MatchPropose {
+            binding,
+            plan,
+            max_speculative_fields,
+        };
+        self.announce(propose, now);
         for save in saves {
             for player in players.iter().filter(|player| player.id != self.me) {
                 self.out.push(Output::Send {
@@ -1095,6 +1177,7 @@ impl RoomService {
                 peer.confirmed = Some(binding);
                 if self.roster.member(from).is_none() {
                     self.add_member(from, name);
+                    self.probe_rollback(from);
                 }
                 self.publish_roster();
             }
@@ -1112,6 +1195,7 @@ impl RoomService {
                     let text = format!("{} joined.", name.as_str());
                     self.add_member(from, name);
                     self.note(text);
+                    self.probe_rollback(from);
                 }
                 self.publish_roster();
             }
@@ -1156,6 +1240,15 @@ impl RoomService {
             }
             ControlMessage::LinkReport { worst_ping_ms } => {
                 self.reported_ms.insert(from, worst_ping_ms);
+            }
+            ControlMessage::RollbackSupport {
+                version,
+                max_speculative_fields,
+            } => {
+                if let Some(link) = self.peers.get_mut(&from) {
+                    let same = version == ROLLBACK_CAPABILITY_VERSION;
+                    link.rollback = if same { max_speculative_fields } else { 0 };
+                }
             }
             ControlMessage::MatchReady { id, offer, binding } => {
                 let expected = self.roster.policy_binding();
@@ -1234,7 +1327,19 @@ impl RoomService {
                      yours is {ROOM_PROTOCOL_VERSION})."
                 ));
             }
-            ControlMessage::MatchPropose { plan, binding } => {
+            ControlMessage::RollbackProbe { version } if !self.is_host() => {
+                if version == ROLLBACK_CAPABILITY_VERSION {
+                    self.rollback_probed = true;
+                    if self.rollback_support != 0 {
+                        self.report_rollback_support();
+                    }
+                }
+            }
+            ControlMessage::MatchPropose {
+                plan,
+                binding,
+                max_speculative_fields,
+            } => {
                 if plan.player(self.me).is_some()
                     && (binding != self.roster.policy_binding()
                         || self.review_policy().is_some()
@@ -1249,8 +1354,15 @@ impl RoomService {
                 self.outcome = None;
                 let known = self.roster.game.as_ref().map(|game| game.rom_sha256);
                 let playing = plan.player(self.me).is_some() && known == Some(plan.rom_sha256);
-                let Ok(lockstep) = playing.then(|| Lockstep::new(&plan, self.me)).transpose()
-                else {
+                if playing && max_speculative_fields > self.rollback_support {
+                    self.close("The proposed match predicts input, which this app did not offer.");
+                    return;
+                }
+                let admit = match max_speculative_fields {
+                    0 => Lockstep::new,
+                    _ => Lockstep::speculative,
+                };
+                let Ok(lockstep) = playing.then(|| admit(&plan, self.me)).transpose() else {
                     self.close("The proposed match plan is invalid.");
                     return;
                 };
@@ -1266,6 +1378,7 @@ impl RoomService {
                     stall_since: BTreeMap::new(),
                     stall_poll: None,
                     plan,
+                    max_speculative_fields,
                 });
                 self.launch_when_ready();
             }

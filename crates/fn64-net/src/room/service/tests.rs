@@ -11,6 +11,8 @@ use fn64_runtime::{
 };
 use std::num::NonZeroU16;
 
+mod rollback;
+
 const MATCH: MatchId = Hex([9; 16]);
 
 fn game() -> GameRef {
@@ -31,6 +33,11 @@ struct Room {
     held_hello: BTreeMap<u8, Vec<Output>>,
     /// Data and save messages each member was sent.
     bulk_received: BTreeMap<u8, usize>,
+    /// Everything the relay carried, while present.
+    log: Option<Vec<Vec<u8>>>,
+    /// A member whose app predates rollback and drops what it cannot decode.
+    older: Option<u8>,
+    dropped_by_older: usize,
 }
 
 impl Room {
@@ -42,6 +49,9 @@ impl Room {
             outputs: BTreeMap::new(),
             held_hello: BTreeMap::new(),
             bulk_received: BTreeMap::new(),
+            log: None,
+            older: None,
+            dropped_by_older: 0,
         };
         for id in 0..members {
             room.join(id);
@@ -114,6 +124,13 @@ impl Room {
     }
 
     fn deliver(&mut self, (from, to, bytes): (u8, u8, Vec<u8>)) {
+        if let Some(log) = &mut self.log {
+            log.push(bytes.clone());
+        }
+        if self.older == Some(to) && bytes.windows(8).any(|word| word == b"rollback") {
+            self.dropped_by_older += 1;
+            return;
+        }
         let message = RoomMessage::decode(&bytes).unwrap();
         if !matches!(message, RoomMessage::Control(_)) {
             *self.bulk_received.entry(to).or_default() += 1;
@@ -252,6 +269,7 @@ fn a_guest_cannot_speak_for_the_host() {
                 saves: vec![],
                 cold_aot: None,
             },
+            max_speculative_fields: 0,
         },
         ControlMessage::WrongVersion { protocol: 9 },
     ];

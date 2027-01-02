@@ -846,7 +846,8 @@ to `--no-native` (`dynamic`) otherwise.
 
 The input delay covers half the slowest round trip between any two members, plus 8 ms and one poll,
 between 2 and 15 polls. The indicator shows delay and ping in milliseconds, counting one poll
-per 60 Hz field.
+per 60 Hz field. A match that negotiated [rollback](#negotiation) subtracts one poll, leaving at
+least one. No released app negotiates it yet.
 
 ### During a match
 
@@ -1158,9 +1159,29 @@ successful polls against a recording independently of packet arrival order.
 
 ## Live lockstep and experimental rollback
 
-**Online rooms still use delayed lockstep.** PR 1 of #1502 adds the socket-free
-`fn64_session::rollback` engine. PR 2 owns the wire protocol and live prediction.
-The shell, delay negotiation and packet format are unchanged.
+**Online rooms still play delayed lockstep.** Rollback of up to two guest fields is an
+experimental capability in room protocol 5, off unless asked for. PR 1 of #1502 added the
+socket-free `fn64_session::rollback` engine. PR 2a adds the negotiation, the coordinator in
+`fn64-net::room` and multi-peer proofs on both sides. No shipped app calls
+`RoomService::set_rollback_support`, so every room negotiates zero fields. The desktop toggle,
+a runner that drives the coordinator, and live cross-machine soaks are PR 2b.
+
+### Negotiation
+
+`max_speculative_fields` is 0, 1 or 2. Zero is delayed lockstep.
+
+1. The host opts in with `RoomCommand::SetRollback`. Only then does it send `RollbackProbe`, with
+   `ROLLBACK_CAPABILITY_VERSION = 1`, to each member and to later newcomers.
+2. A member that speaks this version and can rewind answers `RollbackSupport` with its own cap.
+   Everyone else stays silent. An app from before rollback cannot decode the probe and drops it.
+3. At `MatchPropose` the host takes the least of its opt-in, its own support and the support of
+   every player. A watcher's runner also plays the match, so it counts. One silent player, or another
+   capability version, yields zero.
+
+A nonzero result travels beside the plan in `MatchPropose`. A zero result is left out, so the
+proposal has the bytes that protocol 5 always wrote, and `ROOM_PROTOCOL_VERSION` stays 5. A
+proposal above two fields does not decode. A member that did not offer as many fields as a proposal
+names leaves the room with an explanation.
 
 ### Checkpoint boundary
 
@@ -1185,21 +1206,55 @@ Restore invalidates abandoned renderer contents and both pending VI deliveries.
 An open step, unresolved GPU work or a checkpoint over budget prevents
 prediction. The caller can submit authority at the same held poll and retry.
 
+A wrong prediction can crash the guest, which strands its coroutine inside the
+faulting instruction. Capture refuses that state. Restore unwinds the dead
+coroutine, parks a new one on a masked idle loop and installs the checkpoint over it.
+If anything fails, the original crash is latched again.
+
 ### Prediction and publication
 
 The ring retains four poll positions. Each missing seat repeats its previous
 pad. An unseeded seat waits. The oldest outstanding prediction stops the pump
-after two guest VI fields even when no new poll occurs. A stale correction
-returns `Horizon`. A disagreement rewinds the earliest affected poll, drops
-the unpublished suffix and replays the seat log to the prior boundary.
-Transport acknowledgments only increase and stay outside checkpoints.
-Replay has no input sampler, socket, file store or audio device.
+after the negotiated number of guest VI fields even when no new poll occurs. A
+guest that polls more than twice per field fills the ring and waits earlier. A
+prediction that turned the VI off is bounded by 2,000,000 CPU cycles per field,
+which is longer than an NTSC or PAL field. A stale correction returns `Horizon`.
+
+A disagreement rewinds the earliest affected poll, drops the unpublished suffix
+and replays the seat log until the same field has elapsed. The corrected guest
+may poll at other instants, so replay does not expect the abandoned timeline's
+boundary. Replay has no input sampler, socket, file store or audio device.
+
+If the guest crashes or halts while a prediction is outstanding, `advance` reports
+`Faulted` and runs nothing more. A correction rewinds the crash. Authority that
+agrees with the prediction makes it the real `Error::Guest`.
 
 `drain_confirmed` releases each contiguous confirmed poll once, including
-its digest, guest AI events and PCM, motor transitions and changed cartridge
-and port-one Pak images. Each pending audio batch holds at most 1,024 events
-and 131,072 signed 16-bit samples. Overflow stops the pump. Device padding,
+its digest, guest AI events and PCM, and the changed cartridge and Controller Pak images
+of all four ports. Rumble is a log of motor changes on every port with their device
+times, sampled after each scheduler step, so a pulse between two polls is kept. An on and
+off inside one PIF packet has no duration in the device model and is not reported.
+Each pending batch holds at most 1,024 audio events, 1,024 motor changes and
+131,072 signed 16-bit samples. Overflow refuses the next poll before the guest
+receives it, and only a rewind past the overflow clears it. Device padding,
 playback scheduling and the live audio reserve remain outside this proof.
+
+### Speculation coordinator
+
+`Speculation` in `fn64-net::room` orders one member's work against a `SeatLog` of
+authoritative pads and a `SpeculativeEngine`. It has no socket, clock or emulator.
+
+- Each local pad is sampled and sent once, `delay` polls ahead. A rewind never moves that cursor
+  back. The first `delay` polls are idle for every seat, so nobody waits for them.
+- A seat's pads reach the engine in poll order. `Lockstep::speculative` keeps a pad that arrived
+  ahead of a gap but hides it until the gap fills. Otherwise a member could play input that
+  everyone else replaces with an idle pad when its sender is dropped.
+- Digests are released in poll order, only for polls that authority alone produced, and go through
+  the same per-poll comparison as delayed lockstep.
+- At the horizon a step returns `Stalled` with the poll and the missing seats. The stall is counted
+  once, with its length in steps. Play resumes with the first step that can run.
+- A member that stays away is dropped by the [existing rules](#during-a-match). Its idle pads are
+  then the authority the survivors were waiting for. Ending the match also ends the wait.
 
 ### Synthetic evidence
 
@@ -1214,6 +1269,36 @@ pad changed all five outputs.
 across each VI edge. Capture still refused the outstanding batch. All ten
 consecutive corrections matched the on-time run across twelve poll digests,
 the AI event stream and 16,384 PCM samples.
+
+The engine tests also force each of these against an on-time run of the same guest: a
+correction that removes a poll, seen from four stopping points; a crash in guest code and a host
+device fault during a prediction; a prediction without video; an overflowed prediction; and
+rumble pulses and Controller Pak writes on all four ports.
+
+`rollback::tests::peers` plays whole rooms. Each of two or four peers is a process with its own
+synthetic GuestKernel session and the coordinator above, compiled from the `fn64-net` source. The parent
+process is the network. It counts time in fields and gives every packet its own latency, so packets
+overtake each other. Each peer publishes 24 polls and must match one process that held every
+seat and never predicted: poll digests, AI events, PCM, motor changes with their times, EEPROM
+and Controller Pak images. Counts are per peer.
+
+| Room | Packets on time / 1 / 2 fields late | Corrections, 2 peers | Corrections, 4 peers | Stalls |
+| --- | --- | --- | --- | --- |
+| 1 field | 22 / 30 / 0 and 145 / 167 / 0 | 11, 16 | 21, 21, 20, 22 | 0 |
+| 2 fields | 18 / 18 / 16 and 122 / 107 / 95 | 13, 15 | 21, 22, 20, 23 | 0 |
+| 2 fields, every wrong pad crashes the guest | 17 / 18 / 16 and 120 / 106 / 92 | 15, 13 | 23, 27, 23, 25 | 3 to 8 |
+| 2 fields, pads move the poll cadence | 16 / 18 / 16 and 120 / 106 / 92 | 8, 15 | 16, 23, 15, 18 | 0 |
+| 2 fields, one pad 8 fields late | all but that one on time | 1, 13 | 1, 13, 1, 1 | 1 |
+| Not negotiated, delay 2 | all on time | 0 | 0 | 0 |
+
+The first two rows ran once with Rumble Paks and once with Controller Paks, with equal counts.
+The `fn64-net` tests `room::service::tests::rollback` run the coordinator and `Lockstep` inside
+two- to four-member rooms with a synthetic game: the negotiation matrix, unchanged lockstep wire traffic,
+an older member, reordered frames, a watcher, a stall, an eviction and a match that ends mid-stall.
+
+These rooms ran on one Windows PC with a synthetic guest and a simulated network. They do not show
+that a commercial game stays eligible for checkpoints, that replay meets a frame deadline,
+or that the relay path works between machines.
 
 Run the release measurement with
 `FN64_ROLLBACK_TIMINGS=1 scripts/pipeline-slot.sh cargo test --release --locked -p fn64-session --lib rollback_ring_reuses_storage_and_measures_replay -- --nocapture`.

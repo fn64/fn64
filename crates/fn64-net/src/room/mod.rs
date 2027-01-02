@@ -24,6 +24,7 @@ mod lockstep;
 mod message;
 mod runner;
 mod service;
+mod speculation;
 mod view;
 mod voice;
 
@@ -47,6 +48,10 @@ pub use message::{
 pub use runner::RunnerSpec;
 pub use service::{
     Output, RoomCommand, RoomService, RunnerExit, STALL_EVICT_LIMIT, STALL_GRACE,
+};
+pub use speculation::{
+    Progress, ROLLBACK_CAPABILITY_VERSION, SeatLog, Speculation, SpeculativeEngine, Stall, Stats,
+    Step, MAX_SPECULATIVE_FIELDS,
 };
 pub use view::{
     ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, PeerView, RoomStatus, RoomView,

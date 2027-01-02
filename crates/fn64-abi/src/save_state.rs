@@ -1182,6 +1182,17 @@ pub mod rollback {
         None
     }
 
+    /// Every port's Controller Pak image, including one whose controller is
+    /// unplugged.
+    pub fn controller_paks() -> [Option<Vec<u8>>; 4] {
+        with_executor(|exec| {
+            std::array::from_fn(|port| {
+                exec.retained_controller_pak(port)
+                    .map(|pak| pak.raw_image().to_vec())
+            })
+        })
+    }
+
     // Admission can consume exactly one logged bundle. A second poll must
     // stop in SI even when both transactions occur within a single field.
     #[derive(Clone)]
@@ -1372,6 +1383,117 @@ pub mod rollback {
             if !Rc::ptr_eq(&saved.feed.0, &self.feed.0) {
                 return Err(SaveStateError::Incompatible("another rollback session"));
             }
+            let crash = crate::session_crash();
+            let parked = match crash {
+                Some(_) => self.replace_crashed_cpu(saved),
+                None => Ok(()),
+            };
+            let restored = parked.and_then(|()| self.restore_parked(slot, saved));
+            if let (Err(_), Some(crash)) = (&restored, crash) {
+                // Nothing was rewound, so the session is still the crashed one.
+                crate::guest_crash::record_session_fault(crash.export, crash.message);
+            }
+            restored
+        }
+
+        /// A crash strands the guest coroutine inside the faulting instruction
+        /// and latches the executor for good. Unwind it and park a new one on
+        /// a masked idle loop, where [`apply_parked`] can install the
+        /// checkpoint. The loop, its stack and its clock are all overwritten.
+        fn replace_crashed_cpu(&self, saved: &Saved) -> Result<(), SaveStateError> {
+            const SCRATCH: u32 = DEFAULT_RDRAM_SIZE as u32 - 0x1000;
+            const STACK: u32 = SCRATCH + 0x100;
+            const HANDLE: u32 = SCRATCH + 0x200;
+            const KSEG0: u32 = 0x8000_0000;
+            // The crash may have left its SI poll half admitted. The rewind
+            // below discards that; an ended session or source stays refused.
+            if let Err(error @ SaveStateError::Incompatible(_)) = self.input.checkpoint() {
+                return Err(error);
+            }
+            let (thread, priority, pif, paks) = with_executor(|exec| {
+                let thread = exec.sole_save_thread().ok_or(SaveStateError::Unsupported(
+                    "the host owns guest threads or queues",
+                ))?;
+                Ok::<_, SaveStateError>((
+                    thread,
+                    exec.thread_pri(thread),
+                    exec.pif().evidence_snapshot(),
+                    std::array::from_fn::<_, 4, _>(|port| {
+                        exec.retained_controller_pak(port).cloned()
+                    }),
+                ))
+            })?;
+            self.feed.0.set(None);
+            self.input.rewind(saved.poll, Box::new(self.feed.clone()));
+
+            let fresh =
+                Executor::new_with_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+            // Dropped outside the executor borrow: the forced unwind releases
+            // every guard the coroutine held, including the parked loan.
+            drop(with_executor(|exec| std::mem::replace(exec, fresh)));
+            THREAD_CONTEXTS.with_borrow_mut(|contexts| contexts.remove(&thread));
+            crate::guest_crash::reset_for_session();
+            with_executor(|exec| {
+                for (port, pak) in paks.into_iter().enumerate() {
+                    if let Some(pak) = pak {
+                        exec.attach_controller_pak(port, pak);
+                    }
+                    exec.set_controller_port_state(port, pif.ports[port]);
+                    exec.set_controller_input(port, pif.inputs[port]);
+                }
+            });
+            pi::latch_mi_interrupt_mask(0);
+
+            let idle = [0x1000_ffffu32, 0].map(u32::to_be_bytes).concat(); // b .; nop
+            let frame = [KSEG0 + STACK, priority as u32]
+                .map(u32::to_be_bytes)
+                .concat();
+            if !recompiled::write_guest_physical(SCRATCH, &idle)
+                || !recompiled::write_guest_physical(STACK + 0x10, &frame)
+            {
+                return Err(SaveStateError::Incompatible("no live rollback program"));
+            }
+            let mut storage = with_host(|host| {
+                host.runtime_rdram = std::ptr::null_mut();
+                host.owned_runtime_rdram.take()
+            })
+            .expect("the installed catalog owns RDRAM");
+            let gpr = |address: u32| (KSEG0 + address) as i32 as i64 as u64;
+            let mut cpu = fn64_cpu_runtime::RecompContext::new();
+            for (register, value) in [
+                (4, gpr(HANDLE)),
+                (5, u64::from(thread)),
+                (6, gpr(SCRATCH)),
+                (29, gpr(STACK)),
+            ] {
+                cpu.set_r(register, value);
+            }
+            let mut mem = fn64_cpu_runtime::Rdram::new(&mut storage);
+            recompiled::os_create_thread(&mut cpu, &mut mem);
+            crate::host::install_owned_process_rdram(storage);
+            // The boot thread has no guest OSThread object, so this one cannot
+            // leave one behind for the scheduler mirror or the poll digest.
+            with_host(|host| {
+                host.thread_handles.remove(&HANDLE);
+                host.thread_handle_vrams.remove(&thread);
+                host.thread_guest_ids.remove(&thread);
+            });
+            // One slice, without `try_run_one_step`: that would also commit
+            // device time and publish events of the abandoned timeline.
+            with_executor(|exec| {
+                exec.start_thread(thread);
+                with_rearmed_context(thread, || exec.run_one_step());
+                exec.take_pending_time_target();
+            });
+            crate::guest_crash::ensure_running()
+                .map_err(|_| SaveStateError::Incompatible("the replacement CPU crashed"))
+        }
+
+        fn restore_parked(
+            &self,
+            slot: &Checkpoint,
+            saved: &Saved,
+        ) -> Result<ControllerPollOrdinal, SaveStateError> {
             // An RSP batch can span the VI where correction stops the pump.
             // Its guest retirement cannot fire until we resume, so join it
             // on the abandoned timeline before replacing RDRAM and RDP state.

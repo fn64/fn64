@@ -6,8 +6,8 @@ mod audio;
 mod tests;
 
 use crate::{InstalledRom, StartOptions, GUEST_RDRAM_LEN};
-pub use audio::AudioEvent;
 use audio::{Audio, Cut, Pending};
+pub use audio::{AudioEvent, RumbleEvent};
 use fn64_abi::save_moment_census::field_ordinal;
 use fn64_abi::save_state::{
     self,
@@ -22,7 +22,12 @@ use fn64_runtime::{
 use std::{cell::RefCell, rc::Rc};
 
 pub const HORIZON_FIELDS: u64 = 2;
+/// Retained polls. A guest that polls more than twice per field exhausts this
+/// before the field horizon, and waits there the same way.
 pub const WINDOW_POLLS: usize = 4;
+/// More CPU cycles than any NTSC or PAL field. It bounds a prediction that
+/// turned the VI off, whose fields would otherwise never elapse.
+const FIELD_CYCLES: u64 = 2_000_000;
 pub const OWNER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +50,8 @@ pub enum Error {
     AudioCapacity,
     #[error("the simulation is not at the expected SI boundary")]
     Boundary,
+    #[error("the guest idles with no device event left to wake it")]
+    Halted,
 }
 
 impl From<fn64_abi::GuestCrashReport> for Error {
@@ -58,6 +65,9 @@ pub enum Boundary {
     Field,
     Waiting(Poll),
     Committed(Poll),
+    /// The guest crashed or halted while this poll still held a prediction.
+    /// Only its authoritative input can rewind the fault or make it real.
+    Faulted(Poll),
 }
 
 /// Only the in-order confirmed drain can expose these to a host sink.
@@ -66,28 +76,41 @@ pub struct Confirmed<'a> {
     pub digest: SimulationStateDigest,
     pub audio: &'a [AudioEvent],
     pub pcm: &'a [i16],
-    /// Only transitions are published. Unchanged media similarly yields None.
-    pub rumble: [Option<bool>; 4],
+    /// Every motor transition since the previous confirmed poll, in order.
+    pub rumble: &'a [RumbleEvent],
+    /// Save media yields its image only when it changed since the last poll.
     pub cartridge: Option<&'a [u8]>,
-    pub pak: Option<&'a [u8]>,
+    pub paks: [Option<&'a [u8]>; 4],
 }
 
 #[derive(Default)]
 struct Effects {
-    rumble: [bool; 4],
     cartridge: Option<Vec<u8>>,
-    pak: Option<Vec<u8>>,
+    paks: [Option<Vec<u8>>; 4],
 }
 
 impl Effects {
     fn current() -> Self {
-        let (cartridge, pak) = save_state::live_saves();
         Self {
-            rumble: std::array::from_fn(fn64_abi::rumble_active),
-            cartridge,
-            pak,
+            cartridge: save_state::live_saves().0,
+            paks: save_state::rollback::controller_paks(),
         }
     }
+}
+
+fn motors() -> [bool; 4] {
+    std::array::from_fn(fn64_abi::rumble_active)
+}
+
+fn changed<'a>(now: &'a Option<Vec<u8>>, last: &Option<Vec<u8>>) -> Option<&'a [u8]> {
+    now.as_deref()
+        .filter(|bytes| Some(*bytes) != last.as_deref())
+}
+
+/// Why no further instruction can run on the current timeline.
+enum Stop {
+    Crashed(Box<fn64_abi::GuestCrashReport>),
+    Halted,
 }
 
 struct Entry {
@@ -95,6 +118,7 @@ struct Entry {
     authority: [Option<ContInput>; 4],
     used: Option<InputBundle>,
     field: u64,
+    time: u64,
     audio_cut: Cut,
     audio: Audio,
     effects: Effects,
@@ -108,6 +132,7 @@ impl Entry {
             authority: [None; 4],
             used: None,
             field: 0,
+            time: 0,
             audio_cut: Cut::default(),
             audio: Audio::new(),
             effects: Effects::default(),
@@ -141,6 +166,9 @@ pub struct Rollback {
     discarded_fields: u64,
     ack: [Option<Poll>; 4],
     boundary: Boundary,
+    horizon: u64,
+    motors: [bool; 4],
+    stop: Option<Stop>,
 }
 
 impl Rollback {
@@ -197,7 +225,32 @@ impl Rollback {
             discarded_fields: 0,
             ack: [None; 4],
             boundary: Boundary::Field,
+            horizon: HORIZON_FIELDS,
+            motors: motors(),
+            stop: None,
         })
+    }
+
+    /// Lower the speculation cap. Zero never predicts: a poll then waits for
+    /// every seat, which is delayed lockstep.
+    pub fn limit_fields(&mut self, fields: u64) -> Result<(), Error> {
+        if fields > HORIZON_FIELDS || self.unconfirmed().is_some() {
+            return Err(Error::Input);
+        }
+        self.horizon = fields;
+        Ok(())
+    }
+
+    /// The next poll the simulation will admit.
+    pub fn next(&self) -> Poll {
+        self.next
+    }
+
+    /// The oldest admitted poll that still rests on a prediction.
+    pub fn unconfirmed(&self) -> Option<Poll> {
+        self.used()
+            .find(|(_, e)| !e.complete(self.ports) || e.mismatch())
+            .map(|(poll, _)| poll)
     }
 
     fn index(&self, poll: Poll) -> Result<usize, Error> {
@@ -230,57 +283,129 @@ impl Rollback {
         self.ack[port.index()]
     }
 
-    pub fn submit(&mut self, poll: Poll, port: Port, pad: ContInput) -> Result<(), Error> {
+    /// Log one seat's authoritative pad. Returns whether it contradicts what
+    /// the guest was already given.
+    pub fn submit(&mut self, poll: Poll, port: Port, pad: ContInput) -> Result<bool, Error> {
         let i = self.index(poll)?;
         let slot = &self.ring[i];
         if !self.ports.contains(port) || slot.authority[port.index()].is_some_and(|v| v != pad) {
             return Err(Error::Input);
         }
-        if slot.used.is_some_and(|b| b.input(port) != Some(pad))
-            && self.field() - slot.field > HORIZON_FIELDS
-        {
+        let wrong = slot.used.is_some_and(|b| b.input(port) != Some(pad));
+        if wrong && self.field() - slot.field > self.horizon {
             return Err(Error::Horizon(poll));
         }
         self.ring[i].authority[port.index()] = Some(pad);
-        Ok(())
+        Ok(wrong)
     }
 
-    fn check_horizon(&self) -> Result<(), Error> {
-        if let Some((poll, entry)) = self
-            .used()
-            .find(|(_, e)| !e.complete(self.ports) || e.mismatch())
-        {
-            if self.field() - entry.field >= HORIZON_FIELDS {
-                return Err(Error::Horizon(poll));
+    /// Whether input still in transit can clear this [`Self::advance`] error.
+    pub fn awaits_input(&self, error: &Error) -> bool {
+        match error {
+            Error::Horizon(_) | Error::Missing(_) => true,
+            // A rewind abandons the lost audio with the prediction.
+            Error::AudioCapacity => self.unconfirmed().is_some(),
+            // Only a prediction needs the checkpoint that was refused.
+            Error::State(SaveStateError::Busy(_)) => {
+                let next = &self.ring[self.next.get() as usize % WINDOW_POLLS];
+                !next.complete(self.ports)
             }
+            _ => false,
         }
-        Ok(())
+    }
+
+    /// The guest time at which the oldest prediction must stop.
+    fn check_horizon(&self) -> Result<Option<(Poll, u64)>, Error> {
+        let Some(poll) = self.unconfirmed() else {
+            return Ok(None);
+        };
+        let entry = &self.ring[self.index(poll)?];
+        if self.field() - entry.field >= self.horizon {
+            return Err(Error::Horizon(poll));
+        }
+        Ok(Some((poll, entry.time + self.horizon * FIELD_CYCLES)))
     }
 
     /// Advance to one VI edge or the next SI wait, whichever comes first.
     /// Call again at a wait to supply that poll from the input log.
+    ///
+    /// [`Error::Horizon`], [`Error::Missing`], [`Error::AudioCapacity`] and
+    /// `Busy` refusals admit nothing, so the same call may be repeated once
+    /// more input has arrived.
     pub fn advance(&mut self) -> Result<Boundary, Error> {
+        self.reconcile()?;
+        if self.stop.is_some() {
+            return self.stopped();
+        }
+        self.check_audio()?;
         if fn64_abi::authoritative_controller_poll_ordinal() != Some(self.next) {
             return Err(Error::Boundary);
         }
-        self.reconcile()?;
         self.pump()
     }
 
+    fn stopped(&mut self) -> Result<Boundary, Error> {
+        if let Some(poll) = self.unconfirmed() {
+            self.boundary = Boundary::Faulted(poll);
+            return Ok(self.boundary);
+        }
+        Err(match self.stop.as_ref().expect("the guest stopped") {
+            Stop::Crashed(report) => Error::Guest(report.clone()),
+            Stop::Halted => Error::Halted,
+        })
+    }
+
+    /// Lost guest audio cannot be recovered, except by rewinding past it.
+    fn check_audio(&self) -> Result<(), Error> {
+        if self.pending.borrow().overflow || self.used().any(|(_, e)| e.audio.overflow) {
+            return Err(Error::AudioCapacity);
+        }
+        Ok(())
+    }
+
+    fn observe_motors(&mut self) {
+        let now = motors();
+        for port in Port::ALL {
+            let on = now[port.index()];
+            if on != self.motors[port.index()] {
+                let at = fn64_abi::sim_time();
+                self.pending
+                    .borrow_mut()
+                    .push_rumble(RumbleEvent { port, on, at });
+            }
+        }
+        self.motors = now;
+    }
+
+    /// One scheduler step, or one jump to the next device event when idle.
+    fn step(&mut self) -> Result<(), Stop> {
+        let crashed = |report| Stop::Crashed(Box::new(report));
+        if !fn64_abi::try_run_one_step().map_err(crashed)?
+            && fn64_abi::controller_input_wait().is_none()
+        {
+            let deadline = fn64_abi::next_device_deadline().ok_or(Stop::Halted)?;
+            fn64_abi::try_advance_virtual_time(deadline.max(fn64_abi::sim_time()))
+                .map_err(crashed)?;
+        }
+        Ok(())
+    }
+
     fn pump(&mut self) -> Result<Boundary, Error> {
-        self.check_horizon()?;
+        let limit = self.check_horizon()?;
         if fn64_abi::controller_input_wait().is_some() {
             return self.commit();
         }
         let start = field_ordinal();
         loop {
-            if !fn64_abi::try_run_one_step()? && fn64_abi::controller_input_wait().is_none() {
-                let deadline = fn64_abi::next_device_deadline().ok_or(Error::Boundary)?;
-                fn64_abi::try_advance_virtual_time(deadline.max(fn64_abi::sim_time()))?;
+            if let Some((poll, _)) = limit.filter(|(_, until)| fn64_abi::sim_time() >= *until) {
+                return Err(Error::Horizon(poll));
             }
-            if self.pending.borrow().overflow {
-                return Err(Error::AudioCapacity);
+            if let Err(stop) = self.step() {
+                self.stop = Some(stop);
+                return self.stopped();
             }
+            self.observe_motors();
+            self.check_audio()?;
             if let Some(wait) = fn64_abi::controller_input_wait() {
                 self.boundary = Boundary::Waiting(wait.ordinal);
                 break;
@@ -294,6 +419,7 @@ impl Rollback {
     }
 
     fn commit(&mut self) -> Result<Boundary, Error> {
+        self.check_audio()?;
         let poll = self.next;
         let i = self.index(poll)?;
         let next = poll.checked_next().ok_or(Error::Horizon(poll))?;
@@ -311,6 +437,7 @@ impl Rollback {
                 if pad.is_none() {
                     *pad = Some(
                         previous
+                            .filter(|_| self.horizon != 0)
                             .and_then(|b| b.input(port))
                             .ok_or(Error::Missing(poll))?,
                     );
@@ -326,37 +453,51 @@ impl Rollback {
                 .map(|port| (port, pads[port.index()].expect("resolved seat"))),
         )
         .map_err(|_| Error::Input)?;
-        entry.audio_cut = self.pending.borrow().cut();
+        let cut = self.pending.borrow().cut();
+        let time = fn64_abi::sim_time();
         self.machine.supply(bundle)?;
-        fn64_abi::try_resume_held_controller_time_target()?;
+        // The guest owns this poll from here on, so log it before anything
+        // that can fail: a later correction finds its rewind point here.
+        let resumed = fn64_abi::try_resume_held_controller_time_target();
+        self.observe_motors();
+        let entry = &mut self.ring[i];
+        entry.audio_cut = cut;
+        entry.field = field;
+        entry.time = time;
+        entry.used = Some(bundle);
+        entry.digest = None;
+        let mut pending = self.pending.borrow_mut();
+        std::mem::swap(&mut *pending, &mut entry.audio);
+        pending.truncate(Cut::default());
+        drop(pending);
+        self.next = next;
+        self.boundary = Boundary::Committed(poll);
+        if let Err(report) = resumed {
+            self.stop = Some(Stop::Crashed(Box::new(report)));
+            return self.stopped();
+        }
         if fn64_abi::authoritative_controller_poll_ordinal() != Some(next) {
             return Err(Error::Boundary);
         }
-        entry.digest = Some(fn64_abi::simulation_state_digest()?);
-        entry.field = field;
-        entry.used = Some(bundle);
+        let entry = &mut self.ring[i];
         entry.effects = Effects::current();
-        let mut pending = self.pending.borrow_mut();
-        if pending.overflow {
-            return Err(Error::AudioCapacity);
-        }
-        std::mem::swap(&mut *pending, &mut entry.audio);
-        pending.truncate(Cut::default());
-        self.next = next;
-        self.boundary = Boundary::Committed(poll);
+        entry.digest = Some(fn64_abi::simulation_state_digest()?);
         Ok(self.boundary)
     }
 
-    /// Rewind once at the earliest disagreement. Neither the seat log nor
-    /// transport state is rewound. Only the corrected suffix can be drained.
+    /// Rewind once at the earliest disagreement and replay to the field the
+    /// abandoned timeline had reached. The corrected guest may poll at other
+    /// instants, so which boundary it stops at there is its own business.
+    /// Neither the seat log nor transport state is rewound. Only the
+    /// corrected suffix can be drained.
     pub fn reconcile(&mut self) -> Result<(), Error> {
         let Some(poll) = self.used().find(|(_, e)| e.mismatch()).map(|(p, _)| p) else {
             return Ok(());
         };
-        let target = (self.field(), self.boundary);
+        let target = self.field();
         let i = self.index(poll)?;
-        let depth = target.0 - self.ring[i].field;
-        if depth > HORIZON_FIELDS {
+        let depth = target - self.ring[i].field;
+        if depth > self.horizon {
             return Err(Error::Horizon(poll));
         }
         let entry = &mut self.ring[i];
@@ -375,10 +516,14 @@ impl Rollback {
         self.discarded_fields += depth;
         self.next = poll;
         self.boundary = Boundary::Waiting(poll);
-        while (self.field(), self.boundary) != target {
-            self.pump()?;
-            if self.field() > target.0 {
-                return Err(Error::Boundary);
+        self.stop = None;
+        self.motors = motors();
+        while self.field() < target && self.stop.is_none() {
+            match self.pump() {
+                Ok(_) => (),
+                // Nothing was admitted. The next advance reports it again.
+                Err(Error::Horizon(_) | Error::State(SaveStateError::Busy(_))) => break,
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -388,9 +533,13 @@ impl Rollback {
         while self.first < self.next {
             let poll = self.first;
             let entry = &mut self.ring[poll.get() as usize % WINDOW_POLLS];
-            if !entry.complete(self.ports) || entry.mismatch() {
+            if !entry.complete(self.ports) || entry.mismatch() || entry.audio.overflow {
                 break;
             }
+            // A poll whose admission crashed the guest has no state to attest.
+            let Some(digest) = entry.digest.take() else {
+                break;
+            };
             self.first = poll
                 .checked_next()
                 .expect("committed ordinal has a successor");
@@ -400,20 +549,12 @@ impl Rollback {
             let current = &self.published;
             publish(Confirmed {
                 poll,
-                digest: entry.digest.take().expect("committed poll has a digest"),
+                digest,
                 audio: &entry.audio.events,
                 pcm: &entry.audio.samples,
-                rumble: std::array::from_fn(|p| {
-                    (current.rumble[p] != last.rumble[p]).then_some(current.rumble[p])
-                }),
-                cartridge: current
-                    .cartridge
-                    .as_deref()
-                    .filter(|bytes| Some(*bytes) != last.cartridge.as_deref()),
-                pak: current
-                    .pak
-                    .as_deref()
-                    .filter(|bytes| Some(*bytes) != last.pak.as_deref()),
+                rumble: &entry.audio.rumble,
+                cartridge: changed(&current.cartridge, &last.cartridge),
+                paks: std::array::from_fn(|p| changed(&current.paks[p], &last.paks[p])),
             });
             entry.audio.truncate(Cut::default());
         }

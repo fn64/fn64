@@ -4,6 +4,7 @@
 //! frames, boot saves, and bounded best-effort voice frames. Anything else
 //! fails to decode.
 
+use super::speculation::MAX_SPECULATIVE_FIELDS;
 use super::voice::{VoiceCodecId, VoiceFrame};
 use fn64_runtime::multiplayer::wire::WireDatagram;
 use fn64_runtime::{ContInput, ControllerPort, ControllerPortSet, SimulationStateDigest};
@@ -12,7 +13,9 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// Bump on any change to these messages. Members with another version are
-/// turned away with an explanation.
+/// turned away with an explanation. Rollback has its own version instead: its
+/// messages and field appear only once the host opts in, and a member that
+/// does not know them keeps playing delayed lockstep.
 pub const ROOM_PROTOCOL_VERSION: u16 = 5;
 pub const CHAT_CHAR_LIMIT: usize = 280;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
@@ -398,6 +401,10 @@ pub enum StartBlock {
     },
 }
 
+fn is_zero(fields: &u8) -> bool {
+    *fields == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ControlMessage {
@@ -443,9 +450,21 @@ pub enum ControlMessage {
     LinkReport {
         worst_ping_ms: u32,
     },
+    /// Host, once it has opted in to rollback: who supports this version?
+    RollbackProbe {
+        version: u16,
+    },
+    /// The answer, from members that do. All others stay silent.
+    RollbackSupport {
+        version: u16,
+        max_speculative_fields: u8,
+    },
     MatchPropose {
         binding: Hex<32>,
         plan: MatchPlan,
+        /// Guest fields a runner may predict. Absent means delayed lockstep.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_speculative_fields: u8,
     },
     /// The sender's runner has booted. `offer` is its handshake offer.
     MatchReady {
@@ -626,8 +645,12 @@ impl RoomMessage {
             }
             KIND_CONTROL => {
                 let message = serde_json::from_slice(body)?;
-                if matches!(&message, ControlMessage::MatchPropose { plan, .. } if !plan.is_well_formed())
-                {
+                if matches!(
+                    &message,
+                    ControlMessage::MatchPropose { plan, max_speculative_fields, .. }
+                        if !plan.is_well_formed()
+                            || *max_speculative_fields > MAX_SPECULATIVE_FIELDS
+                ) {
                     return Err(MessageError::Plan);
                 }
                 Ok(Self::Control(message))
@@ -765,8 +788,19 @@ mod tests {
                 text: ChatText::new("gg \u{1F3AE}").unwrap(),
             }),
             RoomMessage::Control(ControlMessage::MatchPropose {
+                plan: plan.clone(),
+                binding: Hex([0; 32]),
+                max_speculative_fields: 0,
+            }),
+            RoomMessage::Control(ControlMessage::MatchPropose {
                 plan,
                 binding: Hex([0; 32]),
+                max_speculative_fields: 2,
+            }),
+            RoomMessage::Control(ControlMessage::RollbackProbe { version: 1 }),
+            RoomMessage::Control(ControlMessage::RollbackSupport {
+                version: 1,
+                max_speculative_fields: 2,
             }),
             RoomMessage::Control(ControlMessage::SeatDrop {
                 id: id(),
@@ -809,6 +843,43 @@ mod tests {
                 assert!(RoomMessage::decode(&bytes[..len]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn a_lockstep_proposal_is_the_one_older_members_read() {
+        let plan = MatchPlan {
+            id: id(),
+            rom_sha256: Hex([1; 32]),
+            players: vec![MatchPlayer {
+                id: MemberId(0),
+                seat: Seat::from_number(1),
+            }],
+            delay: 2,
+            saves: vec![],
+            cold_aot: None,
+        };
+        let propose = |max_speculative_fields| {
+            RoomMessage::Control(ControlMessage::MatchPropose {
+                plan: plan.clone(),
+                binding: Hex([2; 32]),
+                max_speculative_fields,
+            })
+            .encode()
+        };
+        // Protocol 5 before rollback wrote exactly these bytes.
+        let (rom, binding) = ("01".repeat(32), "02".repeat(32));
+        let plan_json = format!(
+            r#"{{"id":"{}","rom_sha256":"{rom}","players":[{{"id":0,"seat":1}}],"delay":2,"saves":[]}}"#,
+            "03".repeat(16)
+        );
+        let json =
+            format!(r#"{{"type":"match-propose","binding":"{binding}","plan":{plan_json}}}"#);
+        assert_eq!(&propose(0)[MAGIC.len() + 1..], json.as_bytes());
+        assert!(RoomMessage::decode(&propose(2)).is_ok());
+        assert!(matches!(
+            RoomMessage::decode(&propose(3)),
+            Err(MessageError::Plan)
+        ));
     }
 
     #[test]

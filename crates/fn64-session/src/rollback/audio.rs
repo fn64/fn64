@@ -1,7 +1,7 @@
 use fn64_audio::{
     AudioBackend, AudioConfig, AudioError, GuestPcm16, GuestSampleRateHz, HostFrameCount,
 };
-use fn64_runtime::{device::AiSamplePeriod, AiDmaId, AiDmaStart};
+use fn64_runtime::{device::AiSamplePeriod, AiDmaId, AiDmaStart, ControllerPort};
 use std::{cell::RefCell, rc::Rc};
 
 /// Guest AI only. Device playback and host idle padding belong after confirmation.
@@ -14,14 +14,26 @@ pub enum AudioEvent {
     Retime(AiDmaId),
 }
 
+/// A Rumble Pak motor changing state at device time `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RumbleEvent {
+    pub port: ControllerPort,
+    pub on: bool,
+    pub at: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cut {
     events: usize,
+    rumble: usize,
     samples: usize,
 }
 
+/// Guest output staged until its poll is confirmed. All of it is cut at the
+/// same point, so a rewind abandons motor changes together with their audio.
 pub(super) struct Audio {
     pub events: Vec<AudioEvent>,
+    pub rumble: Vec<RumbleEvent>,
     pub samples: Vec<i16>,
     pub overflow: bool,
 }
@@ -30,6 +42,7 @@ impl Audio {
     pub fn new() -> Self {
         Self {
             events: Vec::with_capacity(1024),
+            rumble: Vec::with_capacity(1024),
             samples: Vec::with_capacity(128 * 1024),
             overflow: false,
         }
@@ -38,12 +51,14 @@ impl Audio {
     pub fn cut(&self) -> Cut {
         Cut {
             events: self.events.len(),
+            rumble: self.rumble.len(),
             samples: self.samples.len(),
         }
     }
 
     pub fn truncate(&mut self, cut: Cut) {
         self.events.truncate(cut.events);
+        self.rumble.truncate(cut.rumble);
         self.samples.truncate(cut.samples);
         self.overflow = false;
     }
@@ -53,6 +68,14 @@ impl Audio {
             self.overflow = true;
         } else {
             self.events.push(event);
+        }
+    }
+
+    pub fn push_rumble(&mut self, event: RumbleEvent) {
+        if self.rumble.len() == self.rumble.capacity() {
+            self.overflow = true;
+        } else {
+            self.rumble.push(event);
         }
     }
 }
