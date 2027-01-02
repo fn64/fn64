@@ -387,6 +387,56 @@ fn child() {
             shell.follow_loaded_timeline();
             prime_from(&mut shell.geometry_playback, 10);
         }
+        "save then leave" | "manual then leave" | "save then shutdown" | "save then disconnect" => {
+            knobs.render.backend = RenderBackendKind::Wgpu;
+            knobs.profile_paths().create_saves_dir().unwrap();
+            let (queued, commands) = channel();
+            let session = EmuSession::spawn(Arc::new(|_| {}), move |endpoint| {
+                let (mut shell, mut abi) = boot(&knobs);
+                shell.pump_one_frame();
+                assert!(fn64_abi::run_one_step());
+                assert!(matches!(
+                    fn64_abi::save_state::clean_frame_blocker(),
+                    Some(fn64_session::save_states::SaveBlocker::Busy(_))
+                ));
+                // Force both commands into the same drain. Only teardown can
+                // drive another field, even if the sender disconnects late.
+                shell.started = false;
+                commands.recv().unwrap();
+                run_paced(&mut *shell, &endpoint);
+                let path = shell.exit_path;
+                super::prepare_clean_exit(&mut shell, path, &mut abi);
+                ExitReport {
+                    exit_code: shell.exit_code,
+                    observed_plan_updated: false,
+                    guest_crash: shell.guest_crash.take(),
+                    perf_summary: Default::default(),
+                }
+            })
+            .unwrap();
+            let save = if scene == "manual then leave" {
+                EmuCommand::SaveState {
+                    slot: fn64_ui::couch::StateSlot::One,
+                    thumbnail: None,
+                }
+            } else {
+                EmuCommand::SaveAuto { thumbnail: None }
+            };
+            assert!(session.send(save).is_ok());
+            match scene.as_str() {
+                "save then leave" | "manual then leave" => ask_to_leave(&session, Read::default()),
+                "save then shutdown" => assert!(session
+                    .send(EmuCommand::Shutdown {
+                        path: "test-shutdown",
+                        exit_code: None,
+                    })
+                    .is_ok()),
+                _ => {}
+            }
+            queued.send(()).unwrap();
+            let report = session.join().unwrap();
+            assert!(report.guest_crash.is_none());
+        }
         "pak" => leave_during_a_pak_write(knobs),
         "leave" => leave(knobs, Disk::Works),
         "leave, no disk" => leave(knobs, Disk::Fake(SaveType::FlashRam)),
@@ -1089,6 +1139,29 @@ fn a_game_picked_in_the_app_does_not_make_a_new_saves_folder() {
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("LEFT AFTER 2\n"), "{output:?}");
     assert!(!game.save_file(&dir).parent().unwrap().exists());
+}
+
+#[test]
+fn exit_capture_drains_before_leave_shutdown_and_disconnect() {
+    let sha = format!("{:x}", sha2::Sha256::digest(GAME.rom()));
+    for (scene, name) in [
+        ("save then leave", "auto.fn64save"),
+        ("manual then leave", "slot-1.fn64save"),
+        ("save then shutdown", "auto.fn64save"),
+        ("save then disconnect", "auto.fn64save"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = GAME.play_in(&dir, scene);
+        assert!(output.status.success(), "{scene}: {output:?}");
+        let file = knobs(dir.path())
+            .profile_paths()
+            .states_dir()
+            .join(&sha)
+            .join(name);
+        let archive = crate::container::inspect_path_readonly(&file, Some(&sha))
+            .unwrap_or_else(|error| panic!("{scene}: {error}: {output:?}"));
+        assert_eq!(archive.status, crate::container::ArchiveStatus::ReadyState);
+    }
 }
 
 #[test]

@@ -24,20 +24,6 @@ mod discover;
 mod elf_boot;
 pub mod headless;
 mod observed;
-// Share the format sources with the leaf crate. The locked app graph has
-// flate2 here and serde_json in the desktop host, so the host supplies the
-// container codec to StateSlots while the session owns the machine mapping.
-#[doc(hidden)]
-pub use flate2 as compression;
-#[path = "../../fn64-save-format/src/codec.rs"]
-pub mod codec;
-#[path = "../../fn64-save-format/src/migrate.rs"]
-pub mod migrate;
-#[path = "../../fn64-save-format/src/timing.rs"]
-pub mod timing;
-#[path = "../../fn64-save-format/src/v26.rs"]
-pub mod v26;
-pub const MACHINE_FORMAT: u32 = v26::FORMAT_VERSION;
 pub mod save_convert;
 pub mod save_states;
 mod start;
@@ -50,6 +36,7 @@ pub use discover::{
 };
 pub use elf_boot::ElfBootError;
 pub use fn64_rom_intake::PatchProvenance;
+pub use fn64_save_format::{codec, migrate, timing, v26, MACHINE_FORMAT};
 pub use observed::{
     disable_observed_code_recording, enable_observed_code_recording,
     flush_observed_code_to_store, ObservedFlushReport,

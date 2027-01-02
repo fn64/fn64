@@ -15,9 +15,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use super::compression::read::DeflateDecoder;
-use super::compression::write::DeflateEncoder;
-use super::compression::{Compression, Crc};
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{

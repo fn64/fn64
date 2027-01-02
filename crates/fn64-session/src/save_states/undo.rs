@@ -58,6 +58,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+type SafetyCapture = fn() -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError>;
+
 /// Newest usable safety snapshots always kept in the undo stack. Older ones are
 /// dropped only when another entry holds the same in-game saves.
 pub const UNDO_RING_CAPACITY: usize = 8;
@@ -645,9 +647,7 @@ impl UndoRing {
         }
     }
 
-    fn safety_capture(
-        &self,
-    ) -> fn() -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError> {
+    fn safety_capture(&self) -> SafetyCapture {
         if self.archive.is_some() {
             fn64_abi::save_state::capture_detached
         } else {

@@ -906,6 +906,8 @@ fn read_session(detached: bool) -> Result<SessionState, SaveStateError> {
         save_lle_poll().map_err(|()| SaveStateError::Busy("the RSP holds an RDP submission"))?;
     // SAFETY: no guest runs until this returns; see `live_rdram`.
     let live = unsafe { live_rdram() };
+    // Detached readback relies on clean_frame_blocker rejecting unresolved GPU
+    // targets. Resolving them only into the copy would leave live RDRAM stale.
     let mut copy = detached.then(|| live.to_vec());
     let renderer = task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| {
         let Some(backend) = backend else { return Ok(None) };

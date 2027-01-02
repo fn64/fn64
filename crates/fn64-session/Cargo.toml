@@ -15,6 +15,7 @@ fn64-render = { path = "../fn64-render" }
 fn64-render-wgpu = { path = "../fn64-render-wgpu" }
 fn64-rom-intake = { path = "../fn64-rom-intake" }
 fn64-runtime = { path = "../fn64-runtime" }
+fn64-save-format = { path = "../fn64-save-format" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 thiserror.workspace = true

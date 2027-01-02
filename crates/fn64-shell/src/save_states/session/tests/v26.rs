@@ -135,7 +135,6 @@ fn queued_slot_capture_waits_for_the_next_clean_field() {
         rig.save_in_game((*b"deferred", 11));
         start_video();
         let mut states = rig.open();
-        let mut perf = crate::perf::Recorder::new(crate::netplay::ExecutionLane::Dynamic, None);
         let slot = session_slot(StateSlot::One);
         let time = fn64_abi::sim_time();
         states.save(StateSlot::One, None);
@@ -144,7 +143,7 @@ fn queued_slot_capture_waits_for_the_next_clean_field() {
         assert_eq!(time, fn64_abi::sim_time());
         field();
         let at_cut = fn64_abi::sim_time();
-        assert!(!states.poll_capture(&mut perf));
+        assert!(!states.poll_capture());
         states.finish();
         assert!(states.pending_capture.is_none());
         assert_eq!(at_cut, fn64_abi::sim_time());
@@ -187,5 +186,92 @@ fn legacy_slot_offers_recovery_without_starting_a_console_load() {
             crate::container::ArchiveStatus::ReadyMediaOnly
         );
         assert_eq!(report.recovered_media.len(), 3);
+    });
+}
+
+fn with_exit_capture(test: impl FnOnce(&mut SaveStates) + Send + 'static) {
+    on_shell_session_thread(move || {
+        let mut rig = Rig::new(0x42);
+        rig.slots = rig.slots.with_archive(&Desktop);
+        rig.save_in_game((*b"deferred", 11));
+        start_video();
+        field();
+        play(1);
+        assert!(matches!(
+            fn64_abi::save_state::clean_frame_blocker(),
+            Some(SaveBlocker::Busy(_))
+        ));
+        test(&mut rig.open());
+    });
+}
+
+#[test]
+fn exit_capture_writes_deferred_auto_save() {
+    with_exit_capture(|states| {
+        let path = states.auto_save_path().unwrap();
+        assert!(states.save_auto(None, false));
+        assert!(states.pending_capture.is_some() && !path.exists());
+        states
+            .finish_on_exit(|| {
+                field();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(path.ends_with("auto.fn64save") && path.is_file());
+        assert!(states.pending_capture.is_none() && states.auto_writer.is_none());
+        let (_, raw) = states.auto_save.as_ref().unwrap().read_with_meta().unwrap();
+        assert_eq!(save_in(&raw), (*b"deferred", 11));
+        assert!(raw == fn64_abi::save_state::capture_detached().unwrap().0);
+    });
+}
+
+#[test]
+fn exit_capture_writes_deferred_manual_save() {
+    with_exit_capture(|states| {
+        let slot = session_slot(StateSlot::One);
+        let path = states.slots.path(slot);
+        states.save(StateSlot::One, None);
+        assert!(states.pending_capture.is_some() && !path.exists());
+        states
+            .finish_on_exit(|| {
+                field();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(path.ends_with("slot-1.fn64save") && path.is_file());
+        assert!(states.pending_capture.is_none() && states.writer.is_none());
+        let raw = states.slots.read(slot).unwrap();
+        assert_eq!(save_in(&raw), (*b"deferred", 11));
+        assert!(raw == fn64_abi::save_state::capture_detached().unwrap().0);
+    });
+}
+
+#[test]
+fn exit_capture_reports_timeout_without_replacing_auto_save() {
+    with_exit_capture(|states| {
+        let path = states.auto_save_path().unwrap();
+        let previous = include_bytes!("synthetic_v26.fn64save");
+        write_atomically(&path, previous).unwrap();
+        let before = fn64_abi::save_moment_census::field_ordinal();
+        assert!(states.save_auto(None, false));
+        assert!(states.pending_capture.is_some());
+        // Exit must inherit the request's deadline, even with one field left.
+        for _ in 0..299 {
+            field();
+            play(1);
+            assert!(!states.poll_capture());
+        }
+        states
+            .finish_on_exit(|| {
+                field();
+                play(1);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        let notice = states.board().take_notice().expect("exit timeout");
+        assert!(notice.failed && notice.text.contains("No clean frame within 300 VI fields"));
+        assert_eq!(fn64_abi::save_moment_census::field_ordinal() - before, 300);
+        assert!(states.pending_capture.is_none() && states.auto_writer.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), previous.as_slice());
     });
 }

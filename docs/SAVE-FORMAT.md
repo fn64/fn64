@@ -9,13 +9,15 @@ This document specifies the standalone, versioned save-state and in-game media f
 - It depends on **no** other `fn64-*` crate (`cargo tree -p fn64-save-format` contains zero workspace crates).
 - It contains **zero** live runtime structs. Every type that reaches disk lives inside `crates/fn64-save-format` with an explicit versioned wire layout.
 - It uses only existing workspace dependencies (`crc32fast`, `flate2`, `serde`, `serde_json`, `sha2`, `thiserror`) with zero `unsafe` code.
-- The locked desktop build shares the leaf's Rust sources by path. The session compiles the wire types, migration and timing rules. The shell compiles the manifest, container and isolated legacy reader against those same types and supplies the `StateArchive` implementation to the session. No runtime owner enters the format crate.
+- `fn64-session` depends on the leaf crate and re-exports its machine types, migration and timing rules. With `runtime-rom`, `fn64-shell` depends on the same crate for the manifest, container and legacy reader, and supplies the `StateArchive` implementation to the session.
 
 ## Desktop capture and restore
 
-The manual slots, offline auto-save and undo/redo entries use `.fn64save`. The private, build-specific boot cache and diagnostic checkpoints have a separate decoder. A file with a newer container or machine version is refused before replacement. Opening it never changes its bytes.
+The manual slots, offline auto-save and undo/redo entries use `.fn64save`. The private, build-specific boot cache and diagnostic checkpoints have a separate decoder. A file with a newer container or machine version is refused before replacement. Opening it never changes its bytes. Manual and auto-save writers also preserve unreadable archives because they may contain recoverable media or an unrecognized version. Move a damaged archive out of its slot before reusing that slot.
 
 The emulation thread polls `CaptureWait` at the ordinary frame pump's parks. The first clean park through field 300 is eligible, with a 10-second wall-time limit. A timed-out request returns `CaptureTimeout` without advancing, settling or reinstalling any guest owner. Gameplay may continue normally while the request waits. In particular, initial formatting of a blank save chip may delay the first capture.
+
+When a save and a request to leave arrive together, the emulation thread continues its field pump until that same capture succeeds or expires. It then drains the writer before the final cartridge and Controller Pak flush. Shutdown and window disconnection use the same capture deadline. A failed capture posts a notice, records the error in the runtime log and leaves the previous file intact.
 
 The ABI reuses the save-moment census predicates in `crates/fn64-abi/src/save_moment_census.rs`. The last VI must have completed presentation on this timeline, with no subsequent guest dispatch. Clocks and the CPU must be settled, SP halted, DP publications retired, PI and SI idle, chip writes complete, and the renderer free of outstanding work and unresolved targets. Only consistent AI and VI events may remain. An installed extension needs its checkpoint at that same park. The exclusions and field mapping are recorded in `crates/fn64-save-format/disposition.toml`.
 

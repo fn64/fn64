@@ -10,8 +10,6 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use flate2 as compression;
-
 pub mod codec;
 pub mod container;
 pub mod legacy;

@@ -88,8 +88,7 @@ fn read_card(archive: ArchiveInspection) -> Result<SlotMeta> {
     let extension_checkpoint = archive
         .extension_bin
         .map(|bytes| {
-            ExtensionCheckpoint::decode(bytes.as_slice().try_into().map_err(|_| Damaged)?)
-                .map_err(|_| StateFileError::ExtensionMismatch)
+            ExtensionCheckpoint::decode(&bytes).map_err(|_| StateFileError::ExtensionMismatch)
         })
         .transpose()?;
     let mod_profile = policy
@@ -313,7 +312,9 @@ mod tests {
 
     #[test]
     fn historical_development_files_refuse_console_load_and_recover_exact_media() {
-        let cases: [(&str, u8, usize, &[(u8, u8, usize)]); 5] = [
+        type PakPattern = (u8, u8, usize);
+        type LegacyCase<'a> = (&'a str, u8, usize, &'a [PakPattern]);
+        let cases: [LegacyCase<'_>; 5] = [
             ("v1_fn64stat", 0xa1, 2048, &[(1, 0xb1, 1), (2, 0xb2, 2)]),
             ("v1_fn64sta2", 0xa2, 32768, &[(1, 0xb1, 1), (3, 0xb3, 1)]),
             ("v2_fn64sta2", 0xa3, 131072, &[(2, 0xb2, 2), (4, 0xb4, 1)]),

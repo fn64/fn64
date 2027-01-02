@@ -703,7 +703,8 @@ mod session {
 
     impl Drop for SaveStates {
         fn drop(&mut self) {
-            let _ = self.finish_auto_within(AUTO_SAVE_EXIT_TIMEOUT);
+            self.interrupt_capture();
+            self.finish();
         }
     }
 
@@ -1198,12 +1199,22 @@ mod session {
         fn capture_failed(&self, error: SaveStateError) {
             self.board.set_pending_slot(None);
             self.board.finish_transition();
-            self.board.post(player_slot_error(&error), true);
+            let message = player_slot_error(&error);
+            // On exit the window may no longer be there to display the notice.
+            crate::runtime_log::error("save-state", &message);
+            self.board.post(message, true);
         }
 
-        /// Run after the ordinary pump returns, while its final VI park still
-        /// belongs to this timeline. A waiting request never drives the guest.
-        pub fn poll_capture(&mut self, perf: &mut crate::perf::Recorder) -> bool {
+        fn interrupt_capture(&mut self) {
+            if self.pending_capture.take().is_some() {
+                self.capture_failed(SaveStateError::Unsupported(
+                    "the session stopped before a clean frame could be saved",
+                ));
+            }
+        }
+
+        /// Run at a pump park. A successful restore starts a new timeline.
+        pub fn poll_capture(&mut self) -> bool {
             let Some(pending) = self.pending_capture.take() else {
                 return false;
             };
@@ -1212,16 +1223,11 @@ mod session {
                 Err(error) => self.capture_failed(error),
                 Ok(true) => match pending.request {
                     Request::Save(slot) => self.save(slot, pending.thumbnail),
-                    Request::Load(what) => return self.restore(what, pending.thumbnail, perf),
+                    Request::Load(what) => return self.apply_restore(what, pending.thumbnail),
                     Request::AutoSave => {
                         self.save_auto(pending.thumbnail, false);
                     }
-                    Request::AutoLoad => {
-                        if self.load_auto(pending.thumbnail, false) {
-                            perf.loaded();
-                            return true;
-                        }
-                    }
+                    Request::AutoLoad => return self.load_auto(pending.thumbnail, false),
                 },
             }
             false
@@ -1320,15 +1326,19 @@ mod session {
             if needs_capture && self.defer(Request::Load(request), &thumbnail) {
                 return false;
             }
-            let restored = match request {
-                Restore::Slot(slot) => self.load(slot, thumbnail),
-                Restore::Undo => self.undo_load(thumbnail),
-                Restore::Redo => self.redo_load(thumbnail),
-            };
+            let restored = self.apply_restore(request, thumbnail);
             if restored {
                 perf.loaded();
             }
             restored
+        }
+
+        fn apply_restore(&mut self, request: Restore, thumbnail: Option<Thumbnail>) -> bool {
+            match request {
+                Restore::Slot(slot) => self.load(slot, thumbnail),
+                Restore::Undo => self.undo_load(thumbnail),
+                Restore::Redo => self.redo_load(thumbnail),
+            }
         }
 
         /// Replace the session with `slot` after safety-capturing the current
@@ -1507,9 +1517,27 @@ mod session {
             auto_done || manual_done
         }
 
-        /// Wait for background writes, so no slot is read or replaced, and the
-        /// process does not exit, before they are on disk.
-        pub fn finish(&mut self) {
+        /// Save and Leave can arrive in the same command drain, before another
+        /// pump. Keep the original CaptureWait and check it before each advance.
+        pub fn finish_on_exit<E>(
+            &mut self,
+            mut pump: impl FnMut() -> Result<(), E>,
+        ) -> Result<bool, E> {
+            let mut restored = self.poll_capture();
+            while self.pending_capture.is_some() {
+                if let Err(error) = pump() {
+                    self.interrupt_capture();
+                    self.finish();
+                    return Err(error);
+                }
+                restored = self.poll_capture();
+            }
+            self.finish();
+            Ok(restored)
+        }
+
+        /// Join writers between requests without advancing a pending capture.
+        fn finish(&mut self) {
             self.finish_manual();
             let _ = self.finish_auto_within(AUTO_SAVE_EXIT_TIMEOUT);
         }
@@ -2954,25 +2982,37 @@ mod session {
         }
 
         #[test]
-        fn future_auto_save_is_refused_before_replacement() {
+        fn future_and_damaged_archives_are_preserved_in_manual_and_auto_slots() {
+            use fn64_ui::couch::UnloadableReason;
             use sha2::Digest;
             let root = tempfile::tempdir().unwrap();
             let future =
                 include_bytes!("../../fn64-save-format/fixtures/v99_future_machine.fn64save");
             let rom = sha2::Sha256::digest(b"fn64-synthetic-test-cartridge-v1").into();
-            let slot = AutoSaveSlot::try_new(root.path().into(), rom, Default::default()).unwrap();
-            std::fs::write(slot.path(), future).unwrap();
-            assert!(matches!(
-                slot.read_with_meta(),
-                Err(StateFileError::NewerVersion { .. })
-            ));
-            assert!(matches!(
-                slot.write_with_meta(&SlotMeta::default(), &[]),
-                Err(StateFileError::NewerVersion { .. })
-            ));
-            let after = std::fs::read(slot.path()).unwrap();
-            assert_eq!(sha2::Sha256::digest(&after), sha2::Sha256::digest(future));
-            assert_eq!(after, future.as_slice());
+            let slots = StateSlots::new(root.path(), rom).with_archive(&Desktop);
+            let slot = session_slot(StateSlot::One);
+            let auto = AutoSaveSlot::from_slots(&slots, false).unwrap();
+            let valid = include_bytes!("../../fn64-save-format/fixtures/v26_state_basic.fn64save");
+            let (meta, owners) = Desktop.decode(rom, valid).unwrap();
+            std::fs::create_dir_all(slots.path(slot).parent().unwrap()).unwrap();
+            for (bytes, reason) in [
+                (future.as_slice(), UnloadableReason::NewerVersion),
+                (b"damaged".as_slice(), UnloadableReason::Damaged),
+            ] {
+                for path in [slots.path(slot), auto.path()] {
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                for error in [
+                    slots.read_with_meta(slot).unwrap_err(),
+                    slots.write_with_meta(slot, &meta, &owners).unwrap_err(),
+                    auto.read_with_meta().unwrap_err(),
+                    auto.write_with_meta(&meta, &owners).unwrap_err(),
+                ] {
+                    assert_eq!(classify_state_file_error(&error), reason);
+                }
+                assert_eq!(std::fs::read(slots.path(slot)).unwrap(), bytes);
+                assert_eq!(std::fs::read(auto.path()).unwrap(), bytes);
+            }
         }
 
         #[test]

@@ -275,16 +275,7 @@ mod save_preview;
 mod save_states;
 
 #[cfg(fn64_runtime_rom)]
-use fn64_session::{compression, migrate, v26, MACHINE_FORMAT};
-#[cfg(fn64_runtime_rom)]
-#[path = "../../fn64-save-format/src/container.rs"]
-pub mod container;
-#[cfg(fn64_runtime_rom)]
-#[path = "../../fn64-save-format/src/legacy.rs"]
-pub mod legacy;
-#[cfg(fn64_runtime_rom)]
-#[path = "../../fn64-save-format/src/manifest.rs"]
-pub mod manifest;
+use fn64_save_format::{container, legacy, manifest};
 #[allow(dead_code)]
 mod screenshot;
 /// What this build is running on: the recompiler lane, the renderer, and
@@ -6419,6 +6410,37 @@ mod game {
             })
         }
 
+        #[cfg(not(fn64_game_linked))]
+        fn finish_save_states(&mut self) -> Flow {
+            let Some(mut states) = self.save_states.take() else {
+                return Flow::Continue;
+            };
+            let result = states.finish_on_exit(|| {
+                if let Some(report) = fn64_abi::session_crash() {
+                    return Err(PumpError::GuestCrash(report));
+                }
+                // The window may already be gone. Use the ordinary guest pump
+                // without waiting for a presentation or a wall-clock deadline.
+                if fn64_abi::vi_field_interval().is_some() || self.in_flight_field.is_some() {
+                    self.pump_field()?;
+                } else {
+                    self.boot_step()?;
+                }
+                Ok(())
+            });
+            self.save_states = Some(states);
+            match result {
+                Ok(true) => {
+                    self.perf.loaded();
+                    self.follow_loaded_timeline();
+                    self.invalidate_present_cache();
+                }
+                Ok(false) => {}
+                Err(error) => return self.exit_pump_error(error),
+            }
+            Flow::Continue
+        }
+
         /// Whether the game may end because the player leaves it. Every save is
         /// on disk by then, or the player has read which one is not.
         ///
@@ -6539,7 +6561,8 @@ mod game {
             let flow = self.emu_pump(endpoint);
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                if states.poll_capture(&mut self.perf) {
+                if states.poll_capture() {
+                    self.perf.loaded();
                     self.follow_loaded_timeline();
                     self.invalidate_present_cache();
                 }
@@ -6654,6 +6677,11 @@ mod game {
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
                 EmuCommand::Leave { path, read } => {
+                    // No guest work may follow may_leave's final cartridge/Pak flush.
+                    #[cfg(not(fn64_game_linked))]
+                    if self.finish_save_states() == Flow::Exit {
+                        return Flow::Exit;
+                    }
                     if self.may_leave(&read) {
                         self.exit_path = path;
                         return Flow::Exit;
@@ -7009,10 +7037,6 @@ mod game {
         println!("{}", crate::intake::hotkey_hint(&ready.screenshot_dir));
         endpoint.announce_ready(ready);
         run_play_script_paced(&mut *shell, &endpoint);
-        #[cfg(not(fn64_game_linked))]
-        if let Some(states) = &mut shell.save_states {
-            states.finish();
-        }
         shell.drain_final_reports(&endpoint);
         let path = shell.exit_path;
         prepare_clean_exit(&mut shell, path, &mut abi);
@@ -7547,6 +7571,9 @@ mod game {
         if shell.process_exit_prepared {
             return;
         }
+        // Shutdown, disconnection and pump exits can bypass Leave.
+        #[cfg(not(fn64_game_linked))]
+        shell.finish_save_states();
         use std::io::Write as _;
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if shell.recording.is_some() {
