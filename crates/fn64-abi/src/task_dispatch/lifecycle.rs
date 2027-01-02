@@ -216,7 +216,7 @@ enum ThreadedRenderWorkerCommand {
 }
 
 pub(crate) struct ThreadedRenderBackend {
-    pub(super) prefix_after_steps: u64,
+    pub(super) previous_rsp_steps: u64,
     ready: Option<SendRenderBackend>,
     worker: Option<std::thread::JoinHandle<()>>,
     command_tx: std::sync::mpsc::SyncSender<ThreadedRenderWorkerCommand>,
@@ -341,7 +341,7 @@ impl ThreadedRenderBackend {
             completion_rx,
             completion_ready,
             in_flight: false,
-            prefix_after_steps: 0,
+            previous_rsp_steps: 0,
             deferred_non_rdp_writes: Vec::new(),
             deferred_write_disposition,
             concurrent_vi_presenter,

@@ -2,6 +2,9 @@ use super::*;
 use crate::task_dispatch::rdp_cost_shadow::{self, Source};
 use crate::task_dispatch::rdp_work::TaskWork;
 
+/// A polling loop that nothing wakes looks again after this many steps.
+const POLL_RETRY_STEPS: u64 = 1 << 16;
+
 thread_local! {
     /// Per-thread bounded cache of pre-decoded 4 KiB RSP IMEM images, eliminating
     /// per-chunk `Vec<u32>` allocations and redundant `predecode_imem` passes
@@ -236,8 +239,6 @@ unsafe fn run_segment(
     /// 0.1 ms; see "RSP progress against PI transfers" in
     /// docs/HARDWARE-AMBIGUITY.md for the measured margin.
     const PACED_SLICE_STEPS: u64 = 1 << 12;
-    /// A polling loop that nothing wakes looks again after this many steps.
-    const POLL_RETRY_STEPS: u64 = 1 << 16;
 
     // The HLE renderer records its own preflight boundary. Graphics LLE then
     // bypasses that boundary and forwards raw DPC work directly, so record the

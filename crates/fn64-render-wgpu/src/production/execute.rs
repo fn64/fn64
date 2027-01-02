@@ -1429,6 +1429,7 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     dpc_readback_mode: crate::DpcReadbackMode,
     task_gpu_coherence: Option<&mut TaskBatchGpuCoherence>,
     earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
+    prefix_inputs: Option<&mut state::prefix::Inputs>,
 ) -> Result<StagedRawDpcMember, StagedRawDpcFailure> {
     let observe_task_envelope = task_cpu_phase_census.is_some();
     let mut plan_visitor = PlanCollector::seeded(carry_in);
@@ -1467,6 +1468,9 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     );
     let _ = plan_visitor; // plan contents were moved into `view.plan` by `plan_visited`
 
+    if let Some(inputs) = prefix_inputs {
+        inputs.take_from(&mut view);
+    }
     let outcome = view
         .outcome
         .expect("execution_view always calls submitted_packet exactly once");
@@ -1522,6 +1526,7 @@ pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
         crate::DpcReadbackMode::MaterializeHostDigest,
         None,
         Some(earlier_task_writes),
+        None,
     ) {
         Ok(staged)
             if matches!(
@@ -1738,6 +1743,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         dpc_readback_mode,
         task_gpu_coherence,
         earlier_task_writes,
+        None,
     )
     .map_err(|failure| failure.error)?;
     let exact_physical_coverage = staged.compute_replacement_receipt.is_none();

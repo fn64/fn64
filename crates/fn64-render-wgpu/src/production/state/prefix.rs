@@ -7,7 +7,48 @@ use std::sync::mpsc;
 
 #[cfg(test)]
 thread_local! {
+    static RESUMED_SUFFIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Retry only at task boundaries. The decision comes from the ordered
+// batch's validation result, never from how quickly the worker ran.
+#[derive(Default)]
+pub(super) struct Policy {
+    skip: u8,
+    misses: u8,
+}
+
+impl Policy {
+    pub(super) fn start_batch(
+        &mut self,
+        pending: Option<Pending>,
+        first: &RawDpcPlanRequest,
+    ) -> Option<Pending> {
+        let Some(pending) = pending else {
+            self.skip = self.skip.saturating_sub(1);
+            return None;
+        };
+        if !pending.matches(first) {
+            self.record(false);
+            return None;
+        }
+        // Even a hit pays for a private memory image and a second plan.
+        // Amortize the fixed cost over two following batches and charge
+        // one more per 4 KiB of commands decoded twice.
+        let pages = pending.words.len().div_ceil(1024);
+        self.skip = 2 + pages.min(4) as u8;
+        Some(pending)
+    }
+
+    pub(super) fn record(&mut self, reused: bool) {
+        if reused {
+            self.misses = 0;
+        } else {
+            self.misses = (self.misses + 1).min(5);
+            self.skip = 4 << self.misses;
+        }
+    }
 }
 
 pub(super) struct Pending {
@@ -18,7 +59,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn matches(&self, first: &RawDpcPlanRequest) -> bool {
+    fn matches(&self, first: &RawDpcPlanRequest) -> bool {
         let stream = first.capture().submission();
         stream.source() == fn64_render::RawDpcSource::Rdram
             && stream.segments()[0].start() == self.start
@@ -63,7 +104,8 @@ pub(super) fn prepare(
     storage: &[u8],
     on_raster_start: Option<Box<dyn FnOnce() + Send>>,
 ) -> Option<Box<dyn FnOnce() + Send>> {
-    if !backend.probes.task_cpu_color_batch_enabled
+    if backend.prefix_policy.skip != 0
+        || !backend.probes.task_cpu_color_batch_enabled
         || backend.probes.task_compute_raster_enabled
         || backend.probes.compute_raster_replace_enabled
         || backend.probes.compute_raster_probe_enabled
@@ -195,7 +237,6 @@ impl Scratch {
             )
             .ok()?;
         let mut inputs = Inputs::default();
-        coordinator.execution_view(&bound, &mut PlanCollector::seeded(carry), &mut inputs);
         let observe = on_raster_start.is_some();
         if let Some(started) = on_raster_start {
             started();
@@ -220,6 +261,7 @@ impl Scratch {
             crate::DpcReadbackMode::MaterializeHostDigest,
             None,
             Some(&VecDeque::new()),
+            Some(&mut inputs),
         )
         .ok()?;
         let fill = match member.outcome {
@@ -254,28 +296,31 @@ impl Scratch {
 }
 
 #[derive(Default)]
-struct Inputs {
+pub(in crate::production) struct Inputs {
     accesses: Vec<ResourceAccess>,
-    reads: Vec<(u32, Vec<u8>)>,
+    reads: Vec<(u32, CapturedGuestReadBytes)>,
     fills: usize,
     rectangles: usize,
     triangles: usize,
 }
 
-impl RawDpcExecutionView<PlanCollector> for Inputs {
-    fn plan_visited(&mut self, plan: &mut PlanCollector) {
+impl Inputs {
+    // Move the journal and already-bound immutable bytes out of the scratch
+    // execution. A second plan visit would decode every triangle again.
+    pub(in crate::production) fn take_from(&mut self, view: &mut ExecutionCollector<'_>) {
+        let plan = &mut view.plan;
         self.fills = plan.fills.len();
         self.rectangles = plan.texrect_commands.len();
         self.triangles = plan.raw_triangle_commands.len();
         self.accesses = std::mem::take(&mut plan.accesses);
-    }
-    fn captured_reads(&mut self, reads: &[CapturedGuestRead]) {
-        self.reads = reads
-            .iter()
-            .map(|r| (r.read().access_index(), r.bytes().to_vec()))
+        self.reads = view
+            .reads
+            .by_access
+            .drain(..)
+            .enumerate()
+            .filter_map(|(i, binding)| binding.map(|b| (i as u32, b.bytes)))
             .collect();
     }
-    fn submitted_packet(&mut self, _: &WorkloadPacket) {}
 }
 
 pub(in crate::production) struct Raster {
@@ -301,6 +346,9 @@ pub(in crate::production) fn stage_color(
         if let Some(result) = prefix.resume(collector, packet, &tmem) {
             if observe {
                 eprintln!("[rdp-prefix-raster] reused");
+            }
+            if let Some(batch) = collector.ordered_cpu_color_batch.as_deref_mut() {
+                batch.prefix_reused = true;
             }
             #[cfg(test)]
             REUSED.set(true);
@@ -344,7 +392,7 @@ impl Raster {
         }
         for (index, bytes) in &input.reads {
             let access = *input.accesses.get(*index as usize)?;
-            if collector.reads.bytes(*index, access)? != bytes {
+            if collector.reads.bytes(*index, access)? != bytes.as_slice() {
                 return None;
             }
         }
@@ -407,6 +455,31 @@ impl Raster {
         {
             return None;
         }
+        // A different suffix image would cause the resumed raster to be
+        // discarded after drawing the entire suffix. Reject it up front.
+        let key = self.fill.color.key();
+        let height = collector.configured_target_extent?.height;
+        let same_target = |image: ColorImage| {
+            let rows = plan.target_rows.rows(image, height);
+            ColorTargetKey::bind_packet_image(image, rows, packet.memory_layout()).ok() == Some(key)
+        };
+        if !plan.fills[input.fills..].iter().all(|f| {
+            let image = f.1.color_image;
+            same_target(ColorImage::from_wire(
+                convert::image_format(image.format),
+                convert::pixel_size(image.size),
+                image.width,
+                image.address,
+            ))
+        }) || !plan.texrect_commands[input.rectangles..]
+            .iter()
+            .all(|r| r.5.is_some_and(same_target))
+            || !plan.raw_triangle_commands[input.triangles..]
+                .iter()
+                .all(|t| t.color_image.is_some_and(same_target))
+        {
+            return None;
+        }
         if collector.color_targets.is_none() {
             *collector.color_targets = Some(
                 ColorTargetRegistry::try_new(
@@ -418,7 +491,6 @@ impl Raster {
         }
         let registry = collector.color_targets.as_ref()?;
         let mut shadow = registry.clone();
-        let key = self.fill.color.key();
         let mut generations = ColorTargetExecutionBatch::new();
         let mut writes = self.fill.guest_writes.as_slice();
         for (prior, &count) in self
@@ -472,6 +544,8 @@ impl Raster {
         std::mem::swap(&mut collector.plan.raw_triangle_commands, &mut tris);
         let registry = collector.color_targets.replace(shadow);
         let batch = collector.ordered_cpu_color_batch.take();
+        #[cfg(test)]
+        RESUMED_SUFFIX.set(true);
         let staged = stage_color_commands(
             collector,
             packet,
@@ -501,11 +575,12 @@ impl Raster {
             after.initialized_rectangle(),
             Some(original.initialized_rectangle()),
         );
+        let (pixels, coverage) = after.into_task_accumulator();
         let bytes = crate::DeviceColorBytes::new_for_fill(
             key,
             candidate.generation(),
             key.format(),
-            after.device_bytes().device_bytes().to_vec(),
+            pixels,
         )
         .ok()?;
         let completed = CompletedColorTargetWrite::new_for_fill(
@@ -514,16 +589,15 @@ impl Raster {
             key.range(),
             rectangle,
             bytes,
-            Some(after.coverage().clone()),
+            Some(coverage),
         );
         let mut full = candidate.admit_completed_initialization(completed).ok()?;
-        let declared: Vec<_> = writes
-            .iter()
-            .chain(&suffix.guest_writes)
-            .map(|w| w.access())
-            .collect();
-        let final_writes =
+        // Only prefix spans may have been overwritten. Suffix digests
+        // already describe the final accumulator, including overlaps.
+        let declared: Vec<_> = writes.iter().map(|w| w.access()).collect();
+        let mut final_writes =
             convert::fill_completed_writes(key, full.device_bytes(), &declared).ok()?;
+        final_writes.extend(suffix.guest_writes);
         full.prevalidate_hidden_for_writes(&final_writes).ok()?;
         self.fill
             .guest_writes
@@ -695,6 +769,68 @@ mod tests {
             .unwrap();
         let ready = fabric.prepare_dpc_commit(dpc.token).unwrap();
         backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_changed_target_never_rasters_the_suffix_twice() {
+        let mut combined = FILL.to_vec();
+        combined.extend([0xf700_0000, 0xface_cafe, 0xf603_c01c, 0]);
+        let mut second = FILL;
+        second[3] = 0x4000;
+        combined.extend(second);
+
+        let baseline = render(None, combined.clone(), 0);
+        RESUMED_SUFFIX.set(false);
+        let streamed = render(Some(FILL.to_vec()), combined, 0);
+        assert!(!RESUMED_SUFFIX.get());
+        assert_eq!(streamed, baseline);
+
+        let mut same = FILL.to_vec();
+        same.extend([0xf700_0000, 0xface_cafe, 0xf603_c01c, 0]);
+        assert!(render(Some(FILL.to_vec()), same, 0).0);
+        assert!(RESUMED_SUFFIX.get());
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_backs_off_once_per_batch_and_recovers() {
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        backend.rdp_state.set_color_target_height(8);
+        backend.configured_target_extent = Some(TriangleTargetExtent {
+            width: 16,
+            height: 8,
+        });
+        let mut rdram = vec![0; 0x80_0000];
+        let mut other = FILL;
+        other[3] = 0x4000;
+        let mut switched = FILL.to_vec();
+        switched.extend(other);
+        for delay in [8, 16] {
+            backend
+                .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &rdram, None)
+                .unwrap()();
+            REUSED.set(false);
+            publish_task(&mut backend, &mut session, &mut rdram, switched.clone());
+            assert!(!REUSED.get());
+            for _ in 0..delay {
+                for _ in 0..2 {
+                    assert!(backend
+                        .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &rdram, None)
+                        .is_none());
+                }
+                publish_task(&mut backend, &mut session, &mut rdram, FILL.to_vec());
+            }
+        }
+        backend
+            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &rdram, None)
+            .unwrap()();
+        publish_task(&mut backend, &mut session, &mut rdram, FILL.to_vec());
+        assert!(REUSED.get());
+        assert_eq!(backend.prefix_policy.misses, 0);
+        assert_eq!(backend.prefix_policy.skip, 3);
+        for _ in 0..16 {
+            backend.prefix_policy.record(false);
+        }
+        assert_eq!(backend.prefix_policy.skip, 128);
     }
 
     fn check_z_tail_dma(width: u32, height: u32) {

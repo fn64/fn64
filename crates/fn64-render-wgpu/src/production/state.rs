@@ -333,6 +333,7 @@ pub(super) enum PresentedFieldDelivery {
 pub struct WgpuBackend {
     private_prefix: Option<prefix::Pending>,
     prefix_storage: Vec<u8>,
+    prefix_policy: prefix::Policy,
     pub(super) coordinator: RawDpcCoordinator<PhysicalTmemState>,
     /// Durable RDP registers carried across submissions. Planning forks a
     /// working copy and applies the returned `RdpStateDelta` back only on
@@ -997,6 +998,7 @@ pub(super) enum OrderedMemberInput {
 /// capability; this value retains only the image the next raster consumes.
 pub(super) struct OrderedCpuColorBatch {
     pub(super) prefix: Option<Box<prefix::Raster>>,
+    pub(super) prefix_reused: bool,
     pub(super) generations: ColorTargetExecutionBatch,
     pub(super) tail: Option<InitializedCandidateColorTarget>,
     pub(super) continuity: Option<OrderedCpuColorContinuity>,
@@ -1008,6 +1010,7 @@ impl OrderedCpuColorBatch {
         Self {
             generations: ColorTargetExecutionBatch::new(),
             prefix: None,
+            prefix_reused: false,
             tail: None,
             continuity: None,
             active: None,
@@ -1178,6 +1181,7 @@ impl WgpuBackend {
                 pending_raw_dpc_task_batch: None,
                 private_prefix: None,
                 prefix_storage: Vec::new(),
+                prefix_policy: prefix::Policy::default(),
                 triangle_pipeline: None,
                 hle_catalog: crate::hle::GraphicsHleCatalog::new(),
                 pending_shadow_hle: None,
@@ -3496,9 +3500,8 @@ impl RawDpcBackend for WgpuBackend {
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
         let prefix = self
-            .private_prefix
-            .take()
-            .filter(|pending| pending.matches(&requests[0]));
+            .prefix_policy
+            .start_batch(self.private_prefix.take(), &requests[0]);
         let mut batch_written_targets = Vec::new();
         let mut readback_mode = self.probes.dpc_readback_mode;
         for request in requests {
@@ -3855,6 +3858,7 @@ impl RawDpcBackend for WgpuBackend {
         let mut prepared = Vec::with_capacity(bounds.len());
         let mut guest_read_pool = TaskGuestReadCapturePool::default();
         let mut ordered_cpu_color_batch = OrderedCpuColorBatch::new();
+        let mut attempted = planned_batch.prefix.is_some();
         if let Some(prefix) = planned_batch.prefix {
             ordered_cpu_color_batch.prefix =
                 prefix.receive(planned_batch.members[0].carry_in, &mut self.prefix_storage);
@@ -4134,6 +4138,10 @@ impl RawDpcBackend for WgpuBackend {
                         Some(&pending_publications),
                     )
                     .map_err(RenderError::from)?;
+                    if attempted {
+                        self.prefix_policy.record(ordered_cpu_color_batch.prefix_reused);
+                        attempted = false;
+                    }
                     ordered_cpu_color_batch.prefix = None;
                     if dump_native_textures {
                         Self::enqueue_native_draws_for_texture_dump(

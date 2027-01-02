@@ -11,25 +11,33 @@ use std::sync::{
 
 #[derive(Default)]
 pub(super) struct Stream {
+    closed: bool,
     offered: bool,
+    inspected: usize,
     census: Option<(Arc<AtomicBool>, usize)>,
 }
 
 impl Stream {
     pub(super) fn offer(&mut self, machine: &mut RspMachine<'_>) {
-        if self.offered || machine.pending_dp_submissions().is_empty() {
+        const MIN_BYTES: u32 = 4 * 1024;
+        const MAX_BYTES: u32 = 16 * 1024;
+        let submissions = machine.pending_dp_submissions();
+        if self.closed || submissions.len() == self.inspected {
             return;
         }
-        // One private job per task. Allow a useful amount of raster work
-        // to accumulate while leaving time for its decode and execution.
+        self.inspected = submissions.len();
+        // Leave at least two polling slices to hide the worker startup
+        // and decode. A first task has no prior length estimate.
         if !RENDER_BACKEND.with_borrow(|slot| {
             matches!(slot, Some(RegisteredRenderBackend::Threaded(worker))
-                if machine.ctx.steps >= worker.prefix_after_steps)
+                if worker.previous_rsp_steps == 0
+                    || worker.previous_rsp_steps.saturating_sub(machine.ctx.steps) >= 2 * POLL_RETRY_STEPS)
         }) {
             return;
         }
-        let submissions = machine.pending_dp_submissions();
-        let first = &submissions[0];
+        let Some(first) = submissions.first() else {
+            return;
+        };
         if first.is_xbus() {
             return;
         }
@@ -37,13 +45,20 @@ impl Stream {
         let mut end = start;
         let mut count = 0;
         for submission in submissions {
-            if submission.start != end || submission.is_xbus() {
+            // Do not split an END. Once the contiguous window is closed,
+            // a later END cannot repair a partial command inside it.
+            if submission.start != end
+                || submission.is_xbus()
+                || submission.end < end
+                || submission.end - start > MAX_BYTES
+            {
+                self.closed = true;
                 break;
             }
             end = submission.end;
             count += 1;
         }
-        if end - start < 12 * 1024 && count == submissions.len() {
+        if end - start < MIN_BYTES {
             return;
         }
         if machine.read_cp0(11)
@@ -75,8 +90,7 @@ impl Stream {
         let Some(work) = scan.complete() else {
             return;
         };
-        if work.sync_sites().full() != 0
-            || work.triangles().total() + work.rectangles().total() == 0
+        if work.sync_sites().full() != 0 || work.triangles().total() + work.rectangles().total() < 2
         {
             return;
         }
@@ -99,6 +113,9 @@ impl Stream {
             1,
             fn64_render::ir::TemporalBoundary::new(1, fn64_render::ir::DpInterruptState::Clear),
         );
+        // A backend refusal (including miss backoff) applies to the task.
+        // A split command above can still be completed by a subsequent END.
+        self.closed = true;
         self.offered = RENDER_BACKEND.with_borrow_mut(|slot| {
             let Some(RegisteredRenderBackend::Threaded(worker)) = slot else {
                 return false;
@@ -130,7 +147,7 @@ impl Stream {
                 if let Some(RegisteredRenderBackend::Threaded(worker)) = slot {
                     // A scheduling hint only. No guest state depends on the
                     // preceding task being representative (or even present).
-                    worker.prefix_after_steps = machine.ctx.steps * 2 / 5;
+                    worker.previous_rsp_steps = machine.ctx.steps;
                 }
             });
         }
