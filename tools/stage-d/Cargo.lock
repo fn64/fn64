@@ -576,6 +576,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-save-format"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-session"
 version = "0.1.0"
 dependencies = [
@@ -588,6 +600,7 @@ dependencies = [
  "fn64-render-wgpu",
  "fn64-rom-intake",
  "fn64-runtime",
+ "fn64-save-format",
  "sha2",
  "thiserror 2.0.18",
 ]
