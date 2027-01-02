@@ -24,6 +24,8 @@ pub struct ThumbnailImage<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnloadableReason {
     OlderVersion,
+    Development,
+    NewerVersion,
     DifferentCheats,
     DifferentModProfile,
     DifferentExtension,
@@ -35,6 +37,10 @@ pub enum UnloadableReason {
 impl UnloadableReason {
     pub const fn player_note(self) -> &'static str {
         match self {
+            Self::Development => {
+                "Development state. Recover copies the in-game save to a new file."
+            }
+            Self::NewerVersion => "Update fn64 to load this save. The original file is unchanged.",
             Self::OlderVersion => "Made with an older fn64. Your in-game save is safe.",
             Self::DifferentCheats => "Made with different cheats. Your in-game save is safe.",
             Self::DifferentModProfile => {
@@ -151,7 +157,7 @@ pub struct SaveStates<'a> {
     pub history_note: Option<&'a str>,
 }
 
-/// Availability of the dedicated offline Auto-Save slot (`auto.fn64state`).
+/// Availability of the dedicated offline Auto-Save slot (`auto.fn64save`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum AutoSaveAvailability<'a> {

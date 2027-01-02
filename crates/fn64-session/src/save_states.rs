@@ -1,14 +1,17 @@
 //! Save-state files: four slots per ROM, named by the normalized ROM digest.
 //!
-//! The machine encoding is `fn64_abi::save_state`'s. This module wraps it in a
-//! header that refuses another game, another format or a damaged file before
-//! any of it is decoded, and waits for an instant the session can be saved at.
+//! The desktop host supplies the F26 archive codec. Private boot-cache and
+//! diagnostic checkpoints keep the same-build ABI envelope. An archive slot
+//! never interprets an old checkpoint as a console state.
 
+mod cut;
 mod extension;
 mod files;
 mod lock;
 mod meta;
 mod profile;
+pub mod projection;
+pub use cut::CaptureWait;
 mod undo;
 
 pub use extension::{
@@ -19,7 +22,7 @@ pub use extension::{
 
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
-pub use files::write_atomically;
+pub use files::{write_atomically, write_new};
 pub use lock::{StatesLock, StatesLockError};
 pub use meta::{
     archive_other_format, decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta,
@@ -70,6 +73,16 @@ impl StateSlot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateFileError {
+    #[error("This save needs a newer fn64 ({kind} {found}). Update fn64 to load it.")]
+    NewerVersion { kind: &'static str, found: u32 },
+    #[error("Development states cannot be loaded. Use Recover to copy the in-game save.")]
+    Development,
+    #[error("This archive holds in-game saves only.")]
+    MediaOnly,
+    #[error("This save uses incompatible timing settings: {0}")]
+    Timing(String),
+    #[error("{0}")]
+    Archive(String),
     #[error("the slot is empty")]
     Empty,
     #[error("this file is not an fn64 save state")]
@@ -200,9 +213,59 @@ pub struct SlotSummary {
     pub loadable: bool,
 }
 
-/// The slots of one game: `<states>/<rom-digest>/slot-<1..4>.fn64state`.
+/// Desktop file policy supplied by the host that owns the container codec.
+/// The internal checkpoint envelope remains separate for diagnostic callers.
+pub trait StateArchive: std::fmt::Debug + Send + Sync {
+    fn encode(
+        &self,
+        rom: [u8; 32],
+        meta: &SlotMeta,
+        owners: &[u8],
+    ) -> Result<Vec<u8>, StateFileError>;
+    fn decode(&self, rom: [u8; 32], bytes: &[u8]) -> Result<(SlotMeta, Vec<u8>), StateFileError>;
+    fn metadata(&self, rom: [u8; 32], bytes: &[u8]) -> Result<SlotMeta, StateFileError>;
+}
+
+type Archive = Option<&'static dyn StateArchive>;
+
+fn extension(archive: Archive) -> &'static str {
+    if archive.is_some() {
+        "fn64save"
+    } else {
+        "checkpoint"
+    }
+}
+
+pub fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, StateFileError> {
+    if file.metadata()?.len() > MAX_FILE_BYTES {
+        return Err(StateFileError::Damaged);
+    }
+    // Keep the stream limit too. A writer can extend the file after stat.
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(StateFileError::Damaged);
+    }
+    Ok(bytes)
+}
+
+fn verify(
+    archive: Archive,
+    rom: [u8; 32],
+    file: std::fs::File,
+) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
+    if let Some(codec) = archive {
+        let bytes = read_bounded(file)?;
+        Ok((codec.metadata(rom, &bytes)?, Sha256::digest(&bytes).into()))
+    } else {
+        meta::verify_opened_file_integrity_and_meta(rom, file)
+    }
+}
+
+/// The slots of one game, optionally using the desktop archive format.
 #[derive(Clone, Debug)]
 pub struct StateSlots {
+    archive: Archive,
     directory: PathBuf,
     rom_sha256: [u8; 32],
     policy: SaveStatePolicy,
@@ -214,6 +277,7 @@ impl StateSlots {
     pub fn new(states_dir: &Path, rom_sha256: [u8; 32]) -> Self {
         let digest: String = rom_sha256.iter().map(|byte| format!("{byte:02x}")).collect();
         Self {
+            archive: None,
             directory: states_dir.join(digest),
             rom_sha256,
             policy: SaveStatePolicy::default(),
@@ -230,12 +294,22 @@ impl StateSlots {
     ) -> Self {
         let digest: String = rom_sha256.iter().map(|byte| format!("{byte:02x}")).collect();
         Self {
+            archive: None,
             directory: states_dir.join(digest),
             rom_sha256,
             policy: SaveStatePolicy::default(),
             confined_rom_dir: Some(rom_dir),
             confined_undo_dir: Some(undo_dir),
         }
+    }
+
+    pub fn uses_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    pub fn with_archive(mut self, archive: &'static dyn StateArchive) -> Self {
+        self.archive = Some(archive);
+        self
     }
 
     pub fn with_policy(mut self, policy: SaveStatePolicy) -> Self {
@@ -251,12 +325,12 @@ impl StateSlots {
         &self.policy
     }
 
-    fn slot_file_name(slot: StateSlot) -> String {
-        format!("slot-{}.fn64state", slot.number())
+    fn slot_file_name(&self, slot: StateSlot) -> String {
+        format!("slot-{}.{}", slot.number(), extension(self.archive))
     }
 
     pub fn path(&self, slot: StateSlot) -> PathBuf {
-        self.directory.join(Self::slot_file_name(slot))
+        self.directory.join(self.slot_file_name(slot))
     }
 
     pub fn undo_dir(&self) -> PathBuf {
@@ -266,19 +340,25 @@ impl StateSlots {
     /// Open the paired [`UndoRing`] for this ROM, preserving pinned directory
     /// confinement when these slots were opened via [`StatesLock::slots_confined`].
     pub fn open_undo_ring(&self) -> UndoRing {
-        match &self.confined_undo_dir {
-            Some(dir) => UndoRing::open_confined(
-                self.undo_dir(),
-                self.rom_sha256,
-                self.policy.clone(),
-                Arc::clone(dir),
-            ),
-            None => UndoRing::open_with_policy(
-                self.undo_dir(),
-                self.rom_sha256,
-                self.policy.clone(),
-            ),
+        UndoRing::open_for_slots(self)
+    }
+
+    pub fn recovery_source(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
+        read_bounded(self.open_slot_read(slot)?)
+    }
+
+    /// Never replace a previous recovery, slot, or development file.
+    pub fn publish_recovery(
+        &self,
+        slot: StateSlot,
+        bytes: &[u8],
+    ) -> Result<String, StateFileError> {
+        let name = format!("slot-{}.recovered.fn64save", slot.number());
+        match &self.confined_rom_dir {
+            Some(dir) => dir.write_new(&name, bytes)?,
+            None => files::write_new(&self.directory.join(&name), bytes)?,
         }
+        Ok(name)
     }
 
     pub fn rom_sha256(&self) -> [u8; 32] {
@@ -286,9 +366,15 @@ impl StateSlots {
     }
 
     fn open_slot_read(&self, slot: StateSlot) -> Result<std::fs::File, StateFileError> {
-        let res = match &self.confined_rom_dir {
-            Some(dir) => dir.open_read(&Self::slot_file_name(slot)),
-            None => std::fs::File::open(self.path(slot)),
+        let open = |name: &str| match &self.confined_rom_dir {
+            Some(dir) => dir.open_read(name),
+            None => std::fs::File::open(self.directory.join(name)),
+        };
+        let res = match open(&self.slot_file_name(slot)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.archive.is_some() => {
+                open(&format!("slot-{}.fn64state", slot.number()))
+            }
+            other => other,
         };
         res.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => StateFileError::Empty,
@@ -300,7 +386,7 @@ impl StateSlots {
     pub fn saved_at(&self) -> [Option<SystemTime>; 4] {
         StateSlot::ALL.map(|slot| {
             if let Some(dir) = &self.confined_rom_dir {
-                dir.open_read(&Self::slot_file_name(slot))
+                dir.open_read(&self.slot_file_name(slot))
                     .ok()?
                     .metadata()
                     .ok()?
@@ -312,16 +398,14 @@ impl StateSlots {
         })
     }
 
-    /// Read card metadata for every slot without decompressing any session
-    /// payload. A file that exists on disk but fails header validation still
+    /// Read card metadata for every slot. A file that fails verification still
     /// yields `Some` with its filesystem timestamp so the card stays visible
     /// and a load attempt reports the real typed error.
     pub fn slot_metas(&self) -> [Option<SlotMeta>; 4] {
         self.slot_summaries().map(|entry| entry.map(|summary| summary.meta))
     }
 
-    /// Read card metadata and checksum-verified loadability for every slot
-    /// without inflating RDRAM. Damaged or incompatible files still yield
+    /// Verify card metadata and loadability. Damaged or incompatible files yield
     /// `Some` with `loadable: false` so the card stays visible without
     /// highlighting Load.
     pub fn slot_summaries(&self) -> [Option<SlotSummary>; 4] {
@@ -329,7 +413,7 @@ impl StateSlots {
         StateSlot::ALL.map(|slot| {
             let verify_res = self
                 .open_slot_read(slot)
-                .and_then(|file| meta::verify_opened_file_integrity_and_meta(self.rom_sha256, file));
+                .and_then(|file| verify(self.archive, self.rom_sha256, file));
             match verify_res {
                 Ok((meta, _)) => {
                     let loadable =
@@ -352,6 +436,8 @@ impl StateSlots {
                         .and_then(meta::system_time_to_unix_ms);
                     Some(SlotSummary {
                         meta: SlotMeta {
+                            title: None,
+                            note: None,
                             saved_at_unix_ms,
                             play_time_secs: None,
                             thumbnail: None,
@@ -369,6 +455,9 @@ impl StateSlots {
 
     pub fn read_meta(&self, slot: StateSlot) -> Result<SlotMeta, StateFileError> {
         let file = self.open_slot_read(slot)?;
+        if let Some(codec) = self.archive {
+            return codec.metadata(self.rom_sha256, &read_bounded(file)?);
+        }
         meta::read_opened_file_meta(self.rom_sha256, file)
     }
 
@@ -378,9 +467,12 @@ impl StateSlots {
         {
             return Err(StateFileError::ExtensionMetadataRequired);
         }
+        if self.archive.is_some() {
+            return self.write_with_meta(slot, &SlotMeta::default(), payload);
+        }
         let file = encode_file(self.rom_sha256, payload);
         match &self.confined_rom_dir {
-            Some(dir) => Ok(dir.write_atomically(&Self::slot_file_name(slot), &file)?),
+            Some(dir) => Ok(dir.write_atomically(&self.slot_file_name(slot), &file)?),
             None => Ok(write_atomically(&self.path(slot), &file)?),
         }
     }
@@ -391,9 +483,24 @@ impl StateSlots {
         meta: &SlotMeta,
         payload: &[u8],
     ) -> Result<(), StateFileError> {
-        let file = encode_file_with_meta(self.rom_sha256, meta, payload);
+        let file = if let Some(codec) = self.archive {
+            let existing = match &self.confined_rom_dir {
+                Some(dir) => dir.open_read(&self.slot_file_name(slot)),
+                None => std::fs::File::open(self.path(slot)),
+            };
+            match existing {
+                Ok(file) => {
+                    codec.metadata(self.rom_sha256, &read_bounded(file)?)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            codec.encode(self.rom_sha256, meta, payload)?
+        } else {
+            encode_file_with_meta(self.rom_sha256, meta, payload)
+        };
         match &self.confined_rom_dir {
-            Some(dir) => Ok(dir.write_atomically(&Self::slot_file_name(slot), &file)?),
+            Some(dir) => Ok(dir.write_atomically(&self.slot_file_name(slot), &file)?),
             None => Ok(write_atomically(&self.path(slot), &file)?),
         }
     }
@@ -408,10 +515,9 @@ impl StateSlots {
 
     pub fn read_with_meta(&self, slot: StateSlot) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
         let file = self.open_slot_read(slot)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(StateFileError::Damaged);
+        let bytes = read_bounded(file)?;
+        if let Some(codec) = self.archive {
+            return codec.decode(self.rom_sha256, &bytes);
         }
         decode_file_with_meta(self.rom_sha256, &bytes)
     }

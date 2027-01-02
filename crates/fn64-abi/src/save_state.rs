@@ -63,6 +63,8 @@ pub const FORMAT_VERSION: u32 = 25;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
+    #[error("No clean frame within {fields} VI fields or 10 seconds. Your save was not changed.")]
+    CaptureTimeout { fields: u64 },
     #[error("not ready yet: {0}")]
     Busy(&'static str),
     #[error("save states are not available: {0}")]
@@ -657,7 +659,7 @@ pub fn capture() -> Result<Vec<u8>, SaveStateError> {
             "an active WASM extension requires the extension-aware save-state transaction",
         ));
     }
-    let state = read_session()?;
+    let state = read_session(false)?;
     let bytes = encode_state(&state);
     apply(state)?;
     Ok(bytes)
@@ -668,6 +670,23 @@ pub fn capture() -> Result<Vec<u8>, SaveStateError> {
 /// [`crate::extension::ExtensionCheckpoint`].
 pub fn capture_with_extension(
 ) -> Result<(Vec<u8>, Option<crate::extension::ExtensionCheckpoint>), SaveStateError> {
+    capture_checkpoint(false)
+}
+
+/// Copy the parked owners without reinstalling them or publishing GPU writes
+/// into the guest. The returned bytes are an internal StateCodec transfer,
+/// never the machine payload of a file.
+pub fn capture_detached(
+) -> Result<(Vec<u8>, Option<crate::extension::ExtensionCheckpoint>), SaveStateError> {
+    if let Some(reason) = clean_frame_blocker() {
+        return Err(reason.into());
+    }
+    capture_checkpoint(true)
+}
+
+fn capture_checkpoint(
+    detached: bool,
+) -> Result<(Vec<u8>, Option<crate::extension::ExtensionCheckpoint>), SaveStateError> {
     let checkpoint = if crate::extension::has_installed_extension() {
         let Some(cp) = crate::extension::current_checkpoint() else {
             return Err(SaveStateError::Busy("a WASM extension event is running"));
@@ -676,10 +695,46 @@ pub fn capture_with_extension(
     } else {
         None
     };
-    let state = read_session()?;
+    let state = read_session(detached)?;
     let bytes = encode_state(&state);
-    apply(state)?;
+    if !detached {
+        apply(state)?;
+    }
     Ok((bytes, checkpoint))
+}
+
+/// The extension-aware path captures the checkpoint at this same park.
+/// All other eligibility and Q terms come from the same peeks as the census.
+pub fn clean_frame_blocker() -> Option<SaveBlocker> {
+    if primary_cache::exact() {
+        return Some(SaveBlocker::Unsupported("exact primary caches are enabled"));
+    }
+    if let Some(reason) = diagnostics_blocker().or_else(blocker) {
+        return Some(reason);
+    }
+    let park = crate::save_moment_census::current_park();
+    let checkpointed = crate::save_moment_census::EligibilityFlags::WASM_EXTENSION_ACTIVE;
+    if park.eligibility.bits() & !checkpointed.bits() != 0 {
+        return Some(SaveBlocker::Unsupported(
+            "this session cannot produce a console state",
+        ));
+    }
+    if !park.quiet_raw.is_empty() || !park.cut.is_empty() {
+        return Some(SaveBlocker::Busy("waiting for a clean video field"));
+    }
+    None
+}
+
+/// Session configuration used by the file adapter at restore preflight.
+pub fn live_timing() -> (&'static str, &'static str) {
+    (
+        recompiled::selected_clock().name(),
+        task_dispatch::rdp_retirement_policy().as_str(),
+    )
+}
+
+pub fn sole_save_thread() -> Option<ThreadId> {
+    with_executor(|exec| exec.sole_save_thread())
 }
 
 /// A decoded [`capture`], not yet installed.
@@ -842,7 +897,7 @@ fn live_clock() -> StateBytes {
     StateBytes(recompiled::selected_clock().name().into())
 }
 
-fn read_session() -> Result<SessionState, SaveStateError> {
+fn read_session(detached: bool) -> Result<SessionState, SaveStateError> {
     if let Some(blocker) = blocker() {
         return Err(blocker.into());
     }
@@ -851,8 +906,15 @@ fn read_session() -> Result<SessionState, SaveStateError> {
         save_lle_poll().map_err(|()| SaveStateError::Busy("the RSP holds an RDP submission"))?;
     // SAFETY: no guest runs until this returns; see `live_rdram`.
     let live = unsafe { live_rdram() };
+    let mut copy = detached.then(|| live.to_vec());
     let renderer = task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| {
         let Some(backend) = backend else { return Ok(None) };
+        if let Some(image) = &mut copy {
+            return backend
+                .backend_mut("save state")
+                .save_renderer_state(image)
+                .map(|state| Some(StateBytes(state)));
+        }
         recompiled::track_rdp_renderer_mutation(live, |rdram| {
             backend.backend_mut("save state").save_renderer_state(rdram)
         })
@@ -884,7 +946,7 @@ fn read_session() -> Result<SessionState, SaveStateError> {
         },
         mmio: ai::MMIO.with_borrow(Clone::clone),
         renderer,
-        rdram: StateBytes(live.to_vec()),
+        rdram: StateBytes(copy.unwrap_or_else(|| live.to_vec())),
     })
 }
 

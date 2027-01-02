@@ -284,7 +284,8 @@ pub(crate) mod synthetic_v27_test {
         old.residual.cpu_context_compare = 2000;
         old.residual.rcp_interrupt_mask = 0x15;
 
-        let upgraded = upgrade_26_to_27_test(old.clone()).expect("valid v26 upgrades cleanly");
+        let decoded = decode_and_upgrade(&old.encode_payload()).expect("read older payload");
+        let upgraded = upgrade_26_to_27_test(decoded).expect("valid v26 upgrades cleanly");
         assert_eq!(upgraded.pc, 0x8000_4320);
         assert_eq!(upgraded.cop0_wired, 6);
         assert_eq!(upgraded.random_slot, 15, "meaning-changed random_slot");
@@ -298,6 +299,11 @@ pub(crate) mod synthetic_v27_test {
 
         // Encoded v27 payload is cleanly refused by the current v26 reader as NewerFormat.
         let v27_bytes = upgraded.encode_payload();
+        let mut reader = WireReader::new(&v27_bytes[MACHINE_MAGIC.len() + 4..]);
+        let decoded = MachineV27Test::decode(&mut reader).expect("read upgraded payload");
+        reader.finish().expect("all fields consumed");
+        decoded.validate().expect("valid new machine");
+        assert_eq!(decoded, upgraded);
         assert_eq!(
             decode_any_machine(&v27_bytes),
             Err(MachineDecodeError::NewerFormat {

@@ -273,6 +273,18 @@ mod save_file;
 mod save_preview;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod save_states;
+
+#[cfg(fn64_runtime_rom)]
+use fn64_session::{compression, migrate, v26, MACHINE_FORMAT};
+#[cfg(fn64_runtime_rom)]
+#[path = "../../fn64-save-format/src/container.rs"]
+pub mod container;
+#[cfg(fn64_runtime_rom)]
+#[path = "../../fn64-save-format/src/legacy.rs"]
+pub mod legacy;
+#[cfg(fn64_runtime_rom)]
+#[path = "../../fn64-save-format/src/manifest.rs"]
+pub mod manifest;
 #[allow(dead_code)]
 mod screenshot;
 /// What this build is running on: the recompiler lane, the renderer, and
@@ -654,6 +666,30 @@ fn main() {
 
 #[cfg(not(fn64_game_linked))]
 fn run_unlinked() {
+    #[cfg(fn64_runtime_rom)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recover-save")) {
+        let mut args = std::env::args_os().skip(2);
+        let (Some(source), None) = (args.next(), args.next()) else {
+            eprintln!("Usage: fn64 recover-save <file.fn64state|file.fn64save>");
+            std::process::exit(2);
+        };
+        match save_states::archive::recover_file(std::path::Path::new(&source)) {
+            Ok((path, partial)) => {
+                println!(
+                    "Copied in-game saves to {}. Original unchanged.",
+                    path.display()
+                );
+                if partial {
+                    eprintln!("Some media could not be recovered.");
+                }
+            }
+            Err(error) => {
+                eprintln!("Could not recover in-game saves. {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // Unlinked build: no game symbols were linked (RECOMPILED_DIR was unset
     // at build time -- see build.rs). `--demo` drives the real window,
     // framebuffer conversion, and overlay from a synthetic RDRAM field so the
@@ -6501,6 +6537,13 @@ mod game {
 
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
             let flow = self.emu_pump(endpoint);
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                if states.poll_capture(&mut self.perf) {
+                    self.follow_loaded_timeline();
+                    self.invalidate_present_cache();
+                }
+            }
             if let Some(driver) = self.audio_pack_driver.as_mut() {
                 self.rdram.with_bytes(|bytes| driver.poll(bytes));
             }

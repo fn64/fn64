@@ -21,11 +21,11 @@ fn wrap(rig: &Rig, payload: &[u8]) -> Vec<u8> {
 }
 
 fn undo_path(rig: &Rig, seq: u64) -> PathBuf {
-    rig.slots.undo_dir().join(format!("undo-{seq}.fn64state"))
+    rig.slots.undo_dir().join(format!("undo-{seq}.checkpoint"))
 }
 
 fn redo_path(rig: &Rig, seq: u64) -> PathBuf {
-    rig.slots.undo_dir().join(format!("redo-{seq}.fn64state"))
+    rig.slots.undo_dir().join(format!("redo-{seq}.checkpoint"))
 }
 
 fn put(rig: &Rig, seq: u64, value: u8) {
@@ -222,7 +222,16 @@ fn saves_folder(rig: &Rig) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         .expect("read saves folder")
         .map(|entry| {
             let path = entry.expect("entry").path();
-            let bytes = path.is_file().then(|| fs::read(&path).expect("read"));
+            // Windows denies even a read of the locked sidecar. Check its
+            // name and zero length while comparing every save byte as usual.
+            let bytes = path.is_file().then(|| {
+                if path == rig.pak.path().with_extension("mpk.lock") {
+                    assert_eq!(path.metadata().unwrap().len(), 0);
+                    Vec::new()
+                } else {
+                    fs::read(&path).expect("read")
+                }
+            });
             (path, bytes)
         })
         .collect()
@@ -589,6 +598,15 @@ fn a_load_without_a_pak_leaves_the_pak_file_out_of_it() {
 /// A comparison made earlier says nothing about a file replaced since.
 #[test]
 fn a_replaced_history_file_is_not_a_copy_of_what_it_held_before() {
+    // A foreign writer installs a different file between history operations.
+    // Leave the first file alive so its identity cannot be reused, and avoid
+    // Windows' intermittent access denial on rename over a recently read file.
+    fn replace(rig: &Rig, value: u8) {
+        let path = undo_path(rig, 9);
+        fs::rename(&path, path.with_extension("displaced")).expect("move original");
+        fs::write(path, file_with_save(rig, value)).expect("install foreign entry");
+    }
+
     on_shell_session_thread(|| {
         let rig = Rig::new(0xa4);
         for seq in 1..=9 {
@@ -596,7 +614,7 @@ fn a_replaced_history_file_is_not_a_copy_of_what_it_held_before() {
         }
         let mut states = rig.open();
         assert_eq!(states.undo.len(), 9);
-        put(&rig, 9, 99);
+        replace(&rig, 99);
         push_live(&mut states);
         assert_eq!(rig.history_file_save(&undo_path(&rig, 2)), pair(2));
 
@@ -610,7 +628,7 @@ fn a_replaced_history_file_is_not_a_copy_of_what_it_held_before() {
                 push_live(&mut states);
             }
             assert_eq!(states.undo.len(), 9);
-            put(&rig, 9, replacement);
+            replace(&rig, replacement);
             rig.save_in_game(pair(50));
             push_live(&mut states);
             assert_eq!(rig.history_file_save(&undo_path(&rig, 2)), pair(2));
@@ -656,7 +674,7 @@ fn a_leftover_staging_link_is_not_written_through() {
         let staging = rig
             .slots
             .undo_dir()
-            .join(format!("undo-2.fn64state.{}.tmp", std::process::id()));
+            .join(format!("undo-2.checkpoint.{}.tmp", std::process::id()));
         std::os::unix::fs::symlink(undo_path(&rig, 1), &staging).expect("symlink");
         rig.save_in_game(pair(2));
         push_live(&mut states);

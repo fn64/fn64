@@ -90,6 +90,8 @@ impl SlotThumbnail {
 /// simulation-policy compatibility checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlotMeta {
+    pub title: Option<String>,
+    pub note: Option<String>,
     pub saved_at_unix_ms: Option<u64>,
     pub play_time_secs: Option<u64>,
     pub thumbnail: Option<SlotThumbnail>,
@@ -116,6 +118,8 @@ impl SlotMeta {
         thumbnail: Option<SlotThumbnail>,
     ) -> Self {
         Self {
+            title: None,
+            note: None,
             saved_at_unix_ms: system_time_to_unix_ms(saved_at),
             play_time_secs,
             thumbnail,
@@ -154,7 +158,8 @@ impl SlotMeta {
     }
 
     pub fn saved_at(&self) -> Option<SystemTime> {
-        self.saved_at_unix_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
+        self.saved_at_unix_ms
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
     }
 }
 
@@ -342,6 +347,8 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         return Err(StateFileError::Damaged);
     }
     Ok(SlotMeta {
+        title: None,
+        note: None,
         saved_at_unix_ms,
         play_time_secs,
         thumbnail,
@@ -541,6 +548,8 @@ pub(super) fn read_opened_file_meta(
             return Err(StateFileError::OtherRom);
         }
         return Ok(SlotMeta {
+            title: None,
+            note: None,
             saved_at_unix_ms: mtime_ms,
             play_time_secs: None,
             thumbnail: None,
@@ -558,20 +567,6 @@ fn read_exact_or_damaged(file: &mut std::fs::File, buf: &mut [u8]) -> Result<(),
         io::ErrorKind::UnexpectedEof => StateFileError::Damaged,
         _ => error.into(),
     })
-}
-
-/// Verify header, metadata SHA-256, and compressed state SHA-256 of `path`
-/// without inflating the multi-MiB session payload. Also returns the verified
-/// state SHA-256, which identifies the session the file holds right now.
-pub(super) fn verify_file_integrity_and_meta(
-    rom_sha256: [u8; 32],
-    path: &Path,
-) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
-    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => StateFileError::Empty,
-        _ => error.into(),
-    })?;
-    verify_opened_file_integrity_and_meta(rom_sha256, file)
 }
 
 pub(super) fn verify_opened_file_integrity_and_meta(
@@ -636,6 +631,8 @@ pub(super) fn verify_opened_file_integrity_and_meta(
         let state_checksum: [u8; 32] = header[36..68].try_into().unwrap();
         verify_stream_sha256(&mut file, &state_checksum)?;
         let meta = SlotMeta {
+            title: None,
+            note: None,
             saved_at_unix_ms: mtime_ms,
             play_time_secs: None,
             thumbnail: None,

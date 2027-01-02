@@ -50,6 +50,47 @@ fn env_enabled() -> bool {
 thread_local! {
     static PROGRAMMATIC_ENABLED: Cell<bool> = const { Cell::new(false) };
     static CENSUS: RefCell<CensusState> = RefCell::new(CensusState::new());
+    // A single edge, independent of the opt-in diagnostic ledger. An edge
+    // expires on the very next dispatch, even when guest time didn't move.
+    static EDGE: Cell<Option<FieldEdge>> = const { Cell::new(None) };
+    static FIELDS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+struct FieldEdge {
+    instant: u64,
+    outcome: PresentationOutcome,
+    walk_epoch: Option<u64>,
+    park: Option<(ParkKind, u64, bool)>,
+}
+
+/// Includes crossed, skipped and blank fields. Restoring a state cannot
+/// rewind this host-side counter and extend an outstanding request.
+pub fn field_ordinal() -> u64 {
+    FIELDS.get()
+}
+
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn current_park() -> ParkAssessment {
+    let edge = EDGE.get();
+    let (kind, target, short) = edge.and_then(|e| e.park).unwrap_or((
+        ParkKind::AdvanceVirtualTime,
+        crate::sim_time(),
+        true,
+    ));
+    let dispatched = edge.is_none_or(|e| {
+        e.walk_epoch != Some(with_executor(|exec| exec.quiet_snapshot().resume_epoch))
+    });
+    evaluate_park_pure(
+        kind,
+        target,
+        short,
+        0,
+        edge.map(|e| (field_ordinal(), e.instant, 0, e.outcome)),
+        0,
+        false,
+        dispatched,
+    )
 }
 
 /// Returns `true` when the census is armed via `FN64_SAVE_MOMENT_CENSUS=1` or
@@ -70,6 +111,8 @@ pub fn set_enabled(enabled: bool) {
 
 /// Reset census state for a fresh session on this thread.
 pub(crate) fn reset_for_session() {
+    EDGE.set(None);
+    FIELDS.set(0);
     if !is_enabled() {
         return;
     }
@@ -84,6 +127,7 @@ pub(crate) fn reset_for_session() {
 /// Advance the timeline generation counter whenever a state install replaces
 /// the live machine (R3 §3.2: instants repeat across timelines).
 pub fn bump_timeline_generation() {
+    EDGE.set(None);
     if !is_enabled() {
         return;
     }
@@ -892,6 +936,7 @@ impl CensusState {
 /// left over from an aborted scope.
 #[inline]
 pub(crate) fn on_step_or_advance_begin() {
+    EDGE.set(None);
     if !is_enabled() {
         return;
     }
@@ -907,6 +952,10 @@ pub(crate) fn on_step_or_advance_begin() {
 /// that zero guest instructions were dispatched between walk end and park.
 #[inline]
 pub(crate) fn on_walk_finished() {
+    if let Some(mut edge) = EDGE.get() {
+        edge.walk_epoch = Some(with_executor(|exec| exec.quiet_snapshot().resume_epoch));
+        EDGE.set(Some(edge));
+    }
     if !is_enabled() {
         return;
     }
@@ -919,6 +968,13 @@ pub(crate) fn on_walk_finished() {
 /// Record one VI notification (opportunity) before presentation runs.
 #[inline]
 pub(crate) fn on_vi_opportunity(instant: u64) {
+    FIELDS.set(field_ordinal().wrapping_add(1));
+    EDGE.set(Some(FieldEdge {
+        instant,
+        outcome: PresentationOutcome::NotRecorded,
+        walk_epoch: None,
+        park: None,
+    }));
     if !is_enabled() {
         return;
     }
@@ -950,6 +1006,10 @@ pub(crate) fn on_vi_opportunity(instant: u64) {
 /// consumer drains `PENDING_PRESENTED_*`.
 #[inline]
 pub(crate) fn on_vi_presentation_outcome(retrace_at: u64, outcome: PresentationOutcome) {
+    if let Some(mut edge) = EDGE.get().filter(|edge| edge.instant == retrace_at) {
+        edge.outcome = outcome;
+        EDGE.set(Some(edge));
+    }
     if !is_enabled() {
         return;
     }
@@ -1340,6 +1400,10 @@ pub fn evaluate_park_pure(
 /// `try_advance_virtual_time`, or `try_resume_held_controller_time_target`.
 #[inline]
 pub(crate) fn on_external_park(park_kind: ParkKind, final_target: u64, walk_cut_short: bool) {
+    if let Some(mut edge) = EDGE.get() {
+        edge.park = Some((park_kind, final_target, walk_cut_short));
+        EDGE.set(Some(edge));
+    }
     if !is_enabled() {
         return;
     }

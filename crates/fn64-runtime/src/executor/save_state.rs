@@ -103,6 +103,11 @@ pub struct ExecutorQuietSnapshot {
 }
 
 impl Executor {
+    /// F26 carries only a reference to the sole guest-kernel thread.
+    pub fn sole_save_thread(&self) -> Option<ThreadId> {
+        (self.threads.len() == 1).then(|| self.sole_thread().id)
+    }
+
     /// Side-effect-free inspection of executor state for the R3 quiet predicate.
     pub fn quiet_snapshot(&self) -> ExecutorQuietSnapshot {
         let guest_kernel = matches!(

@@ -18,9 +18,13 @@ fn one_copy_per_game_within_a_profile_gets_save_states() {
         };
         let mut first = open(rig.tag).expect("first copy");
         rig.save_in_game((*b"slotAAAA", 1));
+        v26::start_video();
+        v26::field();
+        assert_eq!(fn64_abi::save_state::clean_frame_blocker(), None);
         first.save(StateSlot::One, None);
         first.finish();
         rig.save_in_game((*b"BESTsave", 2));
+        v26::field();
         assert!(first.load(StateSlot::One, None));
 
         // Second copy of the SAME game is locked out with a clear explanation.
@@ -38,6 +42,7 @@ fn one_copy_per_game_within_a_profile_gets_save_states() {
         // cleanly without blocking or interfering with the first game.
         let other_tag = 0xc1;
         let mut other = open(other_tag).expect("different game on same profile");
+        v26::field();
         other.save(StateSlot::One, None);
         other.finish();
         assert!(
@@ -49,8 +54,12 @@ fn one_copy_per_game_within_a_profile_gets_save_states() {
         // Dropping the first copy releases its OS lock immediately.
         drop(first);
         let mut second = open(rig.tag).expect("after the first copy closed");
+        v26::field();
         assert!(second.undo_load(None));
         assert_eq!(rig.save_on_disk(), (*b"BESTsave", 2));
+        v26::field();
+        assert!(second.redo_load(None));
+        assert_eq!(rig.save_on_disk(), (*b"slotAAAA", 1));
     });
 }
 

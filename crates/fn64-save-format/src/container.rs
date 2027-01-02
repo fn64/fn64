@@ -15,10 +15,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crc32fast::Hasher as Crc32Hasher;
-use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use super::compression::read::DeflateDecoder;
+use super::compression::write::DeflateEncoder;
+use super::compression::{Compression, Crc};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{
@@ -1757,9 +1756,9 @@ fn validate_ascii_member_name(raw: &[u8]) -> Result<String, String> {
 }
 
 fn crc32_of(bytes: &[u8]) -> u32 {
-    let mut h = Crc32Hasher::new();
+    let mut h = Crc::new();
     h.update(bytes);
-    h.finalize()
+    h.sum()
 }
 
 #[inline]

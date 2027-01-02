@@ -137,6 +137,33 @@ fn boot_to_save_point() {
     (0..FIELDS_BEFORE_SAVE).for_each(|_| run_field());
 }
 
+#[test]
+fn clean_frame_readback_is_detached() {
+    on_session_thread(|| {
+        boot_to_save_point();
+        let wait = CaptureWait::default();
+        for _ in 0..12 {
+            if wait.ready().unwrap() {
+                let before = fn64_abi::sim_time();
+                let a = fn64_abi::save_state::capture_detached().unwrap().0;
+                let b = fn64_abi::save_state::capture_detached().unwrap().0;
+                assert!(a == b);
+                let (machine, media) = projection::separate(&a).unwrap();
+                let reconstructed = projection::join(machine, media).unwrap();
+                assert_eq!(a.iter().zip(&reconstructed).position(|(a, b)| a != b), None);
+                assert_eq!(a.len(), reconstructed.len());
+                assert_eq!(before, fn64_abi::sim_time());
+                return;
+            }
+            // Let device deadlines pass while the test CPU remains parked.
+            // Its PI handler would otherwise launch another DMA immediately.
+            let next = fn64_abi::next_vi_instant().unwrap();
+            fn64_abi::advance_virtual_time(next.get());
+        }
+        panic!("the synthetic kernel never reached a clean frame");
+    });
+}
+
 fn assert_same_timeline(name: &str, expected: &[String], actual: &[String]) {
     assert_eq!(expected.len(), FIELDS_COMPARED + 1);
     assert_eq!(expected.len(), actual.len());
@@ -709,11 +736,13 @@ fn an_oversized_slot_file_is_refused_without_reading_it_whole() {
     let root = tempfile::tempdir().expect("temp dir");
     let slots = StateSlots::new(root.path(), ROM);
     slots.write(StateSlot::One, b"session").expect("write");
-    // Sparse, and more than any allocation could hold.
+    // NTFS reserves space on set_len unless the file was explicitly made
+    // sparse. Exercise the first forbidden length there and a huge hole on Unix.
+    let oversized = if cfg!(windows) { MAX_FILE_BYTES + 1 } else { 1 << 40 };
     std::fs::File::options()
         .write(true)
         .open(slots.path(StateSlot::One))
-        .and_then(|file| file.set_len(1 << 40))
+        .and_then(|file| file.set_len(oversized))
         .expect("grow the file");
     assert!(matches!(slots.read(StateSlot::One), Err(StateFileError::Damaged)));
 }
@@ -777,7 +806,7 @@ fn slots_are_separate_files_under_the_rom_digest() {
     let slots = StateSlots::new(root.path(), ROM);
     assert_eq!(
         slots.path(StateSlot::Three),
-        root.path().join("07".repeat(32)).join("slot-3.fn64state")
+        root.path().join("07".repeat(32)).join("slot-3.checkpoint")
     );
     assert_eq!(slots.saved_at(), [None; 4]);
     assert!(matches!(slots.read(StateSlot::Two), Err(StateFileError::Empty)));
@@ -1854,11 +1883,11 @@ fn history_never_overwrites_a_file_it_did_not_write_body() {
             "99999999999999999999",
         ] {
             foreign.push((
-                dir.join(format!("{kind}-{number}.fn64state")),
+                dir.join(format!("{kind}-{number}.checkpoint")),
                 intact.clone(),
             ));
             foreign.push((
-                dir.join(format!("{kind}-0{number}.fn64state")),
+                dir.join(format!("{kind}-0{number}.checkpoint")),
                 b"unreadable".to_vec(),
             ));
         }
@@ -1874,8 +1903,8 @@ fn history_never_overwrites_a_file_it_did_not_write_body() {
     );
 
     for (name, bytes) in [
-        ("undo-2.fn64state", b"late undo"),
-        ("redo-3.fn64state", b"late redo"),
+        ("undo-2.checkpoint", b"late undo"),
+        ("redo-3.checkpoint", b"late redo"),
     ] {
         std::fs::write(dir.join(name), bytes).expect("write late file");
         foreign.push((dir.join(name), bytes.to_vec()));
@@ -1939,7 +1968,7 @@ fn entries_at_the_highest_number_are_renumbered_in_order() {
             assert!(ring.entries().all(|entry| entry.seq < 10));
         }
         assert_eq!(
-            std::fs::read(dir.join("redo-3.fn64state")).expect("kept"),
+            std::fs::read(dir.join("redo-3.checkpoint")).expect("kept"),
             b"unreadable"
         );
         assert_eq!(std::fs::read_dir(dir).expect("dir").count(), 5);
@@ -2269,6 +2298,8 @@ fn memory_rules_save_state_header_has_zero_delta_when_inactive_and_enforces_matc
     let digest_a = [0xAA; 32];
     let digest_b = [0xBB; 32];
     let ruled_meta = SlotMeta {
+        title: None,
+        note: None,
         saved_at_unix_ms: Some(1_766_500_000_000),
         play_time_secs: Some(42),
         thumbnail: None,
@@ -2436,6 +2467,8 @@ fn mod_profile_save_state_bit5_enforces_receipt_sim_policy_and_zero_unprofiled_d
     let rom_sha = [0x44u8; 32];
     let payload = b"synthetic-session-bytes";
     let unprofiled_meta = SlotMeta {
+        title: None,
+        note: None,
         saved_at_unix_ms: Some(1_700_000_000_000),
         play_time_secs: Some(42),
         thumbnail: None,
@@ -2717,7 +2750,7 @@ fn confined_undo_reload_enumerates_and_reads_from_same_pinned_dir_after_path_swa
         std::fs::rename(&undo_path, &moved_path).unwrap();
         std::fs::create_dir_all(&undo_path).unwrap();
         let decoy_bytes = encode_file_with_meta(ROM, &SlotMeta::default(), &state_2);
-        std::fs::write(undo_path.join("undo-2.fn64state"), &decoy_bytes).unwrap();
+        std::fs::write(undo_path.join("undo-2.checkpoint"), &decoy_bytes).unwrap();
 
         // Reloading twice must enumerate and read strictly from the original
         // pinned directory handle (rewinddir + readdir), never seeing the decoy

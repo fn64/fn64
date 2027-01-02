@@ -26,6 +26,13 @@ use super::widgets::{
 
 const DEFAULT_UNAVAILABLE_REASON: &str = "Save states are not available in this session.";
 
+fn slot_read_action(reason: Option<UnloadableReason>) -> &'static str {
+    match reason {
+        Some(UnloadableReason::Development | UnloadableReason::Damaged) => "Recover",
+        _ => "Load",
+    }
+}
+
 fn unloadable_note(reason: Option<UnloadableReason>) -> &'static str {
     reason.unwrap_or(UnloadableReason::Incompatible).player_note()
 }
@@ -313,7 +320,11 @@ pub(super) fn draw_quick_save_strip(
     let primary_w = (avail - undo_w - redo_w - gaps + 6.0).max(88.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let load_label = format!("Load Slot {}", active_slot.label());
+        let load_label = format!(
+            "{} Slot {}",
+            slot_read_action(states.unloadable_reasons[active_slot.index()]),
+            active_slot.label()
+        );
         let quick_btn = |label: &str, w: f32| {
             egui::Button::new(RichText::new(label).font(ui_medium(12.5)).color(TEXT))
                 .fill(SURFACE_ELEVATED)
@@ -535,6 +546,7 @@ pub(super) fn draw_active_save_summary(
                             ui,
                             slot,
                             primary,
+                            states.unloadable_reasons[slot.index()],
                             can_save,
                             can_load,
                             states.bindings,
@@ -1412,6 +1424,7 @@ fn draw_slot_card(
                                 ui,
                                 slot,
                                 action_primary,
+                                unloadable_reason,
                                 can_save,
                                 can_load,
                                 bindings,
@@ -1428,6 +1441,7 @@ fn draw_slot_card(
                         ui,
                         slot,
                         action_primary,
+                        unloadable_reason,
                         can_save,
                         can_load,
                         bindings,
@@ -1452,6 +1466,7 @@ fn slot_actions_with_focus(
     ui: &mut Ui,
     slot: StateSlot,
     primary: PrimaryAction,
+    reason: Option<UnloadableReason>,
     can_save: bool,
     can_load: bool,
     bindings: SaveStateBindings<'_>,
@@ -1495,7 +1510,12 @@ fn slot_actions_with_focus(
         if save.on_hover_text(save_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::SaveState(slot));
         }
-        let load = draw_btn(ui, "Load", primary == PrimaryAction::Load, can_load);
+        let load = draw_btn(
+            ui,
+            slot_read_action(reason),
+            primary == PrimaryAction::Load,
+            can_load,
+        );
         if let Some(z) = zone {
             z.register_enabled_with_rect(load.id, can_load, load.rect);
         }

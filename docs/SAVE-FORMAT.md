@@ -9,7 +9,17 @@ This document specifies the standalone, versioned save-state and in-game media f
 - It depends on **no** other `fn64-*` crate (`cargo tree -p fn64-save-format` contains zero workspace crates).
 - It contains **zero** live runtime structs. Every type that reaches disk lives inside `crates/fn64-save-format` with an explicit versioned wire layout.
 - It uses only existing workspace dependencies (`crc32fast`, `flate2`, `serde`, `serde_json`, `sha2`, `thiserror`) with zero `unsafe` code.
-- Live runtime capture and restore adapters (`fn64-abi`, `fn64-runtime`, `fn64-render-wgpu`, `fn64-session`, `fn64-shell`, `fn64-ui`) plug into this crate in a separate integration stage, keeping on-disk compatibility decoupled from emulator internals.
+- The locked desktop build shares the leaf's Rust sources by path. The session compiles the wire types, migration and timing rules. The shell compiles the manifest, container and isolated legacy reader against those same types and supplies the `StateArchive` implementation to the session. No runtime owner enters the format crate.
+
+## Desktop capture and restore
+
+The manual slots, offline auto-save and undo/redo entries use `.fn64save`. The private, build-specific boot cache and diagnostic checkpoints have a separate decoder. A file with a newer container or machine version is refused before replacement. Opening it never changes its bytes.
+
+The emulation thread polls `CaptureWait` at the ordinary frame pump's parks. The first clean park through field 300 is eligible, with a 10-second wall-time limit. A timed-out request returns `CaptureTimeout` without advancing, settling or reinstalling any guest owner. Gameplay may continue normally while the request waits. In particular, initial formatting of a blank save chip may delay the first capture.
+
+The ABI reuses the save-moment census predicates in `crates/fn64-abi/src/save_moment_census.rs`. The last VI must have completed presentation on this timeline, with no subsequent guest dispatch. Clocks and the CPU must be settled, SP halted, DP publications retired, PI and SI idle, chip writes complete, and the renderer free of outstanding work and unresolved targets. Only consistent AI and VI events may remain. An installed extension needs its checkpoint at that same park. The exclusions and field mapping are recorded in `crates/fn64-save-format/disposition.toml`.
+
+The renderer reads back against a private RDRAM copy. The session projection in `crates/fn64-session/src/save_states/projection.rs` converts the current build's in-memory owner transfer to named F26 fields and separate media. The inverse builds a detached replacement before ABI validation and installation. A slot publishes the whole verified archive by staging and atomic rename. Load, undo and redo first publish a safety capture and back up changed player files. The runtime installs mounted media with the console. The desktop verifies its cartridge and port-one Pak files separately after install and retains recovery history if persistence fails.
 
 ## Container Format 1 (`.fn64save`)
 
@@ -43,12 +53,12 @@ A `.fn64save` file is a restricted pure-Rust ZIP32 archive (`CONTAINER_FORMAT = 
 
 1. `timing` — recorded CPU clock name, RDP retirement policy name, `predecessor`, and instruction/data cache tag arrays (`512` lines each)
 2. `cpu` — `pc`, `wide_pc`, VR4300 GPRs, `hi`/`lo`, `physical_fgrs`, `fcsr`, `ll_bit`, COP0 registers, and 32 TLB entries
-3. `clocks` — `sim_time`, `cpu_cycles`, `cpu_cycle_remainder`, and `cp0_count_phase`
+3. `clocks` — `sim_time`, `cp0_count`, `cp0_count_phase`, `cp0_compare`, and `cp0_timer_pending`
 4. `rcp` — MI, VI, AI (including `current_ai`/`queued_ai` and `PendingAi.paused_remaining`), PI (registers, transfer buffer, bus latch, status), RI, SI (registers, PIF RAM, `si_word_addr`/`si_word_data`), `DiagnosticRegisters`, SP registers/DMEM/IMEM/`SpDmaReadback`/`sp_semaphore`, and DPC registers
 5. `rsp` — `RspInterpreter` (`Reset`, `Exact`, or `HleCompatibility`)
 6. `rdp` — `work_drawing`, `renderer_present`, and optional `RdpRendererState` (image targets up to the 16 MiB RDP bus layout, scissor, tiles, TMEM, combiner/color/depth registers)
 7. `cart` — cartridge save chip kind and volatile `FlashRegisters` (raw persistent bytes sit in `media/cart.*`)
-8. `ports` — four controller port accessories, Controller Pak metadata (`bank_count`, `active_bank`), and `pending_swap` progress (raw Controller Pak bytes sit in `media/pak{1..4}.mpk`)
+8. `ports` — four accessories (`state`, `link`, `unlocked`, `motor_on`) and optional Pak metadata (`bank_count`, `active_bank`). The `Removed { insert, since }` and `Identified { motor_ready }` links carry swap progress. Raw Pak bytes sit in `media/pak{1..4}.mpk`.
 9. `rdram` — fixed 8 MiB RDRAM (`FixedBytes<8_388_608>`)
 10. `hidden` — `memory_present` and optional `HiddenRdpMemory` (`layout_bytes` up to 8 MiB and sparse 4,096-slot coverage pages)
 11. `residual` — explicit F26 residual compatibility fields (scheduler `events`, `vi_manager`, `controller_manager`, `rsp_boot_images`, `loaded_rsp_task`, `rsp_task_lineages`, `rsp_overlay_registers`, `renderer_residual` with `depth_surfaces`, etc.) tracked in `crates/fn64-save-format/disposition.toml`
@@ -79,7 +89,11 @@ All checked-in fixtures under `crates/fn64-save-format/fixtures/` contain **zero
 - The four historical legacy fixtures (`v1_fn64stat.fn64state`, `v1_fn64sta2.fn64state`, `v2_fn64sta2.fn64state`, `v25_fn64sta2.fn64state`) were emitted by the real writers at commits `ef8d212c8`, `926b1ecf3`, `a589d3876`, and `ea58d5163` running `fn64-session`'s own synthetic kernel with patterned synthetic cartridge saves and Controller Paks.
 - Every fixture is indexed with its SHA-256 digest, declared non-zero RDRAM regions, and expected recovered media hashes in `crates/fn64-save-format/fixtures/fixtures_manifest.toml`.
 
+The separate desktop replay fixture `crates/fn64-shell/src/save_states/session/tests/synthetic_v26.fn64save` captures the shell test's synthetic counter loop after its first NTSC field, with patterned EEPROM and a single Pak. The replay test checks all stored owner bytes on install. It runs 120 VI fields with the CPU parked, then compares two 120-field executions driven by guest CPU steps. The timeout control runs the same 300 fields with and without polling, dispatching the CPU after each field to invalidate that capture opportunity.
+
 ## Removable Legacy Dev-Save Recovery
+
+Select **Recover** on a damaged or development slot to copy verified in-game saves to a new `slot-N.recovered.fn64save`. For a standalone file, including one with a newer machine in a known container, run `fn64 recover-save <path>`. The command creates a sibling with the extension `.recovered.fn64save`. Neither route replaces an existing recovery or changes the source. The output holds media only. Unknown containers cannot be recovered. A damaged or truncated `machine.bin` leaves independently verified media available.
 
 `crates/fn64-save-format/src/legacy.rs` is an isolated, removable module that reads pre-release `.fn64state` files (`fn64stat` and `fn64sta2`, formats `1`, `2`, and `25`) read-only, far enough to extract cartridge saves (`EEPROM`/`SRAM`/`Flash`) and Controller Pak banks (ports 1..=4) into a fresh media-only `.fn64save` archive:
 

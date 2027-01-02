@@ -42,7 +42,7 @@
 
 use super::meta::{
     decode_file_with_meta, encode_file_with_meta, now_unix_ms, state_checksum,
-    verify_file_integrity_and_meta, verify_opened_file_integrity_and_meta, SlotMeta,
+    SlotMeta,
     MASTER_CLOCK_HZ,
 };
 use super::profile::SaveStatePolicy;
@@ -307,9 +307,10 @@ struct StagedEntry {
 }
 
 /// Undo + Redo history for one ROM, persisted atomically under
-/// `<states>/<rom-digest>/undo/{undo,redo}-<seq>.fn64state`.
+/// `<states>/<rom-digest>/undo/{undo,redo}-<seq>.fn64save`.
 #[derive(Clone, Debug)]
 pub struct UndoRing {
+    archive: super::Archive,
     directory: PathBuf,
     rom_sha256: [u8; 32],
     policy: SaveStatePolicy,
@@ -336,6 +337,7 @@ impl UndoRing {
             directory,
             rom_sha256,
             policy,
+            archive: None,
             confined_dir: None,
             undo_entries: VecDeque::new(),
             redo_entries: VecDeque::new(),
@@ -344,24 +346,28 @@ impl UndoRing {
         }
     }
 
-    pub(super) fn open_confined(
-        directory: PathBuf,
-        rom_sha256: [u8; 32],
-        policy: SaveStatePolicy,
-        confined_dir: Arc<files::PinnedStateDir>,
-    ) -> Self {
-        let mut ring = Self {
-            directory,
-            rom_sha256,
-            policy,
-            confined_dir: Some(confined_dir),
-            undo_entries: VecDeque::new(),
-            redo_entries: VecDeque::new(),
-            next_seq: 1,
-            other_versions: 0,
-        };
+    pub(super) fn open_for_slots(slots: &super::StateSlots) -> Self {
+        let mut ring =
+            Self::new_with_policy(slots.undo_dir(), slots.rom_sha256, slots.policy.clone());
+        ring.confined_dir = slots.confined_undo_dir.clone();
+        ring.archive = slots.archive;
         ring.reload_from_disk();
         ring
+    }
+
+    fn checksum(&self, bytes: &[u8]) -> Result<[u8; 32], StateFileError> {
+        if self.archive.is_some() {
+            Ok(Sha256::digest(bytes).into())
+        } else {
+            state_checksum(bytes).ok_or(StateFileError::Damaged)
+        }
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
+        match self.archive {
+            Some(codec) => codec.decode(self.rom_sha256, bytes),
+            None => decode_file_with_meta(self.rom_sha256, bytes),
+        }
     }
 
     /// Open an existing undo directory (if present). Deletes and moves nothing:
@@ -402,12 +408,16 @@ impl UndoRing {
         };
         for name in entry_names {
             for (kind, entries) in &mut found {
-                let Some(seq) = parse_seq_name(&name, *kind) else {
+                let Some(seq) = parse_seq_name(&name, *kind, self.archive) else {
                     continue;
                 };
                 match self.verify(*kind, seq) {
                     Ok((meta, _)) => entries.push(UndoEntry { seq, meta }),
-                    Err(StateFileError::OtherFormat { .. }) => self.other_versions += 1,
+                    Err(
+                        StateFileError::OtherFormat { .. }
+                        | StateFileError::NewerVersion { .. }
+                        | StateFileError::Development,
+                    ) => self.other_versions += 1,
                     Err(_) => {}
                 }
             }
@@ -464,12 +474,12 @@ impl UndoRing {
         self.path_for_kind(StackKind::Redo, seq)
     }
 
-    fn file_name_for_kind(kind: StackKind, seq: u64) -> String {
-        format!("{}{seq}.fn64state", kind.prefix())
+    fn file_name_for_kind(&self, kind: StackKind, seq: u64) -> String {
+        format!("{}{seq}.{}", kind.prefix(), super::extension(self.archive))
     }
 
     fn path_for_kind(&self, kind: StackKind, seq: u64) -> PathBuf {
-        self.directory.join(Self::file_name_for_kind(kind, seq))
+        self.directory.join(self.file_name_for_kind(kind, seq))
     }
 
     fn sync_directory(&self) {
@@ -482,7 +492,7 @@ impl UndoRing {
 
     fn remove_entry_file(&self, kind: StackKind, seq: u64) -> bool {
         if let Some(dir) = &self.confined_dir {
-            dir.unlink(&Self::file_name_for_kind(kind, seq)).is_ok()
+            dir.unlink(&self.file_name_for_kind(kind, seq)).is_ok()
         } else {
             std::fs::remove_file(self.path_for_kind(kind, seq)).is_ok()
         }
@@ -613,13 +623,13 @@ impl UndoRing {
         seq: u64,
     ) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
         let bytes = self.read_entry_bytes(kind, seq)?;
-        decode_file_with_meta(self.rom_sha256, &bytes)
+        self.decode(&bytes)
     }
 
     fn read_entry_bytes(&self, kind: StackKind, seq: u64) -> Result<Vec<u8>, StateFileError> {
         if let Some(dir) = &self.confined_dir {
             let file = dir
-                .open_read(&Self::file_name_for_kind(kind, seq))
+                .open_read(&self.file_name_for_kind(kind, seq))
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::NotFound => StateFileError::Empty,
                     _ => error.into(),
@@ -632,6 +642,16 @@ impl UndoRing {
             Ok(bytes)
         } else {
             read_regular_file(&self.path_for_kind(kind, seq))
+        }
+    }
+
+    fn safety_capture(
+        &self,
+    ) -> fn() -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError> {
+        if self.archive.is_some() {
+            fn64_abi::save_state::capture_detached
+        } else {
+            fn64_abi::save_state::capture_with_extension
         }
     }
 
@@ -665,7 +685,7 @@ impl UndoRing {
             target_extension,
             StackKind::Undo,
             safety_meta,
-            fn64_abi::save_state::capture_with_extension,
+            self.safety_capture(),
             before_apply_backup,
         )?;
         let entry = staged.entry.clone();
@@ -710,7 +730,7 @@ impl UndoRing {
         self.step_history(
             StackKind::Undo,
             safety_meta,
-            fn64_abi::save_state::capture_with_extension,
+            self.safety_capture(),
             save_files,
         )
     }
@@ -743,7 +763,7 @@ impl UndoRing {
         self.step_history(
             StackKind::Redo,
             safety_meta,
-            fn64_abi::save_state::capture_with_extension,
+            self.safety_capture(),
             save_files,
         )
     }
@@ -799,6 +819,9 @@ impl UndoRing {
                 Err(error) => {
                     match error {
                         StateFileError::OtherFormat { .. }
+                        | StateFileError::NewerVersion { .. }
+                        | StateFileError::Development
+                        | StateFileError::Timing(_)
                         | StateFileError::MemoryRulesMismatch
                         | StateFileError::ModProfileMismatch
                         | StateFileError::ExtensionMismatch => unrestorable += 1,
@@ -967,13 +990,16 @@ impl UndoRing {
             StackKind::Undo => self.redo_entries.len() as u64,
             StackKind::Redo => 0,
         };
-        let bytes = encode_file_with_meta(self.rom_sha256, &meta, payload);
-        let state_checksum = state_checksum(&bytes).expect("a file just encoded has a header");
+        let bytes = match self.archive {
+            Some(codec) => codec.encode(self.rom_sha256, &meta, payload)?,
+            None => encode_file_with_meta(self.rom_sha256, &meta, payload),
+        };
+        let state_checksum = self.checksum(&bytes)?;
         loop {
             let first_reserved_seq = self.free_seqs(moved_below + 1)?;
             let seq = first_reserved_seq + moved_below;
             let write_res = if let Some(dir) = &self.confined_dir {
-                dir.write_new(&Self::file_name_for_kind(kind, seq), &bytes)
+                dir.write_new(&self.file_name_for_kind(kind, seq), &bytes)
             } else {
                 let path = self.path_for_kind(kind, seq);
                 files::write_new(&path, &bytes)
@@ -1014,7 +1040,7 @@ impl UndoRing {
         if let Some(dir) = &self.confined_dir {
             [StackKind::Undo, StackKind::Redo]
                 .into_iter()
-                .any(|kind| dir.entry_exists(&Self::file_name_for_kind(kind, seq)))
+                .any(|kind| dir.entry_exists(&self.file_name_for_kind(kind, seq)))
         } else {
             [StackKind::Undo, StackKind::Redo]
                 .into_iter()
@@ -1076,8 +1102,8 @@ impl UndoRing {
     /// taken or cannot be made; the file then keeps only its old one.
     fn link(&self, old: &SeenFile, new: &SeenFile) -> bool {
         if let Some(dir) = &self.confined_dir {
-            let old_name = Self::file_name_for_kind(old.kind, old.seq);
-            let new_name = Self::file_name_for_kind(new.kind, new.seq);
+            let old_name = self.file_name_for_kind(old.kind, old.seq);
+            let new_name = self.file_name_for_kind(new.kind, new.seq);
             dir.link_new(&old_name, &new_name).is_ok()
         } else {
             let [old, new] = [old, new].map(|file| self.path_for_kind(file.kind, file.seq));
@@ -1199,20 +1225,20 @@ impl UndoRing {
         self.trim(kind);
     }
 
-    /// Check a file's regular type, header and SHA-256 without inflating it.
+    /// Verify file type and contents through the selected archive reader.
     fn verify(&self, kind: StackKind, seq: u64) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
         if let Some(dir) = &self.confined_dir {
             let file = dir
-                .open_read(&Self::file_name_for_kind(kind, seq))
+                .open_read(&self.file_name_for_kind(kind, seq))
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::NotFound => StateFileError::Empty,
                     _ => error.into(),
                 })?;
-            verify_opened_file_integrity_and_meta(self.rom_sha256, file)
+            super::verify(self.archive, self.rom_sha256, file)
         } else {
             let path = self.path_for_kind(kind, seq);
             require_regular_file(&path)?;
-            verify_file_integrity_and_meta(self.rom_sha256, &path)
+            super::verify(self.archive, self.rom_sha256, std::fs::File::open(path)?)
         }
     }
 
@@ -1223,17 +1249,17 @@ impl UndoRing {
         seq: u64,
     ) -> Result<(SlotMeta, LoadableState, [u8; 32]), StateFileError> {
         let bytes = self.read_entry_bytes(kind, seq)?;
-        let (meta, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
+        let (meta, payload) = self.decode(&bytes)?;
         super::check_save_state_policy(&meta, &self.policy)?;
-        let checksum = state_checksum(&bytes).ok_or(StateFileError::Damaged)?;
+        let checksum = self.checksum(&bytes)?;
         let state = LoadableState::decode(&payload).map_err(|_| StateFileError::Damaged)?;
         Ok((meta, state, checksum))
     }
 
     /// What the entry holds on disk at this moment, or `None` if the file is
     /// not usable. The file is hashed on every call and its metadata policy is
-    /// re-validated even when the checksum cache hits; its session is inflated
-    /// only if those bytes were not read before.
+    /// re-validated even when the checksum cache hits. The detached session
+    /// is reconstructed only if those bytes were not read before.
     fn usable_now(&mut self, kind: StackKind, idx: usize) -> Option<Contents> {
         let held = &self.stack(kind)[idx];
         let seq = held.entry.seq;
@@ -1368,10 +1394,11 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, StateFileError> {
 
 /// The sequence number in a name exactly as [`UndoRing::path_for_kind`] writes
 /// it. Any other spelling would name a different file when read back.
-fn parse_seq_name(name: &str, kind: StackKind) -> Option<u64> {
+fn parse_seq_name(name: &str, kind: StackKind, archive: super::Archive) -> Option<u64> {
     let digits = name
         .strip_prefix(kind.prefix())?
-        .strip_suffix(".fn64state")?;
+        .strip_suffix(super::extension(archive))?
+        .strip_suffix('.')?;
     let seq = digits.parse::<u64>().ok()?;
     (seq <= MAX_SEQ && seq.to_string() == digits).then_some(seq)
 }

@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use flate2::read::ZlibDecoder;
+use super::compression::read::ZlibDecoder;
 use sha2::{Digest, Sha256};
 
 use crate::container::{write_archive, ContainerError, MediaItem, SaveArchiveBuilder};

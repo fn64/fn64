@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Dedicated offline auto-save filename stored beside `slot-{1..4}.fn64state`
+/// Dedicated offline auto-save filename stored beside `slot-{1..4}.fn64save`
 /// so periodic and exit auto-saves never overwrite manual slots.
 #[allow(dead_code)]
-pub const AUTO_SAVE_FILE_NAME: &str = "auto.fn64state";
+pub const AUTO_SAVE_FILE_NAME: &str = "auto.fn64save";
 
 /// Default periodic auto-save interval (5 minutes).
 #[allow(dead_code)]
@@ -493,19 +493,23 @@ pub fn age(saved_at: SystemTime, now: SystemTime) -> String {
 #[cfg(fn64_runtime_rom)]
 pub use session::{locked_out, Restore, SaveStates};
 #[cfg(fn64_runtime_rom)]
+pub(crate) mod archive;
+#[cfg(fn64_runtime_rom)]
 #[allow(unused_imports)]
 pub use session::AutoSaveSlot;
 
 #[cfg(fn64_runtime_rom)]
 mod session {
+    use super::archive::Desktop;
     use super::*;
     use crate::save_file::ControllerPakFile;
     use fn64_boot_harness::pinned_dir::{Access, PinnedDir, Staged};
     #[cfg(test)]
     use fn64_session::save_states::capture_session;
+    use fn64_session::save_states::{read_bounded, CaptureWait, StateArchive};
     use fn64_session::save_states::{
-        capture_session_with_extension, check_save_state_policy, decode_file_with_meta,
-        encode_file_with_meta, prepare_extension_restore_from_meta, read_file_meta,
+        capture_session_with_extension, check_save_state_policy,
+        prepare_extension_restore_from_meta,
         validate_extension_checkpoint_policy, validate_slot_meta_policy, write_atomically,
         InGameSaves, LoadableState, ModProfileStatePolicy, SaveBlocker, SaveFiles, SaveStateError,
         SaveStatePolicy, SlotMeta, SlotSummary, StateFileError, StateSlots, StatesLock,
@@ -525,8 +529,8 @@ mod session {
     const CONFINED_AUTO_SAVE_UNAVAILABLE: &str =
         "Auto-save is unavailable in confined or unbacked save-state directories.";
 
-    /// Dedicated atomic storage for `<states>/<rom-digest>/auto.fn64state`,
-    /// completely isolated from manual `slot-{1..4}.fn64state`.
+    /// Dedicated atomic storage for `<states>/<rom-digest>/auto.fn64save`,
+    /// completely isolated from manual `slot-{1..4}.fn64save`.
     #[derive(Clone, Debug)]
     pub struct AutoSaveSlot {
         rom_dir: PathBuf,
@@ -572,34 +576,43 @@ mod session {
         }
 
         /// Encode metadata (including 160x120 thumbnail) + compressed payload
-        /// and publish atomically to `auto.fn64state`.
+        /// and publish atomically to `auto.fn64save`.
         pub fn write_with_meta(&self, meta: &SlotMeta, payload: &[u8]) -> Result<(), StateFileError> {
-            let encoded = encode_file_with_meta(self.rom_sha256, meta, payload);
-            fn64_session::save_states::archive_other_format(self.rom_sha256, &self.path())?;
+            match std::fs::File::open(self.path()) {
+                Ok(file) => {
+                    Desktop.metadata(self.rom_sha256, &read_bounded(file)?)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let encoded = Desktop.encode(self.rom_sha256, meta, payload)?;
             write_atomically(&self.path(), &encoded)?;
             Ok(())
         }
 
-        /// Read and verify `auto.fn64state`, returning its metadata (with
+        /// Read and verify `auto.fn64save`, returning its metadata (with
         /// embedded thumbnail) and decompressed session payload.
         pub fn read_with_meta(&self) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
             let path = self.path();
-            let bytes = std::fs::read(&path).map_err(|error| match error.kind() {
+            let file = std::fs::File::open(&path).map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => StateFileError::Empty,
                 _ => StateFileError::Io(error),
             })?;
-            decode_file_with_meta(self.rom_sha256, &bytes)
+            Desktop.decode(self.rom_sha256, &read_bounded(file)?)
         }
 
-        /// Read only the header and metadata (including embedded thumbnail) of
-        /// `auto.fn64state` without inflating the saved RDRAM payload.
+        /// Verify the archive before offering the card for console restore.
         pub fn summary(&self) -> Option<BoardSlot> {
             let path = self.path();
             if !path.is_file() {
                 return None;
             }
             let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
-            match read_file_meta(self.rom_sha256, &path) {
+            match std::fs::File::open(&path)
+                .map_err(StateFileError::from)
+                .and_then(read_bounded)
+                .and_then(|bytes| Desktop.metadata(self.rom_sha256, &bytes))
+            {
                 Ok(meta) => {
                     let unloadable_reason =
                         validate_slot_meta_policy(&meta, live_rules, &self.policy)
@@ -640,6 +653,7 @@ mod session {
     /// Suffix of the save files a load is about to replace.
     const BACKUP_SUFFIX: &str = ".pre-load.bak";
 
+    #[derive(Clone, Copy)]
     pub enum Restore {
         Slot(StateSlot),
         Undo,
@@ -648,6 +662,20 @@ mod session {
 
     /// Fields between two looks at whether a loaded save reached its files.
     const STORED_CHECK_FIELDS: u32 = 60;
+
+    #[derive(Clone, Copy)]
+    enum Request {
+        Save(StateSlot),
+        Load(Restore),
+        AutoSave,
+        AutoLoad,
+    }
+
+    struct PendingCapture {
+        wait: CaptureWait,
+        request: Request,
+        thumbnail: Option<Thumbnail>,
+    }
 
     struct PendingAutoWrite {
         board_slot: BoardSlot,
@@ -667,6 +695,7 @@ mod session {
         writer: Option<(StateSlot, BoardSlot, JoinHandle<Result<(), StateFileError>>)>,
         /// Background compression and atomic disk write of the last auto-save.
         auto_writer: Option<PendingAutoWrite>,
+        pending_capture: Option<PendingCapture>,
         fields_since_stored_check: u32,
         /// `None` only in tests, which open one folder several times.
         _lock: Option<StatesLock>,
@@ -718,7 +747,7 @@ mod session {
             controller_pak: Weak<ControllerPakFile>,
             policy: SaveStatePolicy,
         ) -> Self {
-            let slots = lock.slots().with_policy(policy);
+            let slots = lock.slots().with_policy(policy).with_archive(&Desktop);
             Self::new_inner(slots, cartridge_save, controller_pak, false, Some(lock))
         }
 
@@ -730,7 +759,10 @@ mod session {
             controller_pak: Weak<ControllerPakFile>,
             policy: SaveStatePolicy,
         ) -> Result<Self, StatesLockError> {
-            let slots = lock.slots_confined()?.with_policy(policy);
+            let slots = lock
+                .slots_confined()?
+                .with_policy(policy)
+                .with_archive(&Desktop);
             Ok(Self::new_inner(
                 slots,
                 cartridge_save,
@@ -790,6 +822,7 @@ mod session {
                 board,
                 writer: None,
                 auto_writer: None,
+                pending_capture: None,
                 fields_since_stored_check: 0,
                 _lock: lock,
             }
@@ -857,7 +890,7 @@ mod session {
                 .set_history_note(other_versions_note(self.undo.other_versions()));
         }
 
-        /// Path of the dedicated offline Auto-Save file (`auto.fn64state`), or
+        /// Path of the dedicated offline Auto-Save file (`auto.fn64save`), or
         /// `None` when auto-save is disabled (confined or unbacked directory).
         #[allow(dead_code)]
         pub fn auto_save_path(&self) -> Option<PathBuf> {
@@ -865,7 +898,7 @@ mod session {
         }
 
         /// Capture the live session on the session thread and offload zlib
-        /// compression + atomic `.tmp` + fsync + rename of `auto.fn64state` to
+        /// compression + atomic `.tmp` + fsync + rename of `auto.fn64save` to
         /// a background worker thread so periodic auto-save never stalls frame
         /// pacing. Leaves manual Slots 1–4 untouched and refuses during online
         /// matches or confined/unbacked directories.
@@ -882,7 +915,10 @@ mod session {
                 return false;
             };
             self.finish();
-            let (payload, extension_checkpoint) = match capture_session_with_extension() {
+            if self.defer(Request::AutoSave, &thumbnail) {
+                return true;
+            }
+            let (payload, extension_checkpoint) = match self.capture() {
                 Ok(captured) => captured,
                 Err(error) => {
                     if let SaveStateError::Unsupported(reason) = error {
@@ -1024,6 +1060,14 @@ mod session {
                 return false;
             }
             self.finish();
+            if self
+                .auto_save
+                .as_ref()
+                .is_some_and(|slot| slot.summary().is_some_and(|info| info.loadable))
+                && self.defer(Request::AutoLoad, &safety_thumbnail)
+            {
+                return false;
+            }
             let loaded = self.try_load_auto(safety_thumbnail);
             self.board.finish_transition();
             match &loaded {
@@ -1104,12 +1148,109 @@ mod session {
                 .set_live_play_time(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
         }
 
+        fn capture(
+            &self,
+        ) -> Result<
+            (
+                Vec<u8>,
+                Option<fn64_session::save_states::ExtensionCheckpoint>,
+            ),
+            SaveStateError,
+        > {
+            if self.slots.uses_archive() {
+                fn64_abi::save_state::capture_detached()
+            } else {
+                capture_session_with_extension()
+            }
+        }
+
+        fn defer(&mut self, request: Request, thumbnail: &Option<Thumbnail>) -> bool {
+            if !self.slots.uses_archive() {
+                return false;
+            }
+            if self.pending_capture.is_some() {
+                if matches!(request, Request::Load(_) | Request::AutoLoad) {
+                    self.board.finish_transition();
+                }
+                self.board
+                    .post("Waiting for the previous save request.".into(), true);
+                return true;
+            }
+            let wait = CaptureWait::default();
+            match wait.ready() {
+                Ok(true) => return false,
+                Ok(false) => {
+                    if let Request::Save(slot) = request {
+                        self.board
+                            .set_pending_slot(Some((slot, PendingSlotOp::Saving)));
+                    }
+                    self.pending_capture = Some(PendingCapture {
+                        wait,
+                        request,
+                        thumbnail: thumbnail.clone(),
+                    });
+                }
+                Err(error) => self.capture_failed(error),
+            }
+            true
+        }
+
+        fn capture_failed(&self, error: SaveStateError) {
+            self.board.set_pending_slot(None);
+            self.board.finish_transition();
+            self.board.post(player_slot_error(&error), true);
+        }
+
+        /// Run after the ordinary pump returns, while its final VI park still
+        /// belongs to this timeline. A waiting request never drives the guest.
+        pub fn poll_capture(&mut self, perf: &mut crate::perf::Recorder) -> bool {
+            let Some(pending) = self.pending_capture.take() else {
+                return false;
+            };
+            match pending.wait.ready() {
+                Ok(false) => self.pending_capture = Some(pending),
+                Err(error) => self.capture_failed(error),
+                Ok(true) => match pending.request {
+                    Request::Save(slot) => self.save(slot, pending.thumbnail),
+                    Request::Load(what) => return self.restore(what, pending.thumbnail, perf),
+                    Request::AutoSave => {
+                        self.save_auto(pending.thumbnail, false);
+                    }
+                    Request::AutoLoad => {
+                        if self.load_auto(pending.thumbnail, false) {
+                            perf.loaded();
+                            return true;
+                        }
+                    }
+                },
+            }
+            false
+        }
+
+        fn recover(&self, slot: StateSlot) -> Result<String, StateFileError> {
+            let slot = session_slot(slot);
+            let source = self.slots.recovery_source(slot)?;
+            let (output, partial) = archive::recover(&source, Some(self.slots.rom_sha256()))?;
+            let name = self.slots.publish_recovery(slot, &output)?;
+            let detail = if partial {
+                " Some media could not be recovered."
+            } else {
+                ""
+            };
+            Ok(format!(
+                "In-game save copied to {name}.{detail} Original unchanged."
+            ))
+        }
+
         /// Capture the session now and write it to `slot` in the background.
         pub fn save(&mut self, slot: StateSlot, thumbnail: Option<Thumbnail>) {
             self.finish();
+            if self.defer(Request::Save(slot), &thumbnail) {
+                return;
+            }
             self.board
                 .set_pending_slot(Some((slot, PendingSlotOp::Saving)));
-            match capture_session_with_extension() {
+            match self.capture() {
                 Ok((payload, extension_checkpoint)) => {
                     let saved_at = SystemTime::now();
                     let play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
@@ -1150,6 +1291,35 @@ mod session {
             thumbnail: Option<Thumbnail>,
             perf: &mut crate::perf::Recorder,
         ) -> bool {
+            self.finish();
+            let needs_capture = match request {
+                Restore::Slot(slot) => {
+                    use fn64_ui::couch::UnloadableReason;
+                    let info = self.board.snapshot().slots[slot.index()].clone();
+                    if info.as_ref().is_some_and(|slot| {
+                        matches!(
+                            slot.unloadable_reason,
+                            Some(UnloadableReason::Development | UnloadableReason::Damaged)
+                        )
+                    }) {
+                        self.board.finish_transition();
+                        match self.recover(slot) {
+                            Ok(message) => self.board.post(message, false),
+                            Err(error) => self.report_failed("recover", slot, &error),
+                        }
+                        return false;
+                    }
+                    self.slots
+                        .read_meta(session_slot(slot))
+                        .and_then(|meta| check_save_state_policy(&meta, self.slots.policy()))
+                        .is_ok()
+                }
+                Restore::Undo => !self.undo.is_empty(),
+                Restore::Redo => self.undo.has_redo(),
+            };
+            if needs_capture && self.defer(Request::Load(request), &thumbnail) {
+                return false;
+            }
             let restored = match request {
                 Restore::Slot(slot) => self.load(slot, thumbnail),
                 Restore::Undo => self.undo_load(thumbnail),
@@ -1607,6 +1777,8 @@ mod session {
         use fn64_ui::couch::UnloadableReason;
         match error {
             StateFileError::OtherFormat { .. } => UnloadableReason::OlderVersion,
+            StateFileError::Development => UnloadableReason::Development,
+            StateFileError::NewerVersion { .. } => UnloadableReason::NewerVersion,
             StateFileError::MemoryRulesMismatch => UnloadableReason::DifferentCheats,
             StateFileError::ModProfileMismatch => UnloadableReason::DifferentModProfile,
             StateFileError::ExtensionMismatch | StateFileError::ExtensionMetadataRequired => {
@@ -1674,6 +1846,8 @@ mod session {
                 file_err,
                 StateFileError::NotAState
                     | StateFileError::OtherFormat { .. }
+                    | StateFileError::Development
+                    | StateFileError::NewerVersion { .. }
                     | StateFileError::OtherRom
                     | StateFileError::MemoryRulesMismatch
                     | StateFileError::ModProfileMismatch
@@ -1922,6 +2096,7 @@ mod session {
         mod lock;
         mod random;
         mod recovery;
+        mod v26;
 
         use super::*;
         use fn64_session::save_states::write_atomically;
@@ -2298,7 +2473,7 @@ mod session {
                 while states.board().take_notice().is_some() {}
 
                 // Corrupt payload of newest undo file (undo-2).
-                let damaged_path = slots.undo_dir().join("undo-2.fn64state");
+                let damaged_path = slots.undo_dir().join("undo-2.checkpoint");
                 let mut raw = std::fs::read(&damaged_path).expect("read undo-2");
                 let last = raw.len() - 1;
                 raw[last] ^= 0xff;
@@ -2779,29 +2954,25 @@ mod session {
         }
 
         #[test]
-        fn incompatible_auto_save_is_archived_before_replacement() {
+        fn future_auto_save_is_refused_before_replacement() {
+            use sha2::Digest;
             let root = tempfile::tempdir().unwrap();
-            let slot =
-                AutoSaveSlot::try_new(root.path().into(), [7; 32], Default::default()).unwrap();
-            let meta = SlotMeta::default();
-            let mut old = encode_file_with_meta([7; 32], &meta, &[1; 512]);
-            let version = fn64_abi::save_state::FORMAT_VERSION - 1;
-            old[8..12].copy_from_slice(&version.to_le_bytes());
-            std::fs::write(slot.path(), &old).unwrap();
-            slot.write_with_meta(&meta, &[2]).unwrap();
-            slot.write_with_meta(&meta, &[3]).unwrap();
-            let archive = std::fs::read_dir(root.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path != &slot.path())
-                .unwrap();
-            assert_eq!(std::fs::read(&archive).unwrap(), old);
-            assert_eq!(slot.read_with_meta().unwrap().1, [3]);
-            std::fs::write(&archive, [9]).unwrap();
-            std::fs::write(slot.path(), &old).unwrap();
-            assert!(slot.write_with_meta(&meta, &[4]).is_err());
-            assert_eq!(std::fs::read(slot.path()).unwrap(), old);
-            assert_eq!(std::fs::read(archive).unwrap(), [9]);
+            let future =
+                include_bytes!("../../fn64-save-format/fixtures/v99_future_machine.fn64save");
+            let rom = sha2::Sha256::digest(b"fn64-synthetic-test-cartridge-v1").into();
+            let slot = AutoSaveSlot::try_new(root.path().into(), rom, Default::default()).unwrap();
+            std::fs::write(slot.path(), future).unwrap();
+            assert!(matches!(
+                slot.read_with_meta(),
+                Err(StateFileError::NewerVersion { .. })
+            ));
+            assert!(matches!(
+                slot.write_with_meta(&SlotMeta::default(), &[]),
+                Err(StateFileError::NewerVersion { .. })
+            ));
+            let after = std::fs::read(slot.path()).unwrap();
+            assert_eq!(sha2::Sha256::digest(&after), sha2::Sha256::digest(future));
+            assert_eq!(after, future.as_slice());
         }
 
         #[test]
@@ -2854,7 +3025,7 @@ mod session {
                         .unwrap()
                         .join(AUTO_SAVE_FILE_NAME)
                         .exists(),
-                    "confined refusal must not write unconfined auto.fn64state"
+                    "confined refusal must not write unconfined auto.fn64save"
                 );
             });
         }
