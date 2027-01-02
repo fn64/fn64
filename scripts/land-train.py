@@ -292,24 +292,68 @@ def real_failing_jobs(jobs):
 
 
 def _scheduled_failure_push_workflows(red_rec):
-    """When a failed scheduled-main.yml run failed exclusively in jobs covered by push
-    workflows (`ci / ...` or `portable / ...`), return the set of those push workflow
-    filenames; otherwise return None so sanitizers, startup failures, timeouts, unknown
-    jobs, or unreadable job lists are never superseded by push CI."""
+    """When a failed scheduled-main.yml run had a green `sanitizers` job AND failed
+    exclusively with strict `conclusion == 'failure'` in jobs covered by push workflows
+    (`ci / ...` or `portable / ...`), return the set of those push workflow filenames.
+    Otherwise return None so missing/cancelled/skipped/failed sanitizers, timeouts,
+    startup failures, cancelled/unknown jobs, or unreadable job lists NEVER supersede."""
     if not isinstance(red_rec, dict) or red_rec.get("conclusion") != "failure":
         return None
-    if red_rec.get("jobs_err") or not red_rec.get("failing_jobs"):
+    if red_rec.get("jobs_err"):
+        return None
+    all_jobs = red_rec.get("all_jobs")
+    if not isinstance(all_jobs, list) or not all_jobs:
+        return None
+    san_jobs = [j for j in all_jobs if isinstance(j, dict) and "sanitizer" in str(j.get("name") or "").lower()]
+    if not san_jobs:
+        return None
+    if any(
+        (j.get("status") or "").lower() != "completed" or (j.get("conclusion") or "").lower() != "success"
+        for j in san_jobs
+    ):
         return None
     needed = set()
-    for job in red_rec["failing_jobs"]:
-        name = str(job.get("name") or "")
-        if name.startswith("ci / "):
-            needed.add("ci.yml")
-        elif name.startswith("portable / "):
-            needed.add("portable-tests.yml")
-        else:
+    for job in all_jobs:
+        if not isinstance(job, dict):
             return None
+        name = str(job.get("name") or "")
+        status = (job.get("status") or "").lower()
+        conclusion = (job.get("conclusion") or "").lower()
+        if CI_TRACKED_MARKER in name:
+            continue
+        if conclusion in CI_GREEN_CONCLUSIONS and status == "completed":
+            continue
+        if conclusion == "skipped" and status == "completed":
+            if name.startswith("ci / ") or name.startswith("portable / "):
+                continue
+            return None
+        if conclusion == "failure" and status == "completed":
+            if name.startswith("ci / "):
+                needed.add("ci.yml")
+                continue
+            if name.startswith("portable / "):
+                needed.add("portable-tests.yml")
+                continue
+            return None
+        return None
     return needed or None
+
+
+def _commit_ancestry_allows_supersede(older_sha, newer_sha, repo_cwd):
+    """When both commits exist locally in repo_cwd, require older_sha to be a strict
+    ancestor of newer_sha so an unrelated or out-of-order push run cannot supersede
+    a scheduled failure."""
+    if not older_sha or not newer_sha or older_sha == newer_sha:
+        return False
+    if not repo_cwd:
+        return True
+    if not (re.fullmatch(r"[0-9a-f]{40}", older_sha) and re.fullmatch(r"[0-9a-f]{40}", newer_sha)):
+        return True
+    has_old = git("cat-file", "-e", f"{older_sha}^{{commit}}", cwd=repo_cwd, check=False).returncode == 0
+    has_new = git("cat-file", "-e", f"{newer_sha}^{{commit}}", cwd=repo_cwd, check=False).returncode == 0
+    if not (has_old and has_new):
+        return True
+    return git("merge-base", "--is-ancestor", older_sha, newer_sha, cwd=repo_cwd, check=False).returncode == 0
 
 
 def evaluate_main_ci(
@@ -320,6 +364,7 @@ def evaluate_main_ci(
     limit=CI_RUN_LIMIT,
     allow_red_ci=False,
     main_head=None,
+    repo_cwd=None,
     runner=None,
     timeout=CI_GH_TIMEOUT_S,
     retries=CI_GH_RETRIES,
@@ -414,6 +459,7 @@ def evaluate_main_ci(
             "conclusion": conclusion or "unknown",
             "url": url,
             "failing_jobs": real_bad,
+            "all_jobs": jobs,
             "jobs_err": jobs_err,
         }
 
@@ -492,6 +538,9 @@ def evaluate_main_ci(
                 and bool(push_verdicts[pwf][0].get("headSha"))
                 and str(push_verdicts[pwf][0].get("headSha") or "") != sched_sha
                 and _run_sort_key(push_verdicts[pwf][0]) > _run_sort_key(sched_sel)
+                and _commit_ancestry_allows_supersede(
+                    sched_sha, str(push_verdicts[pwf][0].get("headSha") or ""), repo_cwd
+                )
                 for pwf in required_push
             )
         )
@@ -903,6 +952,27 @@ def card_number(value):
     return number
 
 
+def _valid_hd_hash_list(hashes):
+    return (
+        isinstance(hashes, list)
+        and len(hashes) == 5
+        and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) is not None for h in hashes)
+    )
+
+
+def _valid_hd_hash_map(hd_hashes):
+    return (
+        isinstance(hd_hashes, dict)
+        and bool(hd_hashes)
+        and all(
+            isinstance(name, str)
+            and HD_PICTURE_CHANGE.fullmatch(name) is not None
+            and _valid_hd_hash_list(hashes)
+            for name, hashes in hd_hashes.items()
+        )
+    )
+
+
 class FlagshipPolicy:
     """The train runs standalone. Keep the signing and admission rules together here."""
 
@@ -965,7 +1035,7 @@ class FlagshipPolicy:
             fh.flush()
             os.fsync(fh.fileno())
 
-    def pin(self, panel, baseline, *, head=None, allow_bootstrap=False, reason=None):
+    def pin(self, panel, baseline, *, head=None, allow_bootstrap=False, reason=None, on_commit=None):
         audit_entry = None
         with self.edit(initialize=True) as state:
             was_pinned = "panel_sha256" in state and "baseline_sha256" in state
@@ -980,6 +1050,8 @@ class FlagshipPolicy:
                 if head is not None and not allow_bootstrap and not self.commit_on_origin_main(head):
                     raise ValueError("initial baseline pin requires a commit reachable from origin/main (or --bootstrap when absent)")
                 action = "bootstrap"
+            if on_commit is not None:
+                on_commit(dict(state), was_pinned)
             state.update(panel_sha256=panel, baseline_sha256=baseline)
             if head is not None:
                 state["baseline_head"] = head
@@ -1037,12 +1109,14 @@ class FlagshipPolicy:
                                     for name, delta in limits.items())
 
     @staticmethod
-    def covers_hd_picture_changes(grants, scenes):
-        return bool(scenes) and all(
-            isinstance(name, str)
-            and HD_PICTURE_CHANGE.fullmatch(name) is not None
-            and any(name in (g.get("scenes") or ()) for g in grants)
-            for name in scenes
+    def covers_hd_picture_changes(grants, hd_hashes):
+        return _valid_hd_hash_map(hd_hashes) and all(
+            any(
+                isinstance(g.get("hd_picture_hashes"), dict)
+                and g["hd_picture_hashes"].get(name) == hashes
+                for g in grants
+            )
+            for name, hashes in hd_hashes.items()
         )
 
     @staticmethod
@@ -1067,10 +1141,11 @@ class FlagshipPolicy:
             grants = [w for w in self.active(state, head) if w["limits"].keys() & limits.keys()]
             return grants if self.covers(grants, limits) else []
 
-    def authorize_hd_picture_change(self, head, scenes, request):
-        ordered = sorted(set(scenes))
-        if not ordered or not all(isinstance(name, str) and HD_PICTURE_CHANGE.fullmatch(name) for name in ordered):
+    def authorize_hd_picture_change(self, head, hd_hashes, request):
+        if not _valid_hd_hash_map(hd_hashes):
             return []
+        normalized = {name: list(hd_hashes[name]) for name in sorted(hd_hashes)}
+        ordered = list(normalized)
         with self.edit() as state:
             if request:
                 number, reason = self.check_request(request)
@@ -1078,15 +1153,16 @@ class FlagshipPolicy:
                 bucket = state.setdefault("hd_picture_changes", {})
                 g = bucket.setdefault(number, dict(
                     card=number, reason=reason, issued=now, expires=now + WEEK, head=head,
-                    scenes=ordered, kind="hd_picture_change",
+                    scenes=ordered, hd_picture_hashes=normalized, kind="hd_picture_change",
                     panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
                 if g["reason"] != reason or g not in self.active_hd_picture_changes(state, head):
                     raise ValueError("expired or conflicting HD picture change grant")
             grants = [
                 g for g in self.active_hd_picture_changes(state, head)
-                if set(g.get("scenes") or ()) & set(ordered)
+                if isinstance(g.get("hd_picture_hashes"), dict)
+                and (g["hd_picture_hashes"].keys() & normalized.keys())
             ]
-            return grants if self.covers_hd_picture_changes(grants, ordered) else []
+            return grants if self.covers_hd_picture_changes(grants, normalized) else []
 
 
 def valid_flagship(card, head, run_id, policy=None):
@@ -1106,10 +1182,13 @@ def valid_flagship(card, head, run_id, policy=None):
         if not all(isinstance(f, str) for f in failures) or len(set(failures)) != len(failures):
             return False
         hd_grants = card.get("hd_picture_changes")
+        hd_hashes = card.get("hd_picture_hashes")
         if hd_grants is not None and not isinstance(hd_grants, list):
             return False
+        if hd_hashes is not None and not isinstance(hd_hashes, dict):
+            return False
         if not failures:
-            return not card.get("waivers") and not card.get("limits") and not hd_grants
+            return not card.get("waivers") and not card.get("limits") and not hd_grants and not hd_hashes
         hd_failures = [f for f in failures if HD_PICTURE_CHANGE.fullmatch(f)]
         metric_failures = [f for f in failures if not HD_PICTURE_CHANGE.fullmatch(f)]
         if metric_failures:
@@ -1123,10 +1202,12 @@ def valid_flagship(card, head, run_id, policy=None):
             return False
         if hd_failures:
             active_hd = list(policy.active_hd_picture_changes(state, head))
-            if not (isinstance(hd_grants, list) and all(g in active_hd for g in hd_grants)
-                    and policy.covers_hd_picture_changes(hd_grants, hd_failures)):
+            if not (isinstance(hd_grants, list) and isinstance(hd_hashes, dict)
+                    and all(g in active_hd for g in hd_grants)
+                    and set(hd_hashes) == set(hd_failures)
+                    and policy.covers_hd_picture_changes(hd_grants, hd_hashes)):
                 return False
-        elif hd_grants:
+        elif hd_grants or hd_hashes:
             return False
         return True
     except (OSError, ValueError, KeyError, TypeError):
@@ -3234,15 +3315,22 @@ def self_test_part(part, tmp):
         assert all(fp.authentic(r) for r in audit_rows), "unsigned flagship policy audit row"
 
         hd_scene = ["scene 2 HD picture mismatch"]
-        assert fp.authorize_hd_picture_change(unmerged_sha, ["scene 2 picture mismatch"], ["1478", "bad"]) == []
-        hd_grants = fp.authorize_hd_picture_change(unmerged_sha, hd_scene, ["1478", "widescreen skybox"])
+        hd_approved = {"scene 2 HD picture mismatch": ["d" * 64] * 5}
+        hd_changed = {"scene 2 HD picture mismatch": ["7" * 64] * 5}
+        assert fp.authorize_hd_picture_change(unmerged_sha, {"scene 2 picture mismatch": ["d" * 64] * 5}, ["1478", "bad"]) == []
+        hd_grants = fp.authorize_hd_picture_change(unmerged_sha, hd_approved, ["1478", "widescreen skybox"])
         assert len(hd_grants) == 1 and hd_grants[0]["kind"] == "hd_picture_change", hd_grants
+        assert hd_grants[0]["hd_picture_hashes"] == hd_approved, hd_grants
+        assert fp.authorize_hd_picture_change(unmerged_sha, hd_changed, None) == [], "changed HD hashes accepted"
+        assert fp.authorize_hd_picture_change(unmerged_sha, hd_changed, ["1478", "widescreen skybox"]) == [], "changed HD hashes overwritten"
         hd_card = fp.sign(dict(
             engine_sha=unmerged_sha, panel_sha256=p_sha, card_sha256=c_sha, baseline_sha256=b2_sha,
             run_id="hd-run", failures=hd_scene, exit=0, scenes=6, packs=1, waivers=[], limits={},
-            hd_picture_changes=hd_grants,
+            hd_picture_changes=hd_grants, hd_picture_hashes=hd_approved,
         ))
         assert valid_flagship(hd_card, unmerged_sha, "hd-run", fp), "valid HD picture change receipt rejected"
+        wrong_hash_card = fp.sign(dict(hd_card, hd_picture_hashes=hd_changed))
+        assert not valid_flagship(wrong_hash_card, unmerged_sha, "hd-run", fp), "unapproved HD hash accepted in receipt"
         bad_1x_card = fp.sign(dict(hd_card, failures=["scene 2 picture mismatch"]))
         assert not valid_flagship(bad_1x_card, unmerged_sha, "hd-run", fp), "1x picture mismatch accepted by HD grant"
         tampered_hd = dict(hd_card, mac="0" * 64)
@@ -4213,6 +4301,7 @@ def main(argv):
             branch=ns.branch,
             allow_red_ci=bool(ns.allow_red_ci or env_allow),
             main_head=main_head,
+            repo_cwd=os.getcwd(),
         )
         print(msg, file=sys.stderr)
         return rc

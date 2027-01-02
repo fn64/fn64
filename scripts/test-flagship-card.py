@@ -302,6 +302,44 @@ class Gate(unittest.TestCase):
                 self.assertEqual(monitor.once(), "red")
                 rerun.assert_called_once_with(head)
 
+    def test_watch_rechecks_unchanged_head_at_hd_picture_change_expiry(self):
+        t, head, tree, meta = self.engine_fixture()
+        orig_simulate = self.simulate
+
+        def hd_upgrade_sim(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship":
+                rep = json.loads(cmd[5].read_text())
+                if len(cmd) == 7:
+                    rep["hd_picture_hashes"] = ["e" * 64] * 5
+                elif gate.digest(cmd[2]) == self.rom:
+                    rep["hd_picture_hashes"] = ["d" * 64] * 5
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", hd_upgrade_sim):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "1478", "widescreen"),
+                0,
+            )
+        card = json.loads(self.receipt.read_bytes())
+        t.record_receipt(tree, dict(meta, flagship=card))
+        t.record_receipt(tree, dict(meta, flagship=card, train=True))
+        monitor = watch.Watch(self.root, has_receipt=lambda tip: t.landable(tip, require_exhaustive=True))
+        with (patch.object(monitor, "fetch_main", return_value=head),
+              patch.object(monitor, "run_gate", return_value=(False, [], "test")) as rerun,
+              patch.object(monitor, "diagnose", return_value="red"),
+              patch.object(watch, "log")):
+            self.assertTrue(t.train_receipt(tree, head))
+            self.assertEqual(monitor.once(), "green")
+            self.assertEqual(monitor.state()["waiver_expiry"], card["hd_picture_changes"][0]["expires"])
+            self.assertEqual(monitor.once(), "unchanged")
+            rerun.assert_not_called()
+            with patch.object(time, "time", return_value=card["hd_picture_changes"][0]["expires"]):
+                self.assertFalse(t.train_receipt(tree, head))
+                self.assertEqual(monitor.once(), "red")
+                rerun.assert_called_once_with(head)
+
     def test_real_receipt(self):
         t, head, tree, meta = self.engine_fixture()
         with self.assertRaises(SystemExit):
@@ -475,16 +513,27 @@ class Gate(unittest.TestCase):
             # Invalid card numbers or blank reasons fail with exit 2.
             self.assertEqual(self.invoke(*args, "0", "widescreen"), 2)
             self.assertEqual(self.invoke(*args, "1478", "   "), 2)
-            # Valid grant admits ONLY the observed 4x HD picture changes.
+            # Valid grant admits ONLY the exact observed 4x HD picture hashes.
             self.assertEqual(self.invoke(*args, "#1478", "widescreen skyboxes"), 0)
             card = json.loads(self.receipt.read_bytes())
             self.assertTrue(train.valid_flagship(card, self.head, "run", self.policy))
             self.assertEqual(len(card["hd_picture_changes"]), 1)
             self.assertEqual(card["hd_picture_changes"][0]["card"], "1478")
             self.assertEqual(card["waivers"], [])
-            # Tampered MAC must fail validation.
+            expected_hashes = {
+                "scene 1 HD picture mismatch": ["d" * 64] * 5,
+                "scene 1 + pack HD picture mismatch": ["e" * 64] * 5,
+            }
+            self.assertEqual(card["hd_picture_hashes"], expected_hashes)
+            self.assertEqual(card["hd_picture_changes"][0]["hd_picture_hashes"], expected_hashes)
+            # Tampered MAC or mismatched receipt hashes must fail validation.
             self.assertFalse(train.valid_flagship(dict(card, mac="0" * 64), self.head, "run", self.policy))
-            # Restack carries the grant; expiry revokes it.
+            bad_hash_receipt = self.policy.sign(dict(
+                card,
+                hd_picture_hashes={**expected_hashes, "scene 1 HD picture mismatch": ["7" * 64] * 5},
+            ))
+            self.assertFalse(train.valid_flagship(bad_hash_receipt, self.head, "run", self.policy))
+            # Restack producing the SAME approved HD hashes passes; expiry revokes it.
             source = self.head
             self.head = "f" * 40
             self.record.update(engine_sha=self.head)
@@ -496,6 +545,24 @@ class Gate(unittest.TestCase):
                 self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
                 self.assertFalse(train.valid_flagship(restacked, self.head, "run", self.policy))
 
+        # Restack/descendant changing an approved scene's 4x HD hash to a DIFFERENT unapproved
+        # hash (`7...` instead of `d...`) MUST FAIL loudly even within 7 days!
+        def drifted_hd_sim(cmd, **kwargs):
+            res = orig_simulate(cmd, **kwargs)
+            if cmd[1] == "--flagship":
+                rep = json.loads(cmd[5].read_text())
+                if len(cmd) == 7:
+                    rep["hd_picture_hashes"] = ["e" * 64] * 5
+                elif gate.digest(cmd[2]) == self.rom:
+                    rep["hd_picture_hashes"] = ["7" * 64] * 5
+                cmd[5].write_text(json.dumps(rep))
+            return res
+
+        with patch.object(self, "simulate", drifted_hd_sim):
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 1)
+            self.assertEqual(self.invoke(*args, "1478", "widescreen skyboxes"), 1)
+
+        with patch.object(self, "simulate", hd_upgrade_sim):
             # Expanding to an ungranted scene under the same card MUST fail.
             self.head = source
             self.record.update(engine_sha=self.head)
@@ -642,8 +709,14 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.invoke("--write-baseline", "--advance", "still unmerged"), 2)
         (fresh / "baseline.json").write_bytes(saved_baseline)
 
-        # 3. Advance origin/main to include HEAD; dirty checkout still fails (exit 3).
+        # 3. Advance origin/main to include HEAD; dirty checkout and bare --write-baseline
+        # (even if baseline.json was deleted externally while policy is pinned) still fail.
         subprocess.check_call(["git", "update-ref", train.MAIN_REF, head], cwd=self.root)
+        saved_baseline = (fresh / "baseline.json").read_bytes()
+        (fresh / "baseline.json").unlink()
+        self.assertEqual(self.invoke("--write-baseline"), 2)
+        self.assertFalse((fresh / "baseline.json").exists())
+        (fresh / "baseline.json").write_bytes(saved_baseline)
         with (patch.dict(os.environ, GITHUB_ACTIONS="false", FN64_GATE_RUN_ID="run"),
               patch.object(sys, "platform", "darwin"),
               patch.object(subprocess, "check_output", side_effect=[head, b" M dirty.rs\n"]),

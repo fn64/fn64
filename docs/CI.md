@@ -48,9 +48,11 @@ run never closes it. `scripts/ci-main-status.sh` lists the workflow with the oth
 `local-gate.sh` and `main-watch.py`). Before gating or enqueueing, `scripts/land.sh` runs
 `scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml`: a newer green
 `scheduled-main.yml` run supersedes older push-triggered runs, and symmetrically an older-SHA `scheduled-main.yml`
-failure whose failed jobs were exclusively push-covered `ci / ...` or `portable / ...` jobs (never `sanitizers`,
-timeouts, startup failures, unreadable job lists, or failures on current `origin/main` HEAD) is superseded once
-both push `ci.yml` and `portable-tests.yml` are green on a strictly newer commit. Standing landings still fail
+failure whose `sanitizers` job explicitly succeeded and whose failed jobs were strictly `conclusion == failure`
+push-covered `ci / ...` or `portable / ...` jobs (never missing/cancelled/skipped/failed `sanitizers`, timeouts,
+startup failures, unreadable job lists, or failures on current `origin/main` HEAD) is superseded once both push
+`ci.yml` and `portable-tests.yml` are green on a strictly newer descendant commit (verified via git ancestry when
+commits are locally present). Standing landings still fail
 closed on genuine red CI or `gh` query errors, and CI-recovery commits override explicitly with `--allow-red-ci`
 or `FN64_ALLOW_RED_CI=1`.
 
@@ -973,7 +975,8 @@ observed field or switch count or, for host cost, the observed percentage increa
 rounded up to the next whole percent. For intentional 4× visual upgrades (such as
 widescreen skybox/viewport fixes that preserve 1× bit identity),
 `--allow-hd-picture-change CARD "reason"` records a separate signed seven-day
-grant strictly scoped to the observed 4× `HD picture mismatch` scenes only. It
+grant pinning the exact approved 4× `hd_picture_hashes` per changed scene (so a
+descendant or restack producing a different unapproved 4× hash still fails loudly). It
 never waives 1× picture changes, missing pack effects, missing HD pictures,
 native regressions, new refusals, crashes, hangs, invalid evidence, setup errors,
 or metric regressions (which still require `--allow-regression`). Advancing the

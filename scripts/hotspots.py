@@ -25,6 +25,7 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,11 +45,16 @@ DEFAULT_MAX_LOAD = 4.0
 DEFAULT_STATE_DIR = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "fn64/hotspots"
 COMPETING_PROCS = frozenset({
     "rustc",
+    "rustdoc",
+    "clippy-driver",
     "clang",
     "clang++",
     "clang-cl",
     "cc",
     "cc1",
+    "c++",
+    "gcc",
+    "g++",
     "swift-frontend",
     "ld",
     "lld",
@@ -56,15 +62,19 @@ COMPETING_PROCS = frozenset({
     "mold",
     "cargo",
     "cargo-nextest",
+    "ninja",
+    "xcodebuild",
 })
 THREAD = re.compile(r"^    (\d+) (Thread_.*)$")
 FRAME = re.compile(r"^([ +!:|]*)(\d+) (.+?)\s+\(in [^)]+\)")
 # Attribute library calls to their nearest named engine caller. Keep joins separate
 # from the work they wait on and worker samples out of the emulation denominator.
+# Leave generic Metal waits (such as waitUntilCompleted) unmatched here so attribution
+# walks up to the actual engine caller (4x presentation wait vs 1x RDP wait).
 GROUPS = {
     "4x presentation wait/readback": (
         r"PresentationGeometryControl.*wait_for|ResidentPresentationImage.*read_rgba8"
-        r"|PresentationGeometry.*rgba8|waitUntilCompleted|wait_for_present"
+        r"|PresentationGeometry.*rgba8|wait_for_present"
     ),
     "1x RDP wait": (
         r"ThreadedRenderWorkerCommand|ThreadedRawDpcBatchExecution|poll_raw_dpc_worker"
@@ -113,8 +123,13 @@ CAVEAT_NOTE = (
 
 
 def quiet(max_load: float = DEFAULT_MAX_LOAD) -> dict:
-    if not isinstance(max_load, (int, float)) or isinstance(max_load, bool) or max_load <= 0:
-        raise ValueError("max_load must be positive")
+    if (
+        not isinstance(max_load, (int, float))
+        or isinstance(max_load, bool)
+        or not math.isfinite(max_load)
+        or max_load <= 0
+    ):
+        raise ValueError("max_load must be finite and positive")
     load1, load5, load15 = os.getloadavg()
     if load1 >= max_load:
         raise ValueError(f"busy host (load {load1:.2f}, need <{max_load:.1f})")
@@ -542,9 +557,21 @@ Total number in stack"""
     def test_quiet(self):
         with patch.object(os, "getloadavg", return_value=(4.0, 2.0, 1.0)), self.assertRaises(ValueError):
             quiet()
-        with patch.object(os, "getloadavg", return_value=(0.5, 0.5, 0.5)), self.assertRaises(ValueError):
-            quiet(max_load=0)
-        for proc in ("/bin/rustc\n", "/usr/bin/clang\n", "/opt/homebrew/bin/cargo-nextest\n", "/usr/bin/ld\n"):
+        for bad_load in (0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+            with patch.object(os, "getloadavg", return_value=(0.5, 0.5, 0.5)), self.assertRaises(ValueError):
+                quiet(max_load=bad_load)
+        for proc in (
+            "/bin/rustc\n",
+            "/usr/bin/clang\n",
+            "/usr/bin/gcc\n",
+            "/usr/bin/c++\n",
+            "/opt/homebrew/bin/ninja\n",
+            "/usr/bin/xcodebuild\n",
+            "/opt/homebrew/bin/clippy-driver\n",
+            "/opt/homebrew/bin/rustdoc\n",
+            "/opt/homebrew/bin/cargo-nextest\n",
+            "/usr/bin/ld\n",
+        ):
             with (patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)),
                   patch.object(subprocess, "check_output", return_value=proc),
                   self.assertRaises(ValueError)):
@@ -554,6 +581,17 @@ Total number in stack"""
             info = quiet()
             self.assertTrue(info["quiet"])
             self.assertEqual(info["load_1m"], 1.25)
+
+    def test_wait_until_completed_attributes_to_nearest_engine_caller(self):
+        sample = """    100 Thread_2 fn64-emu
+    + 100 fn64_abi::pump  (in test)
+    + ! 60 ThreadedRenderBackend::wait  (in test)
+    + !   60 -[MTLCommandBuffer waitUntilCompleted]  (in Metal)
+    + ! 40 PresentationGeometryControl::wait_for  (in test)
+    + !   40 -[MTLCommandBuffer waitUntilCompleted]  (in Metal)
+Total number in stack"""
+        counts, _ = parse(sample, False)
+        self.assertEqual(counts, {"1x RDP wait": 60, "4x presentation wait/readback": 40})
 
     def test_incomplete_passes(self):
         for paths in ([], [Path("duplicate")] * PASSES):

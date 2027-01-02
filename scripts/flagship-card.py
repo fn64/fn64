@@ -388,8 +388,8 @@ def run(args):
                 raise ValueError("expected non-empty --advance reason")
             if not is_repin:
                 raise ValueError("--advance requires an existing baseline or policy pin")
-        if existing_baseline and advance_reason is None:
-            raise ValueError("baseline already exists; pass --advance REASON from a commit on origin/main")
+        if is_repin and advance_reason is None:
+            raise ValueError("baseline or policy pin already exists; pass --advance REASON from a commit on origin/main")
         if is_repin and args.bootstrap:
             raise ValueError("--bootstrap is only valid when no baseline or policy pin exists")
         base = None
@@ -427,6 +427,7 @@ def run(args):
     out = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     failures = []
     limits = {}
+    hd_hashes = {}
     reports = {}
     with tempfile.TemporaryDirectory(dir=out) as temp:
         scratch = Path(temp)
@@ -455,6 +456,8 @@ def run(args):
                         delta = severity(kind, report, previous)
                         if delta is not None:
                             limits[failure] = delta
+                        elif kind == "HD picture mismatch" and None not in report["hd_picture_hashes"]:
+                            hd_hashes[failure] = list(report["hd_picture_hashes"])
     grants = []
     hd_grants = []
     hd_failures = [f for f in failures if HD_PICTURE_CHANGE.fullmatch(f)]
@@ -463,17 +466,21 @@ def run(args):
         # Only persist a new grant when the complementary failure class is also satisfiable,
         # so a failing mixed run never records a stray grant.
         metrics_ok = not limits or bool(args.allow_regression) or bool(policy.authorize(head, limits, None))
-        hd_ok = not hd_failures or bool(args.allow_hd_picture_change) or bool(policy.authorize_hd_picture_change(head, hd_failures, None))
+        hd_ok = not hd_failures or (
+            set(hd_hashes) == set(hd_failures)
+            and (bool(args.allow_hd_picture_change) or bool(policy.authorize_hd_picture_change(head, hd_hashes, None)))
+        )
         if metrics_ok and hd_ok:
             if limits:
                 grants = policy.authorize(head, limits, args.allow_regression)
             if hd_failures:
-                hd_grants = policy.authorize_hd_picture_change(head, hd_failures, args.allow_hd_picture_change)
+                hd_grants = policy.authorize_hd_picture_change(head, hd_hashes, args.allow_hd_picture_change)
     all_authorized = (not unwaivable) and (not limits or bool(grants)) and (not hd_failures or bool(hd_grants))
     card = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
                 failures=failures, waivers=grants, limits=limits)
     if hd_grants:
         card["hd_picture_changes"] = hd_grants
+        card["hd_picture_hashes"] = hd_hashes
     path = out / "card.json"
     path.write_text(json.dumps(card, indent=2))
     print(f"flagship: {len(scenes)} scenes in {card['seconds']}s ({out.name})")
@@ -482,31 +489,43 @@ def run(args):
         if not all_authorized:
             return 1
     if args.write_baseline:
-        archived_name = None
-        prev_baseline_sha = None
-        prev_engine_sha = None
-        prev_panel_sha = None
-        if policy and already_pinned:
-            prev_state = policy.read()
-            prev_panel_sha = prev_state.get("panel_sha256")
-            prev_baseline_sha = prev_state.get("baseline_sha256")
-            prev_engine_sha = prev_state.get("baseline_head")
         new_bytes = path.read_bytes()
         new_baseline_sha = hashlib.sha256(new_bytes).hexdigest()
-        if existing_baseline:
-            archived_name, file_prev_sha, file_prev_engine = archive_baseline(root, baseline)
-            prev_baseline_sha = prev_baseline_sha or file_prev_sha
-            prev_engine_sha = file_prev_engine or prev_engine_sha
-            tmp = root / f".baseline.{os.getpid()}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(new_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, baseline)
-        else:
-            with baseline.open("xb") as f:
-                f.write(new_bytes)
+        audit_meta = {
+            "archived_name": None,
+            "prev_baseline_sha": None,
+            "prev_engine_sha": None,
+            "prev_panel_sha": None,
+            "action": "advance" if is_repin else "bootstrap",
+        }
+
+        def commit_baseline(prev_state, was_pinned):
+            if was_pinned:
+                audit_meta["action"] = "advance"
+                audit_meta["prev_panel_sha"] = prev_state.get("panel_sha256")
+                audit_meta["prev_baseline_sha"] = prev_state.get("baseline_sha256")
+                audit_meta["prev_engine_sha"] = prev_state.get("baseline_head")
+            if baseline.exists():
+                if advance_reason is None:
+                    raise ValueError("baseline already exists; pass --advance REASON from a commit on origin/main")
+                archived_name, file_prev_sha, file_prev_engine = archive_baseline(root, baseline)
+                audit_meta["archived_name"] = archived_name
+                audit_meta["prev_baseline_sha"] = audit_meta["prev_baseline_sha"] or file_prev_sha
+                audit_meta["prev_engine_sha"] = file_prev_engine or audit_meta["prev_engine_sha"]
+                tmp = root / f".baseline.{os.getpid()}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(new_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, baseline)
+            else:
+                fd = os.open(baseline, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(new_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+
         if policy:
             policy.pin(
                 stamp,
@@ -514,20 +533,23 @@ def run(args):
                 head=head,
                 allow_bootstrap=bool(args.bootstrap),
                 reason=advance_reason or ("bootstrap" if args.bootstrap else "initial"),
+                on_commit=commit_baseline,
             )
+        else:
+            commit_baseline({}, existing_baseline)
         append_baseline_audit(root, {
             "schema": "fn64.flagship-baseline-audit.v1",
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "action": "advance" if is_repin else "bootstrap",
+            "action": audit_meta["action"],
             "engine_sha": head,
             "on_origin_main": bool(on_origin_main),
             "bootstrap_override": bool(args.bootstrap),
-            "previous_engine_sha": prev_engine_sha,
-            "previous_panel_sha256": prev_panel_sha,
+            "previous_engine_sha": audit_meta["prev_engine_sha"],
+            "previous_panel_sha256": audit_meta["prev_panel_sha"],
             "panel_sha256": stamp,
-            "previous_baseline_sha256": prev_baseline_sha,
+            "previous_baseline_sha256": audit_meta["prev_baseline_sha"],
             "baseline_sha256": new_baseline_sha,
-            "archived_baseline": archived_name,
+            "archived_baseline": audit_meta["archived_name"],
             "scenes": len(scenes),
             "packs": packs,
             "run_dir": out.name,
@@ -539,6 +561,7 @@ def run(args):
                        packs=packs, waivers=grants, limits=limits)
         if hd_grants:
             receipt["hd_picture_changes"] = hd_grants
+            receipt["hd_picture_hashes"] = hd_hashes
         args.receipt.write_text(json.dumps(policy.sign(receipt)))
     return 0
 

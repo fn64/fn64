@@ -510,6 +510,306 @@ class Nightly20CardTests(unittest.TestCase):
         self.assertIn("NIGHTLY-20 ALERT", err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["alert_count"], alert_doc["alert_count"])
 
+    def test_b1_crashed_app_and_failed_summary_status_alert_and_block_baseline(self):
+        # 1. Mock `--bin` exiting 1 or SIGABRT (-6) AFTER writing a valid report JSON MUST
+        # fail loudly (rc=1), report play_failure carrying the exit status, exclude the crashed
+        # scene from panel_scenes_present, and refuse `--write-baseline`.
+        two_scenes = self.root / "panel-2-crash.json"
+        two_scenes.write_text(
+            json.dumps({"schema": CAP.SCENES_SCHEMA_V1, "scenes": self.scene_entries[:2]}),
+            encoding="utf-8",
+        )
+        payload_dir = self.root / "crash-payloads"
+        payload_dir.mkdir()
+        for entry in self.scene_entries[:2]:
+            sid = entry["id"]
+            (payload_dir / f"{sid}.json").write_text(json.dumps(self.make_report(sid)), encoding="utf-8")
+
+        for label, crash_code in (("exit_1", "sys.exit(1)"), ("sigabrt", "os.kill(os.getpid(), signal.SIGABRT)")):
+            with self.subTest(crash=label):
+                mock_bin = self.root / f"mock_crash_{label}.py"
+                mock_bin.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, signal, sys\n"
+                    "from pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "rep = Path(args[args.index('--play-report') + 1])\n"
+                    "sid = rep.name.removesuffix('.report.json')\n"
+                    f"src = Path({str(payload_dir)!r}) / f'{{sid}}.json'\n"
+                    "rep.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "rep.write_text(src.read_text(encoding='utf-8'), encoding='utf-8')\n"
+                    "if sid == 'panel_game_02':\n"
+                    f"    {crash_code}\n",
+                    encoding="utf-8",
+                )
+                mock_bin.chmod(0o700)
+                crash_state = self.root / f"crash-state-{label}"
+                with (patch.object(CAP, "sample_host_load_ratio", return_value=(0.15, "quiet")),
+                      contextlib.redirect_stdout(io.StringIO()) as out,
+                      contextlib.redirect_stderr(io.StringIO())):
+                    rc = N20.main([
+                        "--scenes", str(two_scenes),
+                        "--bin", str(mock_bin),
+                        "--state-dir", str(crash_state),
+                        "--write-baseline",
+                        "--expected-count", "2",
+                        "--expected-engine-sha", self.engine_sha,
+                        "--run-id", f"crash-{label}",
+                        "--format", "json",
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertFalse((crash_state / "baseline.json").exists(), "crashed run must not write baseline")
+                doc = json.loads(out.getvalue())
+                self.assertEqual(doc["panel_scenes_present"], 1)
+                self.assertFalse(doc["games"]["panel_game_02"]["play_ok"])
+                p2_alerts = [a for a in doc["alerts"] if a["scene_id"] == "panel_game_02"]
+                self.assertTrue(
+                    any(a["kind"] == "play_failure" and "exited with status" in a["summary"] for a in p2_alerts),
+                    doc["alerts"],
+                )
+
+        # 2. Saved summary with failed, missing, or garbage top-level status OR per-scene
+        # status != 'pass' (even when every scene attached a valid report!) MUST fail loudly
+        # and refuse `--write-baseline`.
+        self.bootstrap_baseline()
+        for bad_status in ("fail", None, "", "garbage"):
+            with self.subTest(summary_status=bad_status):
+                sum_path = self.write_summary(status="pass")
+                payload = json.loads(sum_path.read_text(encoding="utf-8"))
+                if bad_status is None:
+                    del payload["status"]
+                else:
+                    payload["status"] = bad_status
+                sum_path.write_text(json.dumps(payload), encoding="utf-8")
+                rc, res = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=self.baseline_path,
+                    thresholds=self.thresholds,
+                    summary_path=sum_path,
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"bad-status-{bad_status}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("play_failure", {a["kind"] for a in res["alerts"]})
+
+        # Per-scene status="fail" carrying failure detail while report looks clean.
+        bad_scene_sum = self.write_summary(status="pass")
+        payload = json.loads(bad_scene_sum.read_text(encoding="utf-8"))
+        payload["scenes"][4]["status"] = "fail"
+        payload["scenes"][4]["failures"] = ["app exited with status -6"]
+        bad_scene_sum.write_text(json.dumps(payload), encoding="utf-8")
+        no_write_state = self.root / "no-write-on-scene-fail"
+        rc_sf, res_sf = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=no_write_state,
+            baseline_path=no_write_state / "baseline.json",
+            thresholds=self.thresholds,
+            summary_path=bad_scene_sum,
+            expected_engine_sha=self.engine_sha,
+            write_baseline_mode=True,
+            run_id="scene-fail-saved",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_sf, 1)
+        self.assertFalse((no_write_state / "baseline.json").exists())
+        self.assertEqual(res_sf["panel_scenes_present"], 19)
+        self.assertFalse(res_sf["games"]["panel_game_05"]["play_ok"])
+        self.assertTrue(
+            any(
+                a["scene_id"] == "panel_game_05" and a["kind"] == "play_failure" and "-6" in a["summary"]
+                for a in res_sf["alerts"]
+            ),
+            res_sf["alerts"],
+        )
+
+    def test_b1_partial_panel_without_expected_count_extra_games_and_freshness(self):
+        self.bootstrap_baseline()
+
+        # 1. 3-of-20 partial panel WITHOUT `--expected-count` MUST alert incomplete_panel
+        # for all 17 missing baseline games.
+        three_scenes = self.scenes[:3]
+        omit_17 = {s.scene_id for s in self.scenes[3:]}
+        sum_3 = self.write_summary(omit=omit_17)
+        rc_partial, res_partial = N20.evaluate_panel(
+            scenes=three_scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=sum_3,
+            expected_count=None,
+            expected_engine_sha=self.engine_sha,
+            run_id="partial-3-of-20",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_partial, 1)
+        self.assertEqual(res_partial["panel_scenes_expected"], 20)
+        missing_alerts = {a["scene_id"] for a in res_partial["alerts"] if a["kind"] == "incomplete_panel"}
+        self.assertEqual(missing_alerts, omit_17)
+
+        # 2. `--check-freshness` against the 20-game baseline MUST reject a forged "3 of 3"
+        # passing history entry even when `--expected-count` is omitted.
+        forged_state = self.root / "forged-3-of-3"
+        forged_state.mkdir()
+        (forged_state / "baseline.json").write_bytes(self.baseline_path.read_bytes())
+        base_games = json.loads(self.baseline_path.read_text(encoding="utf-8"))["games"]
+        forged_history = {
+            "schema": N20.HISTORY_SCHEMA_V1,
+            "run_id": "forged-3-of-3",
+            "recorded_at": N20.format_utc(self.now),
+            "generated_at": N20.format_utc(self.now),
+            "stale_hours": 0.0,
+            "engine_sha": self.engine_sha,
+            "panel_scenes_expected": 3,
+            "panel_scenes_present": 3,
+            "status": "pass",
+            "alert_count": 0,
+            "games": {sid: base_games[sid] for sid in sorted(base_games)[:3]},
+        }
+        (forged_state / "history.jsonl").write_text(json.dumps(forged_history) + "\n", encoding="utf-8")
+        rc_fresh, res_fresh = N20.check_freshness(
+            state_dir=forged_state,
+            max_age_hours=36.0,
+            expected_count=None,
+            now_dt=self.now + timedelta(hours=1),
+        )
+        self.assertEqual(rc_fresh, 1)
+        self.assertEqual(res_fresh["panel_scenes_expected"], 20)
+        self.assertIn("incomplete_panel", {a["kind"] for a in res_fresh["alerts"]})
+
+        # 3. Extra scene in summary (including a crashed extra game) AND extra file in
+        # reports_dir MUST alert loudly.
+        extra_sum = self.write_summary()
+        payload = json.loads(extra_sum.read_text(encoding="utf-8"))
+        payload["scenes"].append({
+            "id": "rogue_extra_game",
+            "status": "fail",
+            "elapsed_secs": 0.5,
+            "report": None,
+            "failures": ["app exited with status -6"],
+        })
+        extra_sum.write_text(json.dumps(payload), encoding="utf-8")
+        rc_extra, res_extra = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=extra_sum,
+            expected_engine_sha=self.engine_sha,
+            run_id="extra-crashed-game",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_extra, 1)
+        extra_kinds = {a["kind"] for a in res_extra["alerts"] if a["scene_id"] == "rogue_extra_game"}
+        self.assertIn("corrupt_report", extra_kinds)
+        self.assertIn("play_failure", extra_kinds)
+
+        rep_dir = self.write_clean_reports()
+        (rep_dir / "rogue_dir_game.report.json").write_text(json.dumps(self.make_report("panel_game_01")), encoding="utf-8")
+        rc_edir, res_edir = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            reports_dir=rep_dir,
+            expected_engine_sha=self.engine_sha,
+            run_id="extra-dir-report",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_edir, 1)
+        self.assertTrue(
+            any(a["scene_id"] == "rogue_dir_game" and a["kind"] == "corrupt_report" for a in res_edir["alerts"]),
+            res_edir["alerts"],
+        )
+
+    def test_b1_future_timestamps_max_age_validation_and_baseline_schema(self):
+        self.bootstrap_baseline()
+
+        # 1. Future +10y generated_at MUST fail in BOTH evaluate_panel and check_freshness;
+        # small clock skew (+120s <= 300s) still passes cleanly.
+        future_dt = self.now + timedelta(days=3650)
+        rc_fut, res_fut = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(generated_at=future_dt),
+            expected_engine_sha=self.engine_sha,
+            run_id="future-10y",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_fut, 1)
+        self.assertIn("stale_run", {a["kind"] for a in res_fut["alerts"]})
+
+        rc_skew, res_skew = N20.evaluate_panel(
+            scenes=self.scenes,
+            state_dir=self.state_dir,
+            baseline_path=self.baseline_path,
+            thresholds=self.thresholds,
+            summary_path=self.write_summary(generated_at=self.now + timedelta(seconds=120)),
+            expected_engine_sha=self.engine_sha,
+            run_id="small-clock-skew",
+            now_dt=self.now,
+        )
+        self.assertEqual(rc_skew, 0, res_skew["alerts"])
+
+        # History entry dated +10y in the future MUST fail check_freshness.
+        rc_cfut, res_cfut = N20.check_freshness(
+            state_dir=self.state_dir,
+            max_age_hours=36.0,
+            now_dt=self.now - timedelta(days=3650),
+        )
+        self.assertEqual(rc_cfut, 1)
+        self.assertIn("stale_run", {a["kind"] for a in res_cfut["alerts"]})
+
+        # 2. Non-finite or <= 0 max_age_hours MUST raise ValueError (and CLI exits 2).
+        for bad_age in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True):
+            with self.subTest(bad_age=bad_age):
+                with self.assertRaises(ValueError):
+                    N20.AlertThresholds(max_age_hours=bad_age)
+                with self.assertRaises(ValueError):
+                    N20.check_freshness(state_dir=self.state_dir, max_age_hours=bad_age, now_dt=self.now)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--check-freshness", "--state-dir", str(self.state_dir), "--max-age-hours", "nan"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+
+        # 3. Corrupt baseline entries (play_ok=False, bool shares, empty pin_hashes, inverted timing)
+        # MUST be rejected loudly as corrupt_report.
+        clean_base = json.loads(self.baseline_path.read_text(encoding="utf-8"))
+        bad_mutations = [
+            ("play_ok_false", {"play_ok": False}),
+            ("bool_native_share", {"play_native_share": True}),
+            ("bool_hd_pct", {"hd_pct": False}),
+            ("empty_pin_hashes", {"pin_hashes": {}}),
+            ("empty_hd_pin_hashes", {"hd_pin_hashes": {}}),
+            ("p50_gt_p95", {"emulation_ms_p50": 9.0, "emulation_ms_p95": 5.0}),
+            ("bool_scale", {"scale": True}),
+        ]
+        for label, mut in bad_mutations:
+            with self.subTest(baseline_case=label):
+                corrupted = json.loads(json.dumps(clean_base))
+                corrupted["games"]["panel_game_01"].update(mut)
+                bad_base_path = self.root / f"bad-baseline-{label}.json"
+                bad_base_path.write_text(json.dumps(corrupted), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    N20.load_baseline(bad_base_path)
+                rc_cb, res_cb = N20.evaluate_panel(
+                    scenes=self.scenes,
+                    state_dir=self.state_dir,
+                    baseline_path=bad_base_path,
+                    thresholds=self.thresholds,
+                    summary_path=self.write_summary(),
+                    expected_engine_sha=self.engine_sha,
+                    run_id=f"bad-base-{label}",
+                    now_dt=self.now,
+                )
+                self.assertEqual(rc_cb, 1)
+                self.assertIn("corrupt_report", {a["kind"] for a in res_cb["alerts"]})
+
     def test_no_private_literals(self):
         forbidden = re.compile(
             "/" + "Users/" + "|" + "C:\\\\" + "Users\\\\" + r"|[0-9a-f]{64}|\.(z64|n64|v64|rtz)\b"

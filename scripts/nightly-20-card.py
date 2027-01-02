@@ -41,6 +41,7 @@ HISTORY_SCHEMA_V1 = "fn64.nightly-20-history.v1"
 BASELINE_SCHEMA_V1 = "fn64.nightly-20-baseline.v1"
 ALERT_SCHEMA_V1 = "fn64.nightly-20-alert.v1"
 BASELINE_AUDIT_SCHEMA_V1 = "fn64.nightly-20-baseline-audit.v1"
+MAX_FUTURE_SKEW_SECS = 300.0
 
 DEFAULT_STATE_DIR = (
     Path(os.getenv("FN64_NIGHTLY_20_STATE_DIR") or (Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "pm/fn64-corpus-audit/nightly-20"))
@@ -127,6 +128,26 @@ def _is_finite(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(float(value))
 
 
+def _is_strict_nonneg_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_hex_lower(value: Any, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def _validate_positive_finite(name: str, value: Any) -> float:
+    if not _is_finite(value) or float(value) <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return float(value)
+
+
+def _validate_nonneg_finite(name: str, value: Any) -> float:
+    if not _is_finite(value) or float(value) < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return float(value)
+
+
 @dataclasses.dataclass(frozen=True)
 class AlertThresholds:
     max_native_share_drop: float = 0.01
@@ -137,6 +158,22 @@ class AlertThresholds:
     max_emulation_regression_pct: float = 10.0
     emulation_abs_floor_ms: float = 0.15
     max_age_hours: float = 36.0
+
+    def __post_init__(self) -> None:
+        _validate_nonneg_finite("max_native_share_drop", self.max_native_share_drop)
+        _validate_nonneg_finite("max_hd_pct_drop", self.max_hd_pct_drop)
+        _validate_nonneg_finite("max_ws_pct_drop", self.max_ws_pct_drop)
+        _validate_nonneg_finite("max_emulation_regression_pct", self.max_emulation_regression_pct)
+        _validate_nonneg_finite("emulation_abs_floor_ms", self.emulation_abs_floor_ms)
+        _validate_positive_finite("max_age_hours", self.max_age_hours)
+        if not _is_strict_nonneg_int(self.max_hd_sd_switch_increase):
+            raise ValueError(
+                f"max_hd_sd_switch_increase must be a non-negative int, got {self.max_hd_sd_switch_increase!r}"
+            )
+        if not _is_strict_nonneg_int(self.max_active_audio_underruns):
+            raise ValueError(
+                f"max_active_audio_underruns must be a non-negative int, got {self.max_active_audio_underruns!r}"
+            )
 
 
 def _alert_key(run_id: str, engine_sha: str | None, scene_id: str, kind: str) -> str:
@@ -231,6 +268,76 @@ def extract_game_metrics(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validate_baseline_game(sid: Any, entry: Any) -> None:
+    if not isinstance(sid, str) or not sid.strip():
+        raise ValueError(f"invalid baseline scene id: {sid!r}")
+    if not isinstance(entry, dict):
+        raise ValueError(f"baseline[{sid!r}] must be an object")
+    if entry.get("play_ok") is not True:
+        raise ValueError(f"baseline[{sid!r}].play_ok must be true (got {entry.get('play_ok')!r})")
+    if entry.get("outcome") != "completed":
+        raise ValueError(f"baseline[{sid!r}].outcome must be 'completed' (got {entry.get('outcome')!r})")
+    for sha_key in ("rom_sha256", "play_script_sha256"):
+        if not _is_hex_lower(entry.get(sha_key), 64):
+            raise ValueError(f"baseline[{sid!r}].{sha_key} must be a 64-hex lowercase digest")
+    for str_key in ("platform", "gpu_backend", "engine_mode", "msaa", "widescreen"):
+        val = entry.get(str_key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"baseline[{sid!r}].{str_key} must be a non-empty string")
+    if type(entry.get("texture_pack_active")) is not bool:
+        raise ValueError(f"baseline[{sid!r}].texture_pack_active must be a bool")
+    for int_key in (
+        "scale",
+        "play_start_field",
+        "play_end_field",
+        "fields_run",
+        "hd_fields",
+        "ws_fields",
+        "hd_sd_switches",
+        "audio_active_underrun_slots",
+    ):
+        if not _is_strict_nonneg_int(entry.get(int_key)):
+            raise ValueError(f"baseline[{sid!r}].{int_key} must be a non-negative int (got {entry.get(int_key)!r})")
+    if entry["scale"] < 1 or entry["fields_run"] < 1 or entry["play_end_field"] < entry["play_start_field"]:
+        raise ValueError(f"baseline[{sid!r}] has invalid scale/field bounds")
+    for share_key in ("play_native_share", "non_idle_native_share"):
+        val = entry.get(share_key)
+        if not _is_finite(val) or not (0.0 <= float(val) <= 1.0):
+            raise ValueError(f"baseline[{sid!r}].{share_key} must be a finite number in [0, 1] (got {val!r})")
+    for pct_key in ("hd_pct", "ws_pct"):
+        val = entry.get(pct_key)
+        if not _is_finite(val) or not (0.0 <= float(val) <= 100.0):
+            raise ValueError(f"baseline[{sid!r}].{pct_key} must be a finite number in [0, 100] (got {val!r})")
+    for ms_key in ("emulation_ms_p50", "emulation_ms_p95", "emulation_cpu_ms_p50", "emulation_cpu_ms_p95"):
+        val = entry.get(ms_key)
+        if not _is_finite(val) or float(val) < 0.0:
+            raise ValueError(f"baseline[{sid!r}].{ms_key} must be finite >= 0 (got {val!r})")
+    if float(entry["emulation_ms_p50"]) > float(entry["emulation_ms_p95"]):
+        raise ValueError(f"baseline[{sid!r}] has emulation_ms_p50 > emulation_ms_p95")
+    if float(entry["emulation_cpu_ms_p50"]) > float(entry["emulation_cpu_ms_p95"]):
+        raise ValueError(f"baseline[{sid!r}] has emulation_cpu_ms_p50 > emulation_cpu_ms_p95")
+    pins = entry.get("pin_hashes")
+    if not isinstance(pins, dict) or not pins:
+        raise ValueError(f"baseline[{sid!r}].pin_hashes must be a non-empty map")
+    for fk, fv in pins.items():
+        if not isinstance(fk, str) or not fk.isdigit() or not _is_hex_lower(fv, 16):
+            raise ValueError(f"baseline[{sid!r}].pin_hashes[{fk!r}] must be a 16-hex digest")
+    hd_pins = entry.get("hd_pin_hashes")
+    if not isinstance(hd_pins, dict):
+        raise ValueError(f"baseline[{sid!r}].hd_pin_hashes must be a map")
+    for fk, fv in hd_pins.items():
+        if not isinstance(fk, str) or not fk.isdigit() or (fv is not None and not _is_hex_lower(fv, 16)):
+            raise ValueError(f"baseline[{sid!r}].hd_pin_hashes[{fk!r}] must be null or 16-hex digest")
+    if entry["scale"] > 1 and entry["hd_fields"] > 0 and not any(_is_hex_lower(v, 16) for v in hd_pins.values()):
+        raise ValueError(f"baseline[{sid!r}].hd_pin_hashes missing 4x digests despite scale>1 and hd_fields>0")
+    refusals = entry.get("refusal_reasons")
+    if not isinstance(refusals, dict):
+        raise ValueError(f"baseline[{sid!r}].refusal_reasons must be a map")
+    for rk, rv in refusals.items():
+        if not isinstance(rk, str) or not rk.strip() or not _is_strict_nonneg_int(rv):
+            raise ValueError(f"baseline[{sid!r}].refusal_reasons[{rk!r}] invalid")
+
+
 def load_baseline(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"missing baseline: {path}")
@@ -240,6 +347,10 @@ def load_baseline(path: Path) -> dict[str, Any]:
     games = data.get("games")
     if not isinstance(games, dict) or not games:
         raise ValueError("baseline missing non-empty `games` map")
+    if "game_count" in data and (type(data["game_count"]) is not int or data["game_count"] != len(games)):
+        raise ValueError(f"baseline game_count={data['game_count']!r} does not match len(games)={len(games)}")
+    for sid, entry in games.items():
+        _validate_baseline_game(sid, entry)
     return data
 
 
@@ -530,6 +641,100 @@ def _compare_game_metrics(
     return alerts
 
 
+def _classify_failure_kind(msg: str) -> str:
+    low = msg.lower()
+    if "audio_active_underrun" in low:
+        return "active_audio_underrun"
+    if "audio_enabled" in low or "audio_callbacks" in low or "audio_observation_drops" in low or "unobserved audio" in low:
+        return "audio_failure"
+    if (
+        "disturbed" in low
+        or "occluded" in low
+        or "unfocused" in low
+        or "window_visible" in low
+        or "host is busy" in low
+        or "loadavg" in low
+    ):
+        return "disturbed_host"
+    if "zero native" in low or "native mode reported zero" in low:
+        return "native_share_drop"
+    if (
+        "missing required keys" in low
+        or "malformed" in low
+        or "unexpected report schema" in low
+        or "mismatch" in low
+        or "non-integer" in low
+        or "out of range" in low
+        or "conservation" in low
+    ):
+        return "corrupt_report"
+    return "play_failure"
+
+
+def _extract_summary_reports_and_errors(
+    summary: Mapping[str, Any],
+    panel_ids: set[str],
+) -> tuple[dict[str, Any], str, list[tuple[str, str, str]]]:
+    """Validate summary status + every scene entry status/failures; never discard failures."""
+    raw_reports: dict[str, Any] = {}
+    errors: list[tuple[str, str, str]] = []
+    raw_status = summary.get("status")
+    run_status = raw_status if isinstance(raw_status, str) else ""
+
+    if raw_status == "disturbed_host":
+        errors.append(("__panel__", "disturbed_host", f"summary status is disturbed_host ({summary.get('host_check')})"))
+    elif raw_status != "pass":
+        top_failures = summary.get("failures")
+        detail = ""
+        if isinstance(top_failures, list) and top_failures:
+            detail = ": " + "; ".join(str(x) for x in top_failures[:4])
+        errors.append(
+            ("__panel__", "play_failure", f"summary status is {raw_status!r} (expected 'pass'){detail}")
+        )
+
+    entries = summary.get("scenes")
+    if not isinstance(entries, list):
+        errors.append(("__panel__", "corrupt_report", "summary `scenes` is not a list"))
+        return raw_reports, run_status, errors
+
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+            errors.append(("__panel__", "corrupt_report", "malformed scene entry in summary"))
+            continue
+        sid = entry["id"]
+        if sid in seen:
+            errors.append((sid, "corrupt_report", f"{sid}: duplicate scene entry in summary"))
+            continue
+        seen.add(sid)
+
+        if sid not in panel_ids:
+            errors.append((sid, "corrupt_report", f"{sid}: unexpected scene not in panel manifest"))
+
+        entry_status = entry.get("status")
+        raw_entry_failures = entry.get("failures")
+        if raw_entry_failures is not None and not isinstance(raw_entry_failures, list):
+            errors.append((sid, "corrupt_report", f"{sid}: malformed `failures` field in summary entry"))
+            entry_failures: list[str] = []
+        else:
+            entry_failures = [str(f) for f in (raw_entry_failures or [])]
+
+        if entry_status != "pass" or entry_failures:
+            if entry_failures:
+                for msg in entry_failures:
+                    errors.append((sid, _classify_failure_kind(msg), f"{sid}: {msg}"))
+            else:
+                errors.append((sid, "play_failure", f"{sid}: scene status is {entry_status!r} (expected 'pass')"))
+
+        rep = entry.get("report")
+        if rep is not None:
+            raw_reports[sid] = rep
+        elif entry_status == "pass" and not entry_failures:
+            errors.append((sid, "missing_report", f"{sid}: summary entry missing play report (status={entry_status!r})"))
+
+    return raw_reports, run_status, errors
+
+
 def _load_saved_inputs(
     scenes: Sequence[Any],
     *,
@@ -541,6 +746,7 @@ def _load_saved_inputs(
     Returns `(raw_reports_by_scene_id, run_status, generated_at_dt, load_errors)` where
     `load_errors` is `[(scene_id, alert_kind, message), ...]`.
     """
+    panel_ids = {scene.scene_id for scene in scenes}
     raw_reports: dict[str, Any] = {}
     load_errors: list[tuple[str, str, str]] = []
     run_status: str | None = None
@@ -557,7 +763,6 @@ def _load_saved_inputs(
             return {}, "corrupt", None, [
                 ("__panel__", "corrupt_report", f"unexpected summary schema {summary.get('schema') if isinstance(summary, dict) else type(summary).__name__!r}")
             ]
-        run_status = str(summary.get("status") or "")
         if "generated_at" in summary:
             try:
                 generated_at = parse_utc_timestamp(summary["generated_at"])
@@ -565,29 +770,8 @@ def _load_saved_inputs(
                 load_errors.append(("__panel__", "corrupt_report", str(exc)))
         else:
             generated_at = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
-        if run_status == "disturbed_host":
-            load_errors.append(("__panel__", "disturbed_host", f"summary status is disturbed_host ({summary.get('host_check')})"))
-        entries = summary.get("scenes")
-        if not isinstance(entries, list):
-            load_errors.append(("__panel__", "corrupt_report", "summary `scenes` is not a list"))
-            return raw_reports, run_status, generated_at, load_errors
-        seen: set[str] = set()
-        for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-                load_errors.append(("__panel__", "corrupt_report", "malformed scene entry in summary"))
-                continue
-            sid = entry["id"]
-            if sid in seen:
-                load_errors.append((sid, "corrupt_report", f"{sid}: duplicate scene entry in summary"))
-                continue
-            seen.add(sid)
-            if entry.get("status") == "timeout":
-                load_errors.append((sid, "play_failure", f"{sid}: scene timed out during replay"))
-            rep = entry.get("report")
-            if rep is not None:
-                raw_reports[sid] = rep
-            elif entry.get("status") != "timeout":
-                load_errors.append((sid, "missing_report", f"{sid}: summary entry missing play report (status={entry.get('status')!r})"))
+        raw_reports, run_status, summary_errors = _extract_summary_reports_and_errors(summary, panel_ids)
+        load_errors.extend(summary_errors)
         return raw_reports, run_status, generated_at, load_errors
 
     assert reports_dir is not None
@@ -603,6 +787,12 @@ def _load_saved_inputs(
             raw_reports[scene.scene_id] = _strict_json_loads(rpath.read_text(encoding="utf-8"))
         except Exception as exc:
             load_errors.append((scene.scene_id, "corrupt_report", f"{scene.scene_id}: corrupt JSON report: {exc}"))
+    for extra_path in sorted(reports_dir.glob("*.report.json")):
+        extra_sid = extra_path.name.removesuffix(".report.json")
+        if extra_sid not in panel_ids:
+            load_errors.append(
+                (extra_sid, "corrupt_report", f"{extra_sid}: unexpected report file {extra_path.name} not in panel manifest")
+            )
     if mtimes:
         generated_at = datetime.fromtimestamp(min(mtimes), tz=timezone.utc)
     return raw_reports, "reports_dir", generated_at, load_errors
@@ -654,9 +844,15 @@ def evaluate_panel(
     effective_run_id = run_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{(engine_sha or 'unknown')[:12]}"
 
     alerts: list[dict[str, Any]] = []
+    seen_alert_sigs: set[tuple[str, str, str]] = set()
     games_record: dict[str, dict[str, Any]] = {}
+    panel_ids = {scene.scene_id for scene in scenes}
 
     def push_alert(scene_id: str, kind: str, severity: str, summary: str, measured=None, baseline=None, limit=None) -> None:
+        sig = (scene_id, kind, summary)
+        if sig in seen_alert_sigs:
+            return
+        seen_alert_sigs.add(sig)
         alerts.append(
             make_alert(
                 run_id=effective_run_id,
@@ -674,6 +870,18 @@ def evaluate_panel(
 
     for sid, kind, msg in all_load_errors:
         push_alert(sid, kind, "critical", msg)
+
+    for extra_sid in sorted(set(raw_reports) - panel_ids):
+        if not any(err_sid == extra_sid and err_kind == "corrupt_report" for err_sid, err_kind, _ in all_load_errors):
+            push_alert(
+                extra_sid,
+                "corrupt_report",
+                "critical",
+                f"{extra_sid}: unexpected scene report not in panel manifest",
+                extra_sid,
+                sorted(panel_ids),
+                "panel scenes only",
+            )
 
     if expected_count is not None and len(scenes) < expected_count:
         push_alert(
@@ -697,7 +905,7 @@ def evaluate_panel(
             "single engine_sha per run",
         )
 
-    # Freshness check ("unknown is never a pass": missing or stale timestamp alerts!).
+    # Freshness check ("unknown is never a pass": missing, future, or stale timestamp alerts!).
     stale_hours: float | None = None
     if generated_at is None:
         push_alert(
@@ -710,8 +918,19 @@ def evaluate_panel(
             thresholds.max_age_hours,
         )
     else:
-        stale_hours = round((now - generated_at).total_seconds() / 3600.0, 3)
-        if stale_hours > thresholds.max_age_hours:
+        age_secs = (now - generated_at).total_seconds()
+        stale_hours = round(age_secs / 3600.0, 3)
+        if age_secs < -MAX_FUTURE_SKEW_SECS:
+            push_alert(
+                "__panel__",
+                "stale_run",
+                "critical",
+                f"nightly run timestamp is in the future ({-age_secs:.1f}s ahead > skew allowance {MAX_FUTURE_SKEW_SECS:.0f}s)",
+                stale_hours,
+                None,
+                f">= -{MAX_FUTURE_SKEW_SECS:.0f}s",
+            )
+        elif age_secs > thresholds.max_age_hours * 3600.0:
             push_alert(
                 "__panel__",
                 "stale_run",
@@ -726,15 +945,14 @@ def evaluate_panel(
     present_valid = 0
     for scene in scenes:
         sid = scene.scene_id
+        scene_load_errors = [msg for err_sid, _, msg in all_load_errors if err_sid == sid]
         if sid not in raw_reports:
-            # Avoid duplicating an error already emitted as corrupt_report / timeout during load.
-            already_flagged = any(err_sid == sid for err_sid, _, _ in all_load_errors)
-            if not already_flagged:
+            if not scene_load_errors:
                 push_alert(sid, "missing_report", "critical", f"{sid}: missing play report")
             games_record[sid] = {
                 "play_ok": False,
                 "outcome": "missing",
-                "validation_errors": ["missing play report"],
+                "validation_errors": scene_load_errors or ["missing play report"],
             }
             continue
 
@@ -752,31 +970,25 @@ def evaluate_panel(
             games_record[sid] = {
                 "play_ok": False,
                 "outcome": rep.get("outcome") if isinstance(rep, Mapping) else "corrupt",
-                "validation_errors": val_errors,
+                "validation_errors": scene_load_errors + val_errors,
             }
-            # Classify alert kind accurately so planted failures map to exact kinds.
             for msg in val_errors:
-                low = msg.lower()
-                if "audio_enabled" in low or "audio_callbacks" in low or "audio_observation_drops" in low or "unobserved audio" in low:
-                    kind = "audio_failure"
-                elif "disturbed" in low or "occluded" in low or "unfocused" in low or "window_visible" in low:
-                    kind = "disturbed_host"
-                elif "zero native" in low or "native mode reported zero" in low:
-                    kind = "native_share_drop"
-                elif "missing required keys" in low or "malformed" in low or "unexpected report schema" in low or "mismatch" in low or "non-integer" in low or "out of range" in low or "conservation" in low:
-                    kind = "corrupt_report"
-                else:
-                    kind = "play_failure"
-                push_alert(sid, kind, "critical", f"{sid}: {msg}")
+                push_alert(sid, _classify_failure_kind(msg), "critical", f"{sid}: {msg}")
             continue
 
         metrics = extract_game_metrics(rep)
-        present_valid += 1
+        if scene_load_errors:
+            metrics["play_ok"] = False
+            metrics["validation_errors"] = list(scene_load_errors)
+        else:
+            present_valid += 1
         # Unconditional active audio underrun gate (even without baseline).
         active_underruns = int(metrics["audio_active_underrun_slots"])
         if active_underruns > thresholds.max_active_audio_underruns:
+            if not scene_load_errors:
+                present_valid -= 1
             metrics["play_ok"] = False
-            metrics["validation_errors"] = [
+            metrics["validation_errors"] = list(metrics["validation_errors"]) + [
                 f"audio_active_underrun_slots={active_underruns} > {thresholds.max_active_audio_underruns}"
             ]
             push_alert(
@@ -825,6 +1037,17 @@ def evaluate_panel(
 
     if baseline_data is not None and not write_baseline_mode:
         base_games = baseline_data["games"]
+        for missing_sid in sorted(set(base_games) - panel_ids):
+            push_alert(
+                missing_sid,
+                "incomplete_panel",
+                "critical",
+                f"{missing_sid}: present in known-good baseline ({len(base_games)} games) "
+                f"but missing from evaluated panel ({len(scenes)} games)",
+                len(scenes),
+                len(base_games),
+                len(base_games),
+            )
         for scene in scenes:
             sid = scene.scene_id
             actual = games_record.get(sid)
@@ -857,6 +1080,10 @@ def evaluate_panel(
                     alerts.append(item)
                     existing_keys.add(item["alert_key"])
 
+    panel_scenes_expected = expected_count if expected_count is not None else len(scenes)
+    if baseline_data is not None and not write_baseline_mode:
+        panel_scenes_expected = max(panel_scenes_expected, len(baseline_data["games"]))
+
     # Append-only history record (always recorded so gaps/failures stay visible).
     history_entry = {
         "schema": HISTORY_SCHEMA_V1,
@@ -865,7 +1092,7 @@ def evaluate_panel(
         "generated_at": format_utc(generated_at) if generated_at is not None else None,
         "stale_hours": stale_hours,
         "engine_sha": engine_sha,
-        "panel_scenes_expected": expected_count if expected_count is not None else len(scenes),
+        "panel_scenes_expected": panel_scenes_expected,
         "panel_scenes_present": present_valid,
         "status": "pass" if not alerts else "alert",
         "alert_count": len(alerts),
@@ -897,14 +1124,19 @@ def evaluate_panel(
 def check_freshness(
     *,
     state_dir: Path,
+    baseline_path: Path | None = None,
     max_age_hours: float = 36.0,
     expected_count: int | None = None,
     now_dt: datetime | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Verify the latest history entry is present, fresh, complete, and passing."""
+    """Verify the latest history entry is present, fresh, complete against baseline, and passing."""
+    _validate_positive_finite("max_age_hours", max_age_hours)
+    if expected_count is not None and (type(expected_count) is not int or expected_count <= 0):
+        raise ValueError(f"expected_count must be a positive int, got {expected_count!r}")
     now = now_dt or utc_now()
     recorded_at = format_utc(now)
     state_dir = _private_dir(state_dir)
+    resolved_baseline = baseline_path if baseline_path is not None else (state_dir / "baseline.json")
     history_path = state_dir / "history.jsonl"
     alerts: list[dict[str, Any]] = []
     latest: dict[str, Any] | None = None
@@ -955,14 +1187,34 @@ def check_freshness(
                 )
 
     stale_hours: float | None = None
+    expected_out = expected_count or 0
+    present_out = 0
     if latest is not None:
         rid = str(latest.get("run_id") or f"freshness-{now.strftime('%Y%m%d')}")
         sha = latest.get("engine_sha")
         ts_raw = latest.get("generated_at") or latest.get("recorded_at")
         try:
             ts = parse_utc_timestamp(ts_raw)
-            stale_hours = round((now - ts).total_seconds() / 3600.0, 3)
-            if stale_hours > max_age_hours:
+            age_secs = (now - ts).total_seconds()
+            stale_hours = round(age_secs / 3600.0, 3)
+            if age_secs < -MAX_FUTURE_SKEW_SECS:
+                alerts.append(
+                    make_alert(
+                        run_id=rid,
+                        recorded_at=recorded_at,
+                        engine_sha=sha,
+                        scene_id="__panel__",
+                        kind="stale_run",
+                        severity="critical",
+                        summary=(
+                            f"latest nightly-20 run {rid} timestamp is in the future "
+                            f"({-age_secs:.1f}s ahead > skew allowance {MAX_FUTURE_SKEW_SECS:.0f}s)"
+                        ),
+                        measured=stale_hours,
+                        limit=f">= -{MAX_FUTURE_SKEW_SECS:.0f}s",
+                    )
+                )
+            elif age_secs > max_age_hours * 3600.0:
                 alerts.append(
                     make_alert(
                         run_id=rid,
@@ -988,9 +1240,111 @@ def check_freshness(
                     summary=f"latest nightly-20 run {rid} has invalid timestamp: {exc}",
                 )
             )
-        expected = expected_count if expected_count is not None else int(latest.get("panel_scenes_expected") or 0)
-        present = int(latest.get("panel_scenes_present") or 0)
-        if expected <= 0 or present < expected:
+
+        latest_games = latest.get("games")
+        if not isinstance(latest_games, dict):
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="corrupt_report",
+                    severity="critical",
+                    summary=f"latest nightly-20 run {rid} missing valid `games` map",
+                )
+            )
+            latest_games = {}
+
+        base_game_ids: set[str] | None = None
+        try:
+            base_data = load_baseline(resolved_baseline)
+            base_game_ids = set(base_data["games"])
+        except FileNotFoundError:
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="missing_baseline",
+                    severity="critical",
+                    summary="missing known-good baseline for nightly-20 freshness check",
+                )
+            )
+        except Exception as exc:
+            alerts.append(
+                make_alert(
+                    run_id=rid,
+                    recorded_at=recorded_at,
+                    engine_sha=sha,
+                    scene_id="__panel__",
+                    kind="corrupt_report",
+                    severity="critical",
+                    summary=f"corrupt baseline JSON during freshness check: {exc}",
+                )
+            )
+
+        if base_game_ids is not None:
+            for missing_sid in sorted(base_game_ids - set(latest_games)):
+                alerts.append(
+                    make_alert(
+                        run_id=rid,
+                        recorded_at=recorded_at,
+                        engine_sha=sha,
+                        scene_id=missing_sid,
+                        kind="incomplete_panel",
+                        severity="critical",
+                        summary=(
+                            f"{missing_sid}: missing from latest nightly-20 history entry "
+                            f"(baseline expects {len(base_game_ids)} games)"
+                        ),
+                        measured=len(latest_games),
+                        baseline=len(base_game_ids),
+                        limit=len(base_game_ids),
+                    )
+                )
+            for extra_sid in sorted(set(latest_games) - base_game_ids):
+                alerts.append(
+                    make_alert(
+                        run_id=rid,
+                        recorded_at=recorded_at,
+                        engine_sha=sha,
+                        scene_id=extra_sid,
+                        kind="corrupt_report",
+                        severity="critical",
+                        summary=f"{extra_sid}: unexpected game in latest nightly-20 history entry not in baseline",
+                    )
+                )
+            for sid in sorted(base_game_ids & set(latest_games)):
+                entry = latest_games[sid]
+                if not isinstance(entry, dict) or entry.get("play_ok") is not True:
+                    alerts.append(
+                        make_alert(
+                            run_id=rid,
+                            recorded_at=recorded_at,
+                            engine_sha=sha,
+                            scene_id=sid,
+                            kind="play_failure",
+                            severity="critical",
+                            summary=f"{sid}: latest nightly-20 history entry did not pass play_ok",
+                        )
+                    )
+
+        raw_expected = latest.get("panel_scenes_expected")
+        raw_present = latest.get("panel_scenes_present")
+        recorded_expected = raw_expected if _is_strict_nonneg_int(raw_expected) else 0
+        recorded_present = raw_present if _is_strict_nonneg_int(raw_present) else 0
+        passing_games = sum(
+            1 for v in latest_games.values() if isinstance(v, dict) and v.get("play_ok") is True
+        )
+        expected_out = max(
+            expected_count or 0,
+            recorded_expected,
+            len(base_game_ids) if base_game_ids is not None else 0,
+        )
+        present_out = min(recorded_present, passing_games)
+        if expected_out <= 0 or present_out < expected_out:
             alerts.append(
                 make_alert(
                     run_id=rid,
@@ -999,10 +1353,10 @@ def check_freshness(
                     scene_id="__panel__",
                     kind="incomplete_panel",
                     severity="critical",
-                    summary=f"latest nightly-20 run {rid} incomplete ({present}/{expected} valid scenes)",
-                    measured=present,
-                    baseline=expected,
-                    limit=expected,
+                    summary=f"latest nightly-20 run {rid} incomplete ({present_out}/{expected_out} valid scenes)",
+                    measured=present_out,
+                    baseline=expected_out,
+                    limit=expected_out,
                 )
             )
         if latest.get("status") != "pass":
@@ -1029,8 +1383,8 @@ def check_freshness(
         "stale_hours": stale_hours,
         "engine_sha": latest.get("engine_sha") if latest else None,
         "status": "pass" if not alerts else "alert",
-        "panel_scenes_expected": latest.get("panel_scenes_expected", 0) if latest else (expected_count or 0),
-        "panel_scenes_present": latest.get("panel_scenes_present", 0) if latest else 0,
+        "panel_scenes_expected": expected_out,
+        "panel_scenes_present": present_out,
         "alert_count": len(alerts),
         "emitted_new_alerts": emitted_new,
         "alerts": alerts,
@@ -1135,6 +1489,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_freshness:
         rc, result = check_freshness(
             state_dir=state_dir,
+            baseline_path=baseline_path,
             max_age_hours=args.max_age_hours,
             expected_count=args.expected_count,
             now_dt=now_dt,
@@ -1147,6 +1502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if sources != 1:
             print("nightly-20: specify exactly one of --bin, --summary, or --reports-dir", file=sys.stderr)
             return 2
+        _validate_positive_finite("timeout_secs", args.timeout_secs)
         scenes = CAP.load_scenes(args.scenes, rom_dir=args.rom_dir, script_dir=args.script_dir)
         thresholds = AlertThresholds(
             max_native_share_drop=args.max_native_drop,
@@ -1164,7 +1520,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             run_id = args.run_id or now_dt.strftime("%Y%m%dT%H%M%SZ")
             reports_out = _private_dir(state_dir / "runs" / run_id / "reports")
-            _ok, summary = CAP.run_suite(
+            suite_ok, summary = CAP.run_suite(
                 [str(app_bin)],
                 scenes,
                 CAP.Thresholds(),
@@ -1177,13 +1533,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_no_audio=args.allow_no_audio,
                 timeout_secs=args.timeout_secs,
             )
-            raw_reports = summary.pop("_raw_reports", {})
-            live_errors: list[tuple[str, str, str]] = []
-            if summary.get("status") == "disturbed_host":
-                live_errors.append(("__panel__", "disturbed_host", f"disturbed host: {summary.get('host_check')}"))
-            for entry in summary.get("scenes", []):
-                if entry.get("status") == "timeout":
-                    live_errors.append((entry["id"], "play_failure", f"{entry['id']}: scene timed out"))
+            raw_reports = dict(summary.pop("_raw_reports", {}) or {})
+            panel_ids = {s.scene_id for s in scenes}
+            summary_reports, _status, live_errors = _extract_summary_reports_and_errors(summary, panel_ids)
+            for sid, rep in summary_reports.items():
+                raw_reports.setdefault(sid, rep)
+            if not suite_ok and not live_errors:
+                live_errors.append(
+                    ("__panel__", "play_failure", f"live check-app-play suite returned failure (status={summary.get('status')!r})")
+                )
             rc, result = evaluate_panel(
                 scenes=scenes,
                 state_dir=state_dir,

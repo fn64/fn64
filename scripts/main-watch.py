@@ -438,7 +438,8 @@ class Watch:
             receipt = self.common / "fn64-gate-receipts" / tree
             if receipt.is_file():
                 with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError):
-                    grants = json.loads(receipt.read_bytes())["flagship"]["waivers"]
+                    flagship = json.loads(receipt.read_bytes())["flagship"]
+                    grants = list(flagship.get("waivers") or []) + list(flagship.get("hd_picture_changes") or [])
                     if grants:
                         st["waiver_expiry"] = min(int(w["expires"]) for w in grants)
             st.update(last_checked=head, last_green=head)
