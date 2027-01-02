@@ -1247,7 +1247,10 @@ impl RoomService {
             } => {
                 if let Some(link) = self.peers.get_mut(&from) {
                     let same = version == ROLLBACK_CAPABILITY_VERSION;
-                    link.rollback = if same { max_speculative_fields } else { 0 };
+                    link.rollback = match same {
+                        true => max_speculative_fields.min(MAX_SPECULATIVE_FIELDS),
+                        false => 0,
+                    };
                 }
             }
             ControlMessage::MatchReady { id, offer, binding } => {

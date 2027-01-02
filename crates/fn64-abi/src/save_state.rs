@@ -1376,6 +1376,8 @@ pub mod rollback {
             Ok(())
         }
 
+        /// A checkpoint this session cannot load is refused before anything
+        /// live changes, including the crash it was meant to rewind.
         pub fn restore(&self, slot: &Checkpoint) -> Result<ControllerPollOrdinal, SaveStateError> {
             let Some(saved) = &slot.saved else {
                 return Err(SaveStateError::Incompatible("empty rollback checkpoint"));
@@ -1384,12 +1386,31 @@ pub mod rollback {
                 return Err(SaveStateError::Incompatible("another rollback session"));
             }
             let crash = crate::session_crash();
-            let parked = match crash {
-                Some(_) => self.replace_crashed_cpu(saved),
-                None => Ok(()),
+            match self.input.checkpoint() {
+                // The crash may have left its SI poll half admitted, which the
+                // rewind discards. An ended session or source stays refused.
+                Err(SaveStateError::Busy(_)) if crash.is_some() => (),
+                poll => {
+                    poll?;
+                }
+            }
+            let state = LoadableState(decode_state(&slot.owners[..saved.len])?);
+            state.check_session()?;
+            check_state(&state.0, &slot.rdram.0)?;
+            // An RSP batch can span the VI where correction stops the pump.
+            // Its guest retirement cannot fire until we resume, so join it
+            // on the abandoned timeline, while that timeline still has the
+            // CPU that started it.
+            if task_dispatch::async_lle_render_pending() {
+                task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+            }
+            let Some(crash) = crash else {
+                return self.restore_parked(state, slot, saved);
             };
-            let restored = parked.and_then(|()| self.restore_parked(slot, saved));
-            if let (Err(_), Some(crash)) = (&restored, crash) {
+            let restored = self
+                .replace_crashed_cpu(saved)
+                .and_then(|()| self.restore_parked(state, slot, saved));
+            if restored.is_err() {
                 // Nothing was rewound, so the session is still the crashed one.
                 crate::guest_crash::record_session_fault(crash.export, crash.message);
             }
@@ -1405,11 +1426,6 @@ pub mod rollback {
             const STACK: u32 = SCRATCH + 0x100;
             const HANDLE: u32 = SCRATCH + 0x200;
             const KSEG0: u32 = 0x8000_0000;
-            // The crash may have left its SI poll half admitted. The rewind
-            // below discards that; an ended session or source stays refused.
-            if let Err(error @ SaveStateError::Incompatible(_)) = self.input.checkpoint() {
-                return Err(error);
-            }
             let (thread, priority, pif, paks) = with_executor(|exec| {
                 let thread = exec.sole_save_thread().ok_or(SaveStateError::Unsupported(
                     "the host owns guest threads or queues",
@@ -1491,19 +1507,11 @@ pub mod rollback {
 
         fn restore_parked(
             &self,
+            state: LoadableState,
             slot: &Checkpoint,
             saved: &Saved,
         ) -> Result<ControllerPollOrdinal, SaveStateError> {
-            // An RSP batch can span the VI where correction stops the pump.
-            // Its guest retirement cannot fire until we resume, so join it
-            // on the abandoned timeline before replacing RDRAM and RDP state.
-            if task_dispatch::async_lle_render_pending() {
-                self.input.checkpoint()?; // The batch must belong to this live session.
-                task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
-            }
             self.eligible()?;
-            let state = LoadableState(decode_state(&slot.owners[..saved.len])?);
-            state.check_session()?;
             apply_parked(state.0, &slot.rdram)?;
             // Unlike a file load this is the very same catalog and bank.
             with_parked(|_, exit| *exit = saved.exit).expect("checked parked runner");
@@ -1522,6 +1530,215 @@ pub mod rollback {
             }
             self.feed.0.set(Some(bundle));
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::recompiled::*;
+        use fn64_cpu_runtime::{
+            BackedPrecompiledGenerationCatalogV1, BankId, BlockRun, BootCicIdentity, BootContext,
+            BootCop0Context, BootRegion, BootTvStandard, CatalogBlockProgramV1, CodeBank, CpuFault,
+            CpuFaultKind, GeneratedBankRunner, HostFunctionCatalogV1, InstructionBudget,
+            ProgramArtifactIdentity, Rdram, Sha256Digest, BOOT_CONTEXT_SCHEMA_V1,
+        };
+
+        const THREAD: u32 = 0xb007;
+        const BANK: BankId = BankId::new(0xb007);
+        const ENTRY: u32 = 0x8000_2000;
+        const FLAG: u32 = 0x3000;
+        // Spin until FLAG is set, then jump into an MMIO page.
+        const GUEST: [u32; 8] = [
+            0x3c08_8000, // lui t0,0x8000
+            0x8d09_3000, // lw t1,FLAG(t0)
+            0x1120_fffe, // beqz t1,-2
+            0,
+            0x3c1a_a460, // lui k0,0xa460
+            0x0340_0008, // jr k0
+            0,
+            0,
+        ];
+
+        fn withheld(
+            at: ExecutionKey,
+            _: InstructionBudget,
+            _: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            let kind = CpuFaultKind::MissingAotEntry;
+            BlockRun::new(BlockExit::Fault(CpuFault { at, kind }), 0)
+        }
+
+        fn boot_context() -> BootContext {
+            let rom = with_host(|host| host.installed_rom.unwrap().sha256);
+            BootContext {
+                schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
+                producer: "fn64-abi rollback restore test".to_string(),
+                normalized_rom_sha256: Sha256Digest::from_bytes(rom),
+                cic: BootCicIdentity {
+                    ipl3_sha256: Sha256Digest::from_bytes([0; 32]),
+                },
+                region: BootRegion {
+                    destination_code: b'E',
+                    tv_standard: BootTvStandard::Ntsc,
+                },
+                entry_pc: ENTRY,
+                gprs: [0; 32],
+                hi: 0,
+                lo: 0,
+                cp0: BootCop0Context { registers: [0; 32] },
+            }
+        }
+
+        fn boot() {
+            let code: Vec<u8> = GUEST.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let mut rom = vec![0; 0x1000];
+            rom[0x100..0x100 + code.len()].copy_from_slice(&code);
+            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+            crate::load_rom(rom.clone());
+            with_executor(|exec| {
+                *exec = Executor::new_with_kernel_authority(
+                    fn64_runtime::KernelAuthority::guest_kernel(),
+                );
+            });
+            let entry = ExecutionKey::new(BANK, GuestPc::new(ENTRY));
+            let mut program = fn64_cpu_runtime::BlockProgram::new();
+            program
+                .register(
+                    CodeBank::new(BANK, entry.pc, vec![GUEST[0]]).unwrap(),
+                    GeneratedBankRunner::new_with_artifact_identity(
+                        BANK,
+                        withheld,
+                        ProgramArtifactIdentity::new([1; 32]),
+                    ),
+                )
+                .unwrap();
+            let program =
+                CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(64).unwrap())
+                    .unwrap();
+            let resolver = CatalogResolverInstallV1::new(
+                program,
+                HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+                ProgramArtifactIdentity::new([2; 32]),
+            );
+            let generations = BackedPrecompiledGenerationCatalogV1::new(
+                fn64_cpu_runtime::PrecompiledGenerationCatalog::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+            let mut import = install
+                .begin_bootstrap_import_v1(&rom, DEFAULT_RDRAM_SIZE, fn64_runtime::TvType::Ntsc)
+                .unwrap();
+            import
+                .publish_resident_rom_image(0x100, ENTRY, code.len() as u32)
+                .unwrap();
+            let validated = import.commit().unwrap();
+            boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
+                validated,
+                install,
+                entry,
+                boot_context(),
+                THREAD,
+                fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+            )
+            .unwrap();
+            let (backend, dpc) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
+            crate::set_render_backend(Box::new(backend), DEFAULT_RDRAM_SIZE);
+            crate::set_raw_dpc_session(dpc);
+        }
+
+        fn everything() -> impl PartialEq + std::fmt::Debug {
+            use sha2::{Digest, Sha256};
+            let rdram = read_guest_physical(0, DEFAULT_RDRAM_SIZE as u32).unwrap();
+            (
+                format!("{:?}", crate::session_crash().unwrap()),
+                with_executor(|exec| {
+                    (
+                        exec.quiet_snapshot(),
+                        exec.sole_save_thread(),
+                        exec.pif().evidence_snapshot(),
+                    )
+                }),
+                THREAD_CONTEXTS.with_borrow(|contexts| contexts.len()),
+                crate::authoritative_controller_poll_ordinal(),
+                crate::controller_input_wait(),
+                with_host(|host| (host.device_fabric.now(), host.runtime_rdram)),
+                <[u8; 32]>::from(Sha256::digest(rdram)),
+            )
+        }
+
+        #[test]
+        fn a_refused_checkpoint_leaves_the_crashed_session_alone() {
+            boot();
+            let first = ControllerPollOrdinal::new(3);
+            let mut machine = Machine::install(
+                Readback::MaterializeHostDigest,
+                NetplaySessionId::from_bytes([7; 16]),
+                ControllerPortSet::from_ports([fn64_runtime::ControllerPort::PORT_1]),
+                first,
+                1 << 20,
+            )
+            .unwrap();
+            for _ in 0..4 {
+                assert!(crate::run_one_step());
+            }
+            let mut slot = Checkpoint::new(1 << 20);
+            machine.capture(&mut slot).unwrap();
+            let saved_time = crate::sim_time();
+
+            assert!(write_guest_physical(FLAG, &[0, 0, 0, 1]));
+            for _ in 0..64 {
+                if crate::session_crash().is_some() {
+                    break;
+                }
+                let _ = crate::try_run_one_step();
+            }
+            let crashed = everything();
+
+            // A cut-off payload, then whole ones another session made.
+            let good = slot.owners.clone();
+            let len = slot.saved.as_ref().unwrap().len;
+            slot.saved.as_mut().unwrap().len = len - 1;
+            assert!(matches!(
+                machine.restore(&slot),
+                Err(SaveStateError::Malformed(_))
+            ));
+            assert_eq!(everything(), crashed);
+
+            let mismatches: [fn(&mut SessionState); 2] = [
+                |state| state.rdp_work.policy = "another policy".into(),
+                |state| state.runner.icache_tags.clear(),
+            ];
+            for mismatch in mismatches {
+                let mut state: SessionState = decode_state(&good[..len]).unwrap();
+                mismatch(&mut state);
+                let mut bytes = Vec::new();
+                state.encode(&mut bytes);
+                slot.owners[..bytes.len()].copy_from_slice(&bytes);
+                slot.saved.as_mut().unwrap().len = bytes.len();
+                assert!(matches!(
+                    machine.restore(&slot),
+                    Err(SaveStateError::Incompatible(_))
+                ));
+                assert_eq!(everything(), crashed);
+            }
+
+            // The refusals cost nothing: the intact checkpoint still rewinds.
+            slot.owners = good;
+            slot.saved.as_mut().unwrap().len = len;
+            assert_eq!(machine.restore(&slot).unwrap(), first);
+            assert!(crate::session_crash().is_none());
+            assert_eq!(crate::sim_time(), saved_time);
+            for _ in 0..4 {
+                assert!(crate::run_one_step());
+            }
+            crate::teardown_and_reset_session();
+            assert!(matches!(
+                machine.restore(&slot),
+                Err(SaveStateError::Incompatible("the rollback session ended"))
+            ));
         }
     }
 }

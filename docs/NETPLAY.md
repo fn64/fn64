@@ -1163,8 +1163,19 @@ successful polls against a recording independently of packet arrival order.
 experimental capability in room protocol 5, off unless asked for. PR 1 of #1502 added the
 socket-free `fn64_session::rollback` engine. PR 2a adds the negotiation, the coordinator in
 `fn64-net::room` and multi-peer proofs on both sides. No shipped app calls
-`RoomService::set_rollback_support`, so every room negotiates zero fields. The desktop toggle,
-a runner that drives the coordinator, and live cross-machine soaks are PR 2b.
+`RoomService::set_rollback_support`, so every room negotiates zero fields, and there is no desktop
+setting for it. Before an app may offer support, these must exist:
+
+- **Remote input for the runner.** In a speculative match `Lockstep` consumes each merged remote
+  bundle as soon as it is complete. `RunnerPort` reads those same bundles to feed the game process,
+  so it would find none and the game would wait forever. The coordinator also wants each seat's pads
+  as they arrive, which the two-party loopback link does not carry.
+- **The negotiated horizon outside the room service.** Neither `RoomView` nor the runner launch
+  carries it, so the runner cannot choose its engine and the status line cannot name the mode.
+- **A desktop runner on `Rollback`.** The shell's loop still boots and pumps the ordinary session.
+  It also needs the confirmed audio, rumble and save outputs, and a presentation reset on a rewind.
+- **Live proof.** Nothing here has run between two machines, and no test drives a 60 or 120 Hz
+  window over a rollback match. Smooth motion stays [suspended online](SETTINGS.md).
 
 ### Negotiation
 
@@ -1172,11 +1183,13 @@ a runner that drives the coordinator, and live cross-machine soaks are PR 2b.
 
 1. The host opts in with `RoomCommand::SetRollback`. Only then does it send `RollbackProbe`, with
    `ROLLBACK_CAPABILITY_VERSION = 1`, to each member and to later newcomers.
-2. A member that speaks this version and can rewind answers `RollbackSupport` with its own cap.
+2. A member that speaks this version and can rewind answers `RollbackSupport` with its own cap. The
+   host stores at most two fields, whatever the answer claims.
    Everyone else stays silent. An app from before rollback cannot decode the probe and drops it.
 3. At `MatchPropose` the host takes the least of its opt-in, its own support and the support of
    every player. A watcher's runner also plays the match, so it counts. One silent player, or another
-   capability version, yields zero.
+   capability version, yields zero. A watcher without the game has no runner and does not count. If
+   its app cannot decode the proposal, it stays in the room as a bystander of the match.
 
 A nonzero result travels beside the plan in `MatchPropose`. A zero result is left out, so the
 proposal has the bytes that protocol 5 always wrote, and `ROOM_PROTOCOL_VERSION` stays 5. A
@@ -1209,7 +1222,10 @@ prediction. The caller can submit authority at the same held poll and retry.
 A wrong prediction can crash the guest, which strands its coroutine inside the
 faulting instruction. Capture refuses that state. Restore unwinds the dead
 coroutine, parks a new one on a masked idle loop and installs the checkpoint over it.
-If anything fails, the original crash is latched again.
+Restore decodes the checkpoint and checks it against the session first. A damaged or foreign
+checkpoint is refused with the crashed guest, its input gate and RDRAM untouched. It then joins an
+outstanding RSP batch, and only after that replaces the coroutine. If a later step fails, the
+original crash is latched again.
 
 ### Prediction and publication
 
@@ -1269,6 +1285,9 @@ pad changed all five outputs.
 across each VI edge. Capture still refused the outstanding batch. All ten
 consecutive corrections matched the on-time run across twelve poll digests,
 the AI event stream and 16,384 PCM samples.
+`rollback_speculative_crash_while_an_rsp_batch_renders` crashes the guest in the retrace handler
+while such a batch is in flight. The corrected run equals the on-time run in all ten poll digests
+and every published output.
 
 The engine tests also force each of these against an on-time run of the same guest: a
 correction that removes a poll, seen from four stopping points; a crash in guest code and a host
@@ -1293,8 +1312,9 @@ and Controller Pak images. Counts are per peer.
 
 The first two rows ran once with Rumble Paks and once with Controller Paks, with equal counts.
 The `fn64-net` tests `room::service::tests::rollback` run the coordinator and `Lockstep` inside
-two- to four-member rooms with a synthetic game: the negotiation matrix, unchanged lockstep wire traffic,
-an older member, reordered frames, a watcher, a stall, an eviction and a match that ends mid-stall.
+two- to four-member rooms with a synthetic game: the negotiation matrix, unchanged lockstep wire
+traffic, an older member, reordered frames, a watcher, an older watcher without the game, a stall, an
+eviction and a match that ends mid-stall.
 
 These rooms ran on one Windows PC with a synthetic guest and a simulated network. They do not show
 that a commercial game stays eligible for checkpoints, that replay meets a frame deadline,

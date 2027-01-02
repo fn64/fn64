@@ -837,6 +837,48 @@ fn rollback_speculative_guest_crash() {
 }
 
 #[test]
+fn rollback_speculative_crash_while_an_rsp_batch_renders() {
+    let run = |late: bool| {
+        on_session_thread(move || {
+            let mut session = boot();
+            let mut trace = Trace::default();
+            install_spanning_batch(&mut session);
+            play_through(&mut session, &mut trace, 0);
+            wait(&mut session, 1);
+            install_branch(Branch::Crash);
+            if late {
+                let crossed = || {
+                    fn64_abi::concurrent_vi_presentations()
+                        + fn64_abi::audio_priority_vi_join_skips()
+                };
+                let before = crossed();
+                speculate(&mut session, Late::At(Boundary::Faulted(Poll::new(1))));
+                assert!(fn64_abi::session_crash().is_some());
+                // The retrace found the batch of poll 1 in flight, and its
+                // handler crashed before the batch's retirement deadline.
+                assert_eq!(crossed(), before + 1);
+                let device = fn64_abi::device_evidence_snapshot();
+                assert!(device.pending_dp_token.is_some());
+                trace.collect(&mut session);
+                assert_eq!(trace.digests.len(), 1);
+            }
+            ready(&mut session, 1);
+            session.reconcile().unwrap();
+            assert!(fn64_abi::session_crash().is_none());
+            trace.collect(&mut session);
+            play_through(&mut session, &mut trace, 9);
+            assert_eq!(trace.digests.len(), 10);
+            trace
+        })
+    };
+    let reference = run(false);
+    assert!(reference.pcm.iter().any(|&sample| sample != 0));
+    let corrected = run(true);
+    assert_eq!(corrected.digests, reference.digests);
+    assert!(corrected == reference);
+}
+
+#[test]
 fn rollback_prediction_without_video_stays_bounded() {
     assert_converges(|| install_branch(Branch::VideoOff), &[Late::Horizon]);
 }

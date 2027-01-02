@@ -193,6 +193,45 @@ impl Party {
         }
         room.command(0, rollback(fields));
         room.play(members);
+        Self::playing(room, members, fields)
+    }
+
+    /// The same room with one more member, whose app predates rollback and who
+    /// watches without the game. Returns how many messages it could not read.
+    fn beside_older_watcher(members: u8, fields: u8) -> (Self, usize) {
+        let mut room = Room::new(members + 1);
+        room.command(members, RoomCommand::RequestSeat(None));
+        room.older = Some(members);
+        for id in 0..members {
+            room.at(id).set_rollback_support(MAX_SPECULATIVE_FIELDS);
+        }
+        room.command(0, rollback(fields));
+        let mut roms = vec![RomStatus::HasGame; members.into()];
+        roms.push(RomStatus::MissingGame);
+        room.pick_game(&roms);
+        room.command(0, RoomCommand::StartMatch);
+        assert_eq!(room.taken(0), [Output::ReadSaves]);
+        let now = room.now;
+        room.at(0).propose_match(MATCH, vec![], now);
+        room.collect();
+        // Before rollback a proposal had no such field, and unknown ones fail.
+        let sent = room.queue.len();
+        room.queue.retain(|(_, to, bytes)| {
+            let field = b"max_speculative_fields";
+            *to != members || !bytes.windows(field.len()).any(|word| word == field)
+        });
+        let unread = room.dropped_by_older + sent - room.queue.len();
+        room.settle();
+        for id in 0..members {
+            room.ready(id, identity());
+        }
+        for id in 0..members {
+            assert!(room.taken(id).contains(&Output::StartRunner), "member {id}");
+        }
+        (Self::playing(room, members, fields), unread)
+    }
+
+    fn playing(mut room: Room, members: u8, fields: u8) -> Self {
         let players = (0..members)
             .map(|id| {
                 let service = room.at(id);
@@ -269,9 +308,9 @@ impl Party {
         }
         self.room.now += FRAME;
         let now = self.room.now;
-        for id in 0..self.players.len() as u8 {
-            self.room.at(id).flush_match_frame();
-            self.room.at(id).tick(now);
+        for service in self.room.services.values_mut() {
+            service.flush_match_frame();
+            service.tick(now);
         }
         self.room.collect();
         for packet in std::mem::take(&mut self.room.queue) {
@@ -409,6 +448,16 @@ fn another_rollback_version_plays_delayed_lockstep() {
     assert_eq!(room.at(0).peers[&MemberId(1)].rollback, 0);
     room.at(0).receive(MemberId(1), support(1), now);
     assert_eq!(room.at(0).peers[&MemberId(1)].rollback, 2);
+    // No peer can store a horizon this engine could not play.
+    for claimed in [3, u8::MAX] {
+        let support = RoomMessage::Control(ControlMessage::RollbackSupport {
+            version: ROLLBACK_CAPABILITY_VERSION,
+            max_speculative_fields: claimed,
+        });
+        room.at(0).receive(MemberId(1), support, now);
+        let stored = room.at(0).peers[&MemberId(1)].rollback;
+        assert_eq!(stored, MAX_SPECULATIVE_FIELDS, "{claimed}");
+    }
     // A newer host gets no answer from this version.
     room.at(1).set_rollback_support(2);
     room.at(1).take_outputs();
@@ -537,6 +586,36 @@ fn a_watcher_predicts_and_corrects_without_sending_input() {
         assert!(player.digests.len() > 100);
         assert_eq!(player.digests[..], expected[..player.digests.len()]);
     }
+}
+
+/// A watcher without the game has no runner, so it has no say in the horizon.
+/// An app from before rollback also cannot read the speculative proposal.
+#[test]
+fn an_older_watcher_without_the_game_stays_while_the_players_speculate() {
+    let watcher = MemberId(2);
+    let (mut party, unread) = Party::beside_older_watcher(2, 2);
+    assert_eq!(unread, 2, "the probe and the proposal");
+    let phase = |party: &mut Party| party.room.at(2).view().phase;
+    for field in 0..120 {
+        party.field(|_, _, random| Some(1 + random % 3));
+        assert!(!party.room.at(2).is_closed(), "field {field}");
+        assert!(party.room.at(0).peers.contains_key(&watcher));
+        assert!(matches!(phase(&mut party), MatchPhase::OthersPlaying));
+        assert!(party.room.at(2).lockstep().is_none());
+    }
+    assert_eq!(party.room.at(0).peers[&watcher].rollback, 0);
+    assert!(!party.sent.iter().any(|(member, _)| *member == 2));
+    assert!(party.overtaken);
+    assert!(party.corrections().iter().all(|&count| count > 20));
+    let expected = reference(party.ports(), 300, &[]);
+    for player in &party.players {
+        assert_eq!(player.speculation.stats().stalls, 0);
+        assert!(player.digests.len() > 100);
+        assert_eq!(player.digests[..], expected[..player.digests.len()]);
+    }
+    party.room.command(0, RoomCommand::EndMatch);
+    assert!(!party.room.at(2).is_closed());
+    assert!(!matches!(phase(&mut party), MatchPhase::OthersPlaying));
 }
 
 #[test]
