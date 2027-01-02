@@ -22,10 +22,10 @@ use std::sync::Arc;
 use fn64_render::{NeutralTriangleVertex, RectViewportPixels, TriangleSource};
 use fn64_render_ir::{Mat4 as IrMat4, PhysicalRange};
 
-use crate::combiner::CombineParams;
+use crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot, CombineParams};
 use crate::post_process::PresentationFrameShape;
 use crate::production::presentation_geometry::host_draw::{
-    append_solid_rect, append_triangle_draw,
+    append_packed_fill, append_solid_rect, append_triangle_draw,
 };
 use crate::production::presentation_geometry::replay::{DrawTiles, Rect};
 use crate::raw_dpc::{
@@ -312,6 +312,7 @@ pub(crate) struct WidescreenGbiTriangle {
     pub fog_enabled: bool,
     pub cull_front: bool,
     pub cull_back: bool,
+    pub shaded: bool,
     pub textured: bool,
     pub texture_perspective: bool,
     pub tile: u8,
@@ -358,6 +359,17 @@ pub(crate) struct LoweredWidescreenGeometry {
     pub cap_hit: bool,
 }
 
+/// Maximum horizontal TV-overscan margin (in native guest pixels) treated as
+/// full-width for clears, fades, letterbox bars, and skyboxes. Matches
+/// [`expand_scissor_for_widescreen`]'s 64 quarter-pixel (16 px) edge margin
+/// and `replay.rs`'s `MAX_DEPTH_BORDER_MARGIN`.
+const OVERSCAN_MARGIN_X: u32 = 16;
+
+/// Maximum vertical TV-overscan margin (in native guest pixels) treated as
+/// full-viewport for overscan-inset Z/color clears and full-screen fades.
+/// Strictly below 25% of 240p so split-screen halves never match.
+const OVERSCAN_MARGIN_Y: u32 = 24;
+
 /// One immutable host-replay operation in a committed widescreen HLE pass.
 #[derive(Clone, Debug)]
 pub(crate) enum WidescreenReplayOp {
@@ -366,12 +378,41 @@ pub(crate) enum WidescreenReplayOp {
         rgba: [u8; 4],
         is_full_clear: bool,
     },
+    PackedColorFill {
+        rect: HleReplayRect,
+        even_rgba16: u16,
+        odd_rgba16: u16,
+    },
     DepthFill {
         rect: HleReplayRect,
         depth_norm: f32,
         is_full_clear: bool,
     },
+    ShadedFillRect {
+        draws: [RetrievedTriangleDraw; 2],
+        rect: HleReplayRect,
+        tmem: Arc<TmemGpuProjection>,
+        tiles: Option<HleDrawTiles>,
+    },
     Perspective3dTriangle {
+        tri: WidescreenGbiTriangle,
+        other_mode: OtherMode,
+        combine_params: CombineParams,
+        tile_binding: TileBindingParams,
+        blend_color: Color4,
+        env_color: Color4,
+        prim_color: PrimColor,
+        fog_color: Color4,
+        scissor: RdpScissorRect,
+        prim_depth: Option<PrimDepth>,
+        combiner_constants: CombinerConstantRegisters,
+        tmem: Arc<TmemGpuProjection>,
+        tiles: Option<HleDrawTiles>,
+    },
+    /// Unclipped orthographic/2D GBI triangle preserved in exact source floats
+    /// so tiled 2D skyboxes and HUD quads share bit-identical vertex seams
+    /// instead of fixed-point Q16.16 guest-clipped slope quantization.
+    OrthoGbiTriangle {
         tri: WidescreenGbiTriangle,
         other_mode: OtherMode,
         combine_params: CombineParams,
@@ -408,6 +449,12 @@ pub(crate) struct WidescreenReplayPass {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingWidescreenPass {
     pub target_key: ColorTargetKey,
+    /// Actually written physical byte span of `target_key` (clamped to active
+    /// drawn rows >= configured VI height). Prevents a target whose
+    /// `TargetRows` history was inflated by an earlier multi-buffer clear from
+    /// evicting adjacent double/triple-buffered framebuffers in
+    /// [`HleWidescreenStore`].
+    pub active_range: PhysicalRange,
     pub touched_ranges: Vec<PhysicalRange>,
     pub replay_pass: WidescreenReplayPass,
 }
@@ -417,6 +464,7 @@ pub(crate) struct PendingWidescreenPass {
 pub(crate) struct CommittedWidescreenPass {
     pub write_generation: u64,
     pub target_key: ColorTargetKey,
+    pub active_range: PhysicalRange,
     pub touched_ranges: Vec<PhysicalRange>,
     pub committed_target_bytes: Arc<Vec<u8>>,
     pub replay_pass: Arc<WidescreenReplayPass>,
@@ -431,7 +479,7 @@ pub(crate) struct CommittedWidescreenPass {
 ///
 /// Supports multi-task frames (e.g., Task 1 clears & draws 3D world; Task 2
 /// draws 2D HUD overlays on the same framebuffer without clearing) and
-/// invalidates cleanly on any overlapping LLE / raw-DPC write or fallback.
+/// invalidates cleanly on any overlapping color-target write or fallback.
 #[derive(Default)]
 pub(crate) struct HleWidescreenStore {
     passes: HashMap<ColorTargetKey, CommittedWidescreenPass>,
@@ -451,14 +499,13 @@ impl HleWidescreenStore {
         self.passes.is_empty()
     }
 
+    /// Evict committed widescreen passes whose active color-target range
+    /// overlaps `range`. Deliberately ignores shared Z-buffers in
+    /// `touched_ranges` so Frame N+1's Z-buffer writes never evict Frame N's
+    /// double/triple-buffered color pass while VI is scanning it out.
     pub(crate) fn invalidate_overlapping_range(&mut self, range: PhysicalRange) {
-        self.passes.retain(|key, pass| {
-            !crate::targets::physical_ranges_overlap(key.range(), range)
-                && !pass
-                    .touched_ranges
-                    .iter()
-                    .any(|r| crate::targets::physical_ranges_overlap(*r, range))
-        });
+        self.passes
+            .retain(|_, pass| !crate::targets::physical_ranges_overlap(pass.active_range, range));
     }
 
     pub(crate) fn can_append_overlay(&self, pending: &PendingWidescreenPass) -> bool {
@@ -504,6 +551,18 @@ impl HleWidescreenStore {
             existing.replay_pass = Arc::new(merged);
             existing.committed_target_bytes = committed_target_bytes;
             existing.write_generation = generation;
+            let union_start = existing
+                .active_range
+                .start()
+                .get()
+                .min(pending.active_range.start().get());
+            let union_end = existing
+                .active_range
+                .end()
+                .max(pending.active_range.end());
+            if let Ok(union_range) = key.address().layout().range(union_start, union_end) {
+                existing.active_range = union_range;
+            }
             for r in pending.touched_ranges {
                 if !existing.touched_ranges.contains(&r) {
                     existing.touched_ranges.push(r);
@@ -512,8 +571,10 @@ impl HleWidescreenStore {
             return;
         }
 
-        // Remove any prior pass overlapping this color target's physical range.
-        self.invalidate_overlapping_range(key.range());
+        // Remove any prior pass overlapping this color target's active byte
+        // span (without evicting disjoint sibling framebuffers when TargetRows
+        // remembers a larger historical clear height).
+        self.invalidate_overlapping_range(pending.active_range);
 
         // Only retain passes that actually contain genuine 3D perspective
         // geometry; a pure 2D/orthographic task (or an already-presented 3D
@@ -525,6 +586,7 @@ impl HleWidescreenStore {
                 CommittedWidescreenPass {
                     write_generation: generation,
                     target_key: key,
+                    active_range: pending.active_range,
                     touched_ranges: pending.touched_ranges,
                     committed_target_bytes,
                     replay_pass: Arc::new(pending.replay_pass),
@@ -545,8 +607,8 @@ impl HleWidescreenStore {
             .filter(|pass| {
                 pass.replay_pass.has_perspective_3d
                     && pass.replay_pass.complete
-                    && pass.target_key.address().get() <= vi_origin
-                    && vi_origin < pass.target_key.range().end()
+                    && pass.active_range.start().get() <= vi_origin
+                    && vi_origin < pass.active_range.end()
                     && row_step_ok(pass.target_key)
             })
             .max_by_key(|pass| pass.target_key.address().get())?;
@@ -560,12 +622,15 @@ impl HleWidescreenStore {
 /// guest execution.
 pub(crate) struct WidescreenBatchJoiner<'a> {
     lowered: &'a LoweredWidescreenGeometry,
+    configured_height: u32,
     next_tri: usize,
     primary_target: Option<ColorTargetKey>,
     primary_z_addr: Option<u32>,
     cleared_z_targets: HashMap<u32, (u16, HleReplayRect)>,
-    cleared_color_targets: HashMap<u32, ([u8; 4], HleReplayRect)>,
+    /// Value: `(clear_rgba, rect, is_exact_full_target)`.
+    cleared_color_targets: HashMap<u32, ([u8; 4], HleReplayRect, bool)>,
     pre3d_ops_by_target: HashMap<u32, Vec<WidescreenReplayOp>>,
+    max_written_y_by_target: HashMap<u32, u32>,
     single_non3d_target: Option<ColorTargetKey>,
     multiple_non3d_targets: bool,
     clear_rgba: Option<[u8; 4]>,
@@ -578,15 +643,17 @@ pub(crate) struct WidescreenBatchJoiner<'a> {
 }
 
 impl<'a> WidescreenBatchJoiner<'a> {
-    pub(crate) fn new(lowered: &'a LoweredWidescreenGeometry) -> Self {
+    pub(crate) fn new(lowered: &'a LoweredWidescreenGeometry, configured_height: u32) -> Self {
         Self {
             lowered,
+            configured_height,
             next_tri: 0,
             primary_target: None,
             primary_z_addr: None,
             cleared_z_targets: HashMap::new(),
             cleared_color_targets: HashMap::new(),
             pre3d_ops_by_target: HashMap::new(),
+            max_written_y_by_target: HashMap::new(),
             single_non3d_target: None,
             multiple_non3d_targets: false,
             clear_rgba: None,
@@ -600,6 +667,44 @@ impl<'a> WidescreenBatchJoiner<'a> {
                 validity_words: [0; crate::tmem::TMEM_VALIDITY_WORDS],
             }),
         }
+    }
+
+    fn active_height(&self, key: ColorTargetKey) -> u32 {
+        let key_h = key.extent().height();
+        if self.configured_height == 0 {
+            key_h
+        } else {
+            self.configured_height.min(key_h)
+        }
+    }
+
+    fn note_written_y(&mut self, addr: u32, y1: u32) {
+        let entry = self.max_written_y_by_target.entry(addr).or_insert(0);
+        *entry = (*entry).max(y1);
+    }
+
+    fn compute_active_range(&self, key: ColorTargetKey) -> PhysicalRange {
+        let key_h = key.extent().height();
+        let max_y = self
+            .max_written_y_by_target
+            .get(&key.address().get())
+            .copied()
+            .unwrap_or(0);
+        let floor_h = if self.configured_height == 0 {
+            key_h
+        } else {
+            self.configured_height.min(key_h)
+        };
+        let active_rows = max_y.max(floor_h).min(key_h).max(1);
+        let row_bytes =
+            u64::from(key.extent().width()).saturating_mul(u64::from(key.format().bytes_per_pixel()));
+        let active_end = u64::from(key.address().get())
+            .saturating_add(u64::from(active_rows).saturating_mul(row_bytes))
+            .min(u64::from(key.range().end())) as u32;
+        key.address()
+            .layout()
+            .range(key.address().get(), active_end)
+            .unwrap_or_else(|_| key.range())
     }
 
     pub(crate) fn invalidate_tmem_cache(&mut self) {
@@ -660,13 +765,32 @@ impl<'a> WidescreenBatchJoiner<'a> {
                 });
             }
         }
-        if let Some(&(rgba, c_rect)) = self.cleared_color_targets.get(&key.address().get()) {
-            self.clear_rgba = Some(rgba);
-            self.push_op(WidescreenReplayOp::ColorFill {
-                rect: c_rect,
-                rgba,
-                is_full_clear: true,
-            });
+        if let Some(&(rgba, c_rect, is_exact_full)) =
+            self.cleared_color_targets.get(&key.address().get())
+        {
+            if is_exact_full {
+                self.clear_rgba = Some(rgba);
+                self.push_op(WidescreenReplayOp::ColorFill {
+                    rect: c_rect,
+                    rgba,
+                    is_full_clear: true,
+                });
+            } else {
+                // Overscan-inset full-viewport clear: seed the canvas with
+                // opaque black so TV overscan borders stay cleanly black
+                // (never seeded with stale 4:3 framebuffer pixels via
+                // `expand_widescreen_seed`), then let the widened `ColorFill`
+                // or pre-3D `ShadedFillRect` paint the active viewport across
+                // the full 16:9 / 21:9 width.
+                self.clear_rgba = Some([0, 0, 0, 255]);
+                if rgba != [0, 0, 0, 0] {
+                    self.push_op(WidescreenReplayOp::ColorFill {
+                        rect: c_rect,
+                        rgba,
+                        is_full_clear: false,
+                    });
+                }
+            }
         }
         if let Some(pre_ops) = self.pre3d_ops_by_target.remove(&key.address().get()) {
             for op in pre_ops {
@@ -757,12 +881,17 @@ impl<'a> WidescreenBatchJoiner<'a> {
             }
         }
         self.has_perspective_3d = true;
+        self.note_written_y(
+            key.address().get(),
+            u32::from(scissor.lower_right_y()).div_ceil(4),
+        );
         let tiles = snapshot_draw_tiles(state, tri.tile, tri.max_level);
-        let tile_binding = if tri.textured {
-            tiles.table[usize::from(tri.tile & 7)]
-        } else {
-            TileBindingParams::unbound()
-        };
+        // Always match `tile_binding` to `tiles.table[tile & 7]` whenever
+        // `tiles: Some(tiles)` is supplied: on N64 RDP hardware, `gSPTexture`
+        // disable does not detach `TEXEL0` from `CombineParams`, so passing
+        // `TileBindingParams::unbound()` alongside a bound `tiles` table makes
+        // `host_draw` set `TEXEL0` and triggers `TMEM_SAMPLE_STATUS_NO_TILE_BINDING`.
+        let tile_binding = tiles.table[usize::from(tri.tile & 7)];
         let tmem = self.current_tmem(tmem_shadow);
         let combiner_constants = CombinerConstantRegisters {
             convert: state.convert(),
@@ -786,13 +915,66 @@ impl<'a> WidescreenBatchJoiner<'a> {
         });
     }
 
+    fn emit_ortho_gbi_triangle(
+        &mut self,
+        tri: WidescreenGbiTriangle,
+        key: ColorTargetKey,
+        state: &RdpState,
+        tmem_shadow: &HlePhysicalTmemShadow,
+        scissor: RdpScissorRect,
+    ) {
+        if project_ortho_gbi_screen_pts(&tri).is_none() {
+            return;
+        }
+        let tiles = snapshot_draw_tiles(state, tri.tile, tri.max_level);
+        let tile_binding = tiles.table[usize::from(tri.tile & 7)];
+        let tmem = self.current_tmem(tmem_shadow);
+        let combiner_constants = CombinerConstantRegisters {
+            convert: state.convert(),
+            key_r: state.key_r(),
+            key_gb: state.key_gb(),
+        };
+        let sc_y1 = u32::from(scissor.lower_right_y()).div_ceil(4);
+        let op = WidescreenReplayOp::OrthoGbiTriangle {
+            tri,
+            other_mode: state.other_mode(),
+            combine_params: state.combine(),
+            tile_binding,
+            blend_color: state.blend_color(),
+            env_color: state.env_color(),
+            prim_color: state.prim_color(),
+            fog_color: state.fog_color(),
+            scissor,
+            prim_depth: state.prim_depth(),
+            combiner_constants,
+            tmem,
+            tiles: Some(tiles),
+        };
+        if self.primary_target.is_none() {
+            self.note_non3d_target(key);
+            self.note_written_y(key.address().get(), sc_y1);
+            let list = self
+                .pre3d_ops_by_target
+                .entry(key.address().get())
+                .or_default();
+            if list.len() < MAX_WIDESCREEN_OPS {
+                list.push(op);
+            }
+        } else if self.primary_target == Some(key) {
+            self.note_written_y(key.address().get(), sc_y1);
+            self.push_op(op);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_fill_rect(
         &mut self,
         key: ColorTargetKey,
         mode: OtherMode,
-        fill_color: FillColor,
+        fill_color: Option<FillColor>,
         fill: FillRectangle,
+        state: &RdpState,
+        tmem_shadow: &HlePhysicalTmemShadow,
         scissor: RdpScissorRect,
         was_skipped_empty: bool,
     ) {
@@ -806,16 +988,128 @@ impl<'a> WidescreenBatchJoiner<'a> {
             x1: key.extent().width(),
             y1: key.extent().height(),
         };
+        let addr = key.address().get();
+        let active_h = self.active_height(key);
+
+        if matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle) {
+            // Outside CycleType::Fill, RDP FillRectangle lower-right bounds are
+            // exclusive and pixels flow through the combiner and blender
+            // (matching `replay.rs` StepKind::Shaded).
+            if (mode.depth_compare_enabled() || mode.depth_update_enabled())
+                && !mode.primitive_depth_source()
+            {
+                self.complete = false;
+                return;
+            }
+            let left = i32::from(fill.upper_left_x()) >> 2;
+            let top = i32::from(fill.upper_left_y()) >> 2;
+            let right = i32::from(fill.lower_right_x()) >> 2;
+            let bottom = i32::from(fill.lower_right_y()) >> 2;
+            if left >= right || top >= bottom {
+                return;
+            }
+            let sc_x0 = scissor.first_column();
+            let sc_y0 = u32::from(scissor.upper_left_y()).div_ceil(4);
+            let sc_x1 = scissor.column_limit().min(whole.x1);
+            let sc_y1 = u32::from(scissor.lower_right_y())
+                .div_ceil(4)
+                .min(whole.y1);
+            let rect = HleReplayRect {
+                x0: (left.max(0) as u32).max(sc_x0),
+                y0: (top.max(0) as u32).max(sc_y0),
+                x1: (right.max(0) as u32).min(sc_x1),
+                y1: (bottom.max(0) as u32).min(sc_y1),
+            };
+            if rect.is_empty() {
+                return;
+            }
+            let combine = state.combine();
+            let two_cycle = mode.cycle_type() == CycleType::TwoCycle;
+            let reads_texels = combine_reads_texels(combine, two_cycle);
+            let (tiles, tile_binding, tmem) = if reads_texels {
+                let tiles = snapshot_draw_tiles(state, 0, 0);
+                let tile_binding = tiles.table[0];
+                (Some(tiles), tile_binding, self.current_tmem(tmem_shadow))
+            } else {
+                (None, TileBindingParams::unbound(), Arc::clone(&self.zero_tmem))
+            };
+            let combiner_constants = CombinerConstantRegisters {
+                convert: state.convert(),
+                key_r: state.key_r(),
+                key_gb: state.key_gb(),
+            };
+            let viewport = RectViewportPixels {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let draws = unit_rect_vertices().map(|vertices| RetrievedTriangleDraw {
+                vertices,
+                source: TriangleSource::TextureRectangle,
+                viewport: Some(viewport),
+                other_mode: mode,
+                combine_params: combine,
+                tile_binding,
+                blend_color: state.blend_color(),
+                env_color: state.env_color(),
+                prim_color: state.prim_color(),
+                fog_color: state.fog_color(),
+                scissor: Some(scissor),
+                prim_depth: state.prim_depth(),
+                combiner_constants,
+            });
+            let op = WidescreenReplayOp::ShadedFillRect {
+                draws,
+                rect,
+                tmem,
+                tiles,
+            };
+            let is_overscan_full =
+                rect_covers_viewport_with_overscan(rect, key.extent().width(), active_h);
+            if self.primary_target.is_none() {
+                self.note_non3d_target(key);
+                self.note_written_y(addr, rect.y1);
+                if !mode.force_blend()
+                    && !reads_texels
+                    && is_overscan_full
+                    && self
+                        .pre3d_ops_by_target
+                        .get(&addr)
+                        .is_none_or(Vec::is_empty)
+                {
+                    // Sentinel `[0, 0, 0, 0]` requests an opaque black canvas
+                    // seed without emitting a duplicate solid `ColorFill`,
+                    // letting this `ShadedFillRect` paint the real combiner color.
+                    self.cleared_color_targets
+                        .entry(addr)
+                        .or_insert(([0, 0, 0, 0], rect, false));
+                }
+                let list = self.pre3d_ops_by_target.entry(addr).or_default();
+                if list.len() < MAX_WIDESCREEN_OPS {
+                    list.push(op);
+                }
+            } else if self.primary_target == Some(key) {
+                self.note_written_y(addr, rect.y1);
+                self.push_op(op);
+            }
+            return;
+        }
+
+        if mode.cycle_type() != CycleType::Fill {
+            return;
+        }
+        let Some(fill_color) = fill_color else {
+            return;
+        };
         let Some(rect) = resolve_fill_rect(fill, scissor, whole) else {
             return;
         };
-        let is_full = rect.covers_extent(key.extent().width(), key.extent().height());
-        let addr = key.address().get();
+        let is_exact_full = rect.covers_extent(key.extent().width(), key.extent().height());
+        let is_overscan_full =
+            rect_covers_viewport_with_overscan(rect, key.extent().width(), active_h);
 
-        if is_full
-            && mode.cycle_type() == CycleType::Fill
-            && key.format() == ColorTargetFormat::Rgba16
-        {
+        if is_overscan_full && key.format() == ColorTargetFormat::Rgba16 {
             let hi = (fill_color.value() >> 16) as u16;
             let lo = fill_color.value() as u16;
             if hi == lo {
@@ -823,45 +1117,75 @@ impl<'a> WidescreenBatchJoiner<'a> {
             }
         }
 
-        let Some(rgba) = uniform_fill_rgba(key.format(), fill_color) else {
-            return;
-        };
-
-        if self.primary_target.is_none() {
-            if is_full && mode.cycle_type() == CycleType::Fill {
-                self.cleared_color_targets.insert(addr, (rgba, rect));
-                self.pre3d_ops_by_target.remove(&addr);
-            } else {
-                self.note_non3d_target(key);
-                let list = self.pre3d_ops_by_target.entry(addr).or_default();
-                if list.len() < MAX_WIDESCREEN_OPS {
-                    list.push(WidescreenReplayOp::ColorFill {
-                        rect,
-                        rgba,
-                        is_full_clear: false,
-                    });
+        if let Some(rgba) = uniform_fill_rgba(key.format(), fill_color) {
+            if self.primary_target.is_none() {
+                self.note_written_y(addr, rect.y1);
+                if is_exact_full {
+                    self.cleared_color_targets.insert(addr, (rgba, rect, true));
+                    self.pre3d_ops_by_target.remove(&addr);
+                } else if is_overscan_full {
+                    self.cleared_color_targets.insert(addr, (rgba, rect, false));
+                    self.pre3d_ops_by_target.remove(&addr);
+                } else {
+                    self.note_non3d_target(key);
+                    let list = self.pre3d_ops_by_target.entry(addr).or_default();
+                    if list.len() < MAX_WIDESCREEN_OPS {
+                        list.push(WidescreenReplayOp::ColorFill {
+                            rect,
+                            rgba,
+                            is_full_clear: false,
+                        });
+                    }
                 }
+                return;
+            }
+
+            if self.primary_target == Some(key) {
+                self.note_written_y(addr, rect.y1);
+                self.push_op(WidescreenReplayOp::ColorFill {
+                    rect,
+                    rgba,
+                    is_full_clear: is_exact_full,
+                });
+            } else if self.primary_z_addr == Some(addr)
+                && is_overscan_full
+                && key.format() == ColorTargetFormat::Rgba16
+            {
+                let hi = (fill_color.value() >> 16) as u16;
+                self.push_op(WidescreenReplayOp::DepthFill {
+                    rect,
+                    depth_norm: decode_z_clear_norm(hi),
+                    is_full_clear: true,
+                });
             }
             return;
         }
 
-        if self.primary_target == Some(key) {
-            self.push_op(WidescreenReplayOp::ColorFill {
+        // Packed even/odd RGBA16 FillColor (`hi != lo`).
+        if key.format() == ColorTargetFormat::Rgba16 {
+            let even_rgba16 = (fill_color.value() >> 16) as u16;
+            let odd_rgba16 = fill_color.value() as u16;
+            let op = WidescreenReplayOp::PackedColorFill {
                 rect,
-                rgba,
-                is_full_clear: is_full && mode.cycle_type() == CycleType::Fill,
-            });
-        } else if self.primary_z_addr == Some(addr)
-            && is_full
-            && mode.cycle_type() == CycleType::Fill
-            && key.format() == ColorTargetFormat::Rgba16
-        {
-            let hi = (fill_color.value() >> 16) as u16;
-            self.push_op(WidescreenReplayOp::DepthFill {
-                rect,
-                depth_norm: decode_z_clear_norm(hi),
-                is_full_clear: true,
-            });
+                even_rgba16,
+                odd_rgba16,
+            };
+            if self.primary_target.is_none() {
+                self.note_non3d_target(key);
+                self.note_written_y(addr, rect.y1);
+                if is_overscan_full {
+                    self.cleared_color_targets
+                        .insert(addr, ([0, 0, 0, 0], rect, false));
+                    self.pre3d_ops_by_target.remove(&addr);
+                }
+                let list = self.pre3d_ops_by_target.entry(addr).or_default();
+                if list.len() < MAX_WIDESCREEN_OPS {
+                    list.push(op);
+                }
+            } else if self.primary_target == Some(key) {
+                self.note_written_y(addr, rect.y1);
+                self.push_op(op);
+            }
         }
     }
 
@@ -909,8 +1233,25 @@ impl<'a> WidescreenBatchJoiner<'a> {
                     }
                     return;
                 }
-                // Orthographic / 2D GBI triangle: do NOT widen! Keep exact
-                // guest 4:3 geometry centered in the 4:3 safe area.
+                // Orthographic / 2D GBI triangle: preserve exact unclipped
+                // source floats when no near/far Z-clipping occurred so tiled
+                // 2D skyboxes and HUD quads keep bit-identical shared edges.
+                if can_emit_exact_ortho_gbi(gbi_tri) {
+                    if cmd_start == gbi_tri.rdp_word_start {
+                        let tri_clone = gbi_tri.clone();
+                        self.emit_ortho_gbi_triangle(
+                            tri_clone,
+                            key,
+                            state,
+                            tmem_shadow,
+                            scissor,
+                        );
+                    }
+                    if cmd_end == gbi_tri.rdp_word_end {
+                        self.next_tri += 1;
+                    }
+                    return;
+                }
                 if cmd_end == gbi_tri.rdp_word_end {
                     self.next_tri += 1;
                 }
@@ -922,6 +1263,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
         }
         let (retrieved, tmem, tiles) =
             self.build_retrieved_raw_triangle(triangle, state, tmem_shadow, Some(scissor));
+        let sc_y1 = u32::from(scissor.lower_right_y()).div_ceil(4);
         let op = WidescreenReplayOp::Non3dDraw {
             retrieved,
             tmem,
@@ -929,6 +1271,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
         };
         if self.primary_target.is_none() {
             self.note_non3d_target(key);
+            self.note_written_y(key.address().get(), sc_y1);
             let list = self
                 .pre3d_ops_by_target
                 .entry(key.address().get())
@@ -937,6 +1280,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
                 list.push(op);
             }
         } else if self.primary_target == Some(key) {
+            self.note_written_y(key.address().get(), sc_y1);
             self.push_op(op);
         }
     }
@@ -1004,6 +1348,8 @@ impl<'a> WidescreenBatchJoiner<'a> {
                 prim_depth: state.prim_depth(),
                 combiner_constants,
             };
+            let rect_y1 = (verts.viewport.bottom.max(0) as u32)
+                .min(u32::from(scissor.lower_right_y()).div_ceil(4));
             let op = WidescreenReplayOp::Non3dDraw {
                 retrieved,
                 tmem: Arc::clone(&tmem),
@@ -1011,6 +1357,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
             };
             if self.primary_target.is_none() {
                 self.note_non3d_target(key);
+                self.note_written_y(key.address().get(), rect_y1);
                 let list = self
                     .pre3d_ops_by_target
                     .entry(key.address().get())
@@ -1019,6 +1366,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
                     list.push(op);
                 }
             } else if self.primary_target == Some(key) {
+                self.note_written_y(key.address().get(), rect_y1);
                 self.push_op(op);
             }
         }
@@ -1051,16 +1399,11 @@ impl<'a> WidescreenBatchJoiner<'a> {
         let vertices = [to_neutral(0), to_neutral(1), to_neutral(2)];
         let tile_idx = triangle.tile().array_index() as u8;
         let tiles = snapshot_draw_tiles(state, tile_idx, triangle.level());
-        let tile_binding = if triangle.flags().textured() {
-            tiles.table[usize::from(tile_idx & 7)]
-        } else {
-            TileBindingParams::unbound()
-        };
-        let tmem = if triangle.flags().textured() {
-            self.current_tmem(tmem_shadow)
-        } else {
-            Arc::clone(&self.zero_tmem)
-        };
+        // Keep `tile_binding` and `tmem` consistent with `tiles: Some(tiles)`
+        // even when `triangle.flags().textured()` is false (see
+        // `emit_perspective_triangle`).
+        let tile_binding = tiles.table[usize::from(tile_idx & 7)];
+        let tmem = self.current_tmem(tmem_shadow);
         let combiner_constants = CombinerConstantRegisters {
             convert: state.convert(),
             key_r: state.key_r(),
@@ -1086,8 +1429,10 @@ impl<'a> WidescreenBatchJoiner<'a> {
 
     pub(crate) fn finish(mut self) -> Option<PendingWidescreenPass> {
         if let Some(target_key) = self.primary_target {
+            let active_range = self.compute_active_range(target_key);
             return Some(PendingWidescreenPass {
                 target_key,
+                active_range,
                 touched_ranges: self.touched_ranges,
                 replay_pass: WidescreenReplayPass {
                     clear_rgba: self.clear_rgba,
@@ -1102,10 +1447,15 @@ impl<'a> WidescreenBatchJoiner<'a> {
         if !self.multiple_non3d_targets {
             if let Some(target_key) = self.single_non3d_target {
                 let addr = target_key.address().get();
-                let clear_rgba = self.cleared_color_targets.get(&addr).map(|(c, _)| *c);
+                let clear_rgba = self
+                    .cleared_color_targets
+                    .get(&addr)
+                    .map(|(c, _, is_exact)| if *is_exact { *c } else { [0, 0, 0, 255] });
                 let ops = self.pre3d_ops_by_target.remove(&addr).unwrap_or_default();
+                let active_range = self.compute_active_range(target_key);
                 return Some(PendingWidescreenPass {
                     target_key,
+                    active_range,
                     touched_ranges: self.touched_ranges,
                     replay_pass: WidescreenReplayPass {
                         clear_rgba,
@@ -1412,11 +1762,662 @@ fn offset_non3d_draw(
     shifted
 }
 
-fn covers_guest_extent_with_margin(rect: HleReplayRect, guest_w: u32, guest_h: u32) -> bool {
-    rect.x0 <= 4
-        && rect.y0 <= 4
-        && rect.x1 >= guest_w.saturating_sub(4)
-        && rect.y1 >= guest_h.saturating_sub(4)
+fn unit_rect_vertices() -> [[NeutralTriangleVertex; 3]; 2] {
+    let at = |x, y| NeutralTriangleVertex {
+        x,
+        y,
+        z: 0.0,
+        w: 1.0,
+        color: [0.0; 4],
+        texcoord: [0.0; 2],
+    };
+    [
+        [at(-1.0, 1.0), at(-1.0, -1.0), at(1.0, 1.0)],
+        [at(1.0, 1.0), at(-1.0, -1.0), at(1.0, -1.0)],
+    ]
+}
+
+fn combine_reads_texels(combine: CombineParams, two_cycle: bool) -> bool {
+    let slots = [
+        (ColorInputSlot::A, AlphaInputSlot::A),
+        (ColorInputSlot::B, AlphaInputSlot::B),
+        (ColorInputSlot::C, AlphaInputSlot::C),
+        (ColorInputSlot::D, AlphaInputSlot::D),
+    ];
+    let cycles: &[bool] = if two_cycle { &[false, true] } else { &[true] };
+    for &last in cycles {
+        for (color, alpha) in slots {
+            if matches!(
+                combine.decode_color(color, last),
+                ColorInput::Texel0
+                    | ColorInput::Texel0Alpha
+                    | ColorInput::Texel1
+                    | ColorInput::Texel1Alpha
+            ) {
+                return true;
+            }
+            if matches!(
+                combine.decode_alpha(alpha, last),
+                AlphaInput::Texel0 | AlphaInput::Texel1
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when `rect` spans the full guest 4:3 width within TV overscan margins
+/// (`<= 16 px` on each horizontal edge and at least 75% of guest width).
+fn rect_covers_full_width_with_overscan(rect: HleReplayRect, guest_w: u32) -> bool {
+    guest_w > 0
+        && rect.x0 <= OVERSCAN_MARGIN_X
+        && rect.x1 >= guest_w.saturating_sub(OVERSCAN_MARGIN_X)
+        && rect.x1.saturating_sub(rect.x0).saturating_mul(4) >= guest_w.saturating_mul(3)
+}
+
+/// True when `rect` spans the full active guest viewport within TV overscan
+/// margins (`<= 16 px` horizontal, `<= 24 px` vertical, `>= 75%` of each axis).
+fn rect_covers_viewport_with_overscan(rect: HleReplayRect, guest_w: u32, active_h: u32) -> bool {
+    active_h > 0
+        && rect_covers_full_width_with_overscan(rect, guest_w)
+        && rect.y0 <= OVERSCAN_MARGIN_Y
+        && rect.y1 >= active_h.saturating_sub(OVERSCAN_MARGIN_Y)
+        && rect.y1.saturating_sub(rect.y0).saturating_mul(4) >= active_h.saturating_mul(3)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Non3dWidenPolicy {
+    Center,
+    ScaleHorizontalSpan { src_left: f32, src_right: f32 },
+    StretchTextureRect,
+    TileExtendTextureRect,
+}
+
+fn can_emit_exact_ortho_gbi(tri: &WidescreenGbiTriangle) -> bool {
+    tri.verts.iter().all(|v| {
+        v.clip.iter().all(|c| c.is_finite())
+            && v.clip[3] > 1e-6
+            && v.clip[2].abs() <= v.clip[3] + 1e-4
+    })
+}
+
+fn project_ortho_gbi_screen_pts(tri: &WidescreenGbiTriangle) -> Option<[[f32; 2]; 3]> {
+    let vp = tri.viewport;
+    let mut pts = [[0.0f32; 2]; 3];
+    for (dst, v) in pts.iter_mut().zip(&tri.verts) {
+        let w = v.clip[3];
+        if !w.is_finite() || w <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / w;
+        let sx = vp.tx + (v.clip[0] * inv_w) * vp.sx;
+        let sy = vp.ty - (v.clip[1] * inv_w) * vp.sy;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        *dst = [sx, sy];
+    }
+    let area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1])
+        - (pts[2][0] - pts[0][0]) * (pts[1][1] - pts[0][1]);
+    if area == 0.0 || (tri.cull_front && tri.cull_back) {
+        return None;
+    }
+    let is_front = area < 0.0;
+    if (is_front && tri.cull_front) || (!is_front && tri.cull_back) {
+        return None;
+    }
+    Some(pts)
+}
+
+fn project_ortho_gbi_raster_verts(
+    tri: &WidescreenGbiTriangle,
+    layout: WidescreenCanvasLayout,
+    policy: Non3dWidenPolicy,
+) -> Option<[RasterVertex; 3]> {
+    let pts = project_ortho_gbi_screen_pts(tri)?;
+    let vp = tri.viewport;
+    let w_min = tri
+        .verts
+        .iter()
+        .map(|v| v.clip[3])
+        .fold(f32::INFINITY, f32::min);
+    let projective = tri.textured && tri.texture_perspective && w_min.is_finite() && w_min > 1e-6;
+    let pad_x = layout.pad_left as f32;
+    let mut out = [RasterVertex {
+        position: [0.0; 4],
+        uv: [0.0; 2],
+        color: [0.0; 4],
+    }; 3];
+    for i in 0..3 {
+        let v = &tri.verts[i];
+        let w = v.clip[3];
+        let ndc_z = v.clip[2] / w;
+        if !ndc_z.is_finite() {
+            return None;
+        }
+        let sx = match policy {
+            Non3dWidenPolicy::ScaleHorizontalSpan {
+                src_left,
+                src_right,
+            } if src_right - src_left > 1e-4 => {
+                (pts[i][0] - src_left) * (layout.wide_width as f32 / (src_right - src_left))
+            }
+            _ => pts[i][0] + pad_x,
+        };
+        let sy = pts[i][1];
+        let sz_norm = ((vp.tz + ndc_z * vp.sz) * 32.0).clamp(0.0, 32767.0) / 32768.0;
+        let uv = if tri.textured {
+            [
+                v.s_texel_q5 * tri.texture_scale[0],
+                v.t_texel_q5 * tri.texture_scale[1],
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let color = if tri.shaded {
+            let mut rgba = tri.flat_rgba.unwrap_or(v.rgba);
+            if tri.fog_enabled {
+                rgba[3] = tri.fog.alpha_for_ndc_z(ndc_z);
+            }
+            [
+                rgba[0] / 255.0,
+                rgba[1] / 255.0,
+                rgba[2] / 255.0,
+                rgba[3] / 255.0,
+            ]
+        } else {
+            [0.0; 4]
+        };
+        let rv = RasterVertex {
+            position: [sx, sy, sz_norm, if projective { w / w_min } else { 1.0 }],
+            uv,
+            color,
+        };
+        if !rv
+            .position
+            .iter()
+            .chain(&rv.uv)
+            .chain(&rv.color)
+            .all(|x| x.is_finite())
+        {
+            return None;
+        }
+        out[i] = rv;
+    }
+    Some(out)
+}
+
+/// 2D Sutherland-Hodgman clip of screen-space triangle `pts` against the
+/// viewport `[0, gw] x [0, gh]`, returning clipped `(min_x, max_x, min_y, max_y, area)`.
+fn clipped_tri_bounds_and_area(
+    pts: [[f32; 2]; 3],
+    gw: f32,
+    gh: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    const MAX_V: usize = 8;
+    let mut poly = [[0.0f32; 2]; MAX_V];
+    poly[0] = pts[0];
+    poly[1] = pts[1];
+    poly[2] = pts[2];
+    let mut count = 3usize;
+    let mut next = [[0.0f32; 2]; MAX_V];
+
+    let signed_dist = |edge: usize, p: [f32; 2]| match edge {
+        0 => p[0],
+        1 => gw - p[0],
+        2 => p[1],
+        3 => gh - p[1],
+        _ => unreachable!(),
+    };
+    for edge in 0..4 {
+        if count < 3 {
+            return None;
+        }
+        let mut next_count = 0usize;
+        for i in 0..count {
+            let a = poly[i];
+            let b = poly[(i + 1) % count];
+            let da = signed_dist(edge, a);
+            let db = signed_dist(edge, b);
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+            if a_in {
+                if next_count >= MAX_V {
+                    return None;
+                }
+                next[next_count] = a;
+                next_count += 1;
+            }
+            if a_in != b_in {
+                let denom = da - db;
+                if denom.abs() > 1e-12 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    if next_count >= MAX_V {
+                        return None;
+                    }
+                    next[next_count] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    next_count += 1;
+                }
+            }
+        }
+        poly[..next_count].copy_from_slice(&next[..next_count]);
+        count = next_count;
+    }
+    if count < 3 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut area2 = 0.0f32;
+    for i in 0..count {
+        let a = poly[i];
+        let b = poly[(i + 1) % count];
+        min_x = min_x.min(a[0]);
+        max_x = max_x.max(a[0]);
+        min_y = min_y.min(a[1]);
+        max_y = max_y.max(a[1]);
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let area = 0.5 * area2.abs();
+    (area > 1e-4).then_some((min_x, max_x, min_y, max_y, area))
+}
+
+fn non3d_screen_tri_pts(op: &WidescreenReplayOp) -> Option<([[f32; 2]; 3], OtherMode, CombineParams)> {
+    match op {
+        WidescreenReplayOp::Non3dDraw { retrieved, .. }
+            if retrieved.source == TriangleSource::RawTriangle && retrieved.viewport.is_none() =>
+        {
+            let v = &retrieved.vertices;
+            let pts = [[v[0].x, v[0].y], [v[1].x, v[1].y], [v[2].x, v[2].y]];
+            pts.iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+                .then_some((pts, retrieved.other_mode, retrieved.combine_params))
+        }
+        WidescreenReplayOp::OrthoGbiTriangle {
+            tri,
+            other_mode,
+            combine_params,
+            ..
+        } => Some((project_ortho_gbi_screen_pts(tri)?, *other_mode, *combine_params)),
+        _ => None,
+    }
+}
+
+fn texrect_scissored_rect(
+    retrieved: &RetrievedTriangleDraw,
+    guest_w: u32,
+    guest_h: u32,
+) -> Option<HleReplayRect> {
+    let vp = retrieved.viewport?;
+    if vp.left >= vp.right || vp.top >= vp.bottom {
+        return None;
+    }
+    let mut x0 = vp.left.max(0) as u32;
+    let mut y0 = vp.top.max(0) as u32;
+    let mut x1 = (vp.right.max(0) as u32).min(guest_w);
+    let mut y1 = (vp.bottom.max(0) as u32).min(guest_h);
+    if let Some(sc) = retrieved.scissor {
+        x0 = x0.max(sc.first_column());
+        y0 = y0.max(u32::from(sc.upper_left_y()).div_ceil(4));
+        x1 = x1.min(sc.column_limit());
+        y1 = y1.min(u32::from(sc.lower_right_y()).div_ceil(4));
+    }
+    let rect = HleReplayRect { x0, y0, x1, y1 };
+    (!rect.is_empty()).then_some(rect)
+}
+
+fn texrect_horizontal_texcoord_gradient(retrieved: &RetrievedTriangleDraw) -> Option<(f32, f32)> {
+    let vp = retrieved.viewport?;
+    let old_w = (vp.right - vp.left) as f32;
+    if old_w <= 0.0 {
+        return None;
+    }
+    let verts = &retrieved.vertices;
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let a = verts[i];
+            let b = verts[j];
+            if (a.y - b.y).abs() <= 1e-4 && (a.x - b.x).abs() > 1.0 {
+                let (left_v, right_v) = if a.x < b.x { (a, b) } else { (b, a) };
+                let ds_dx = (right_v.texcoord[0] - left_v.texcoord[0]) / old_w;
+                let dt_dx = (right_v.texcoord[1] - left_v.texcoord[1]) / old_w;
+                if ds_dx.is_finite() && dt_dx.is_finite() {
+                    return Some((ds_dx, dt_dx));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn texrect_can_tile_extend(retrieved: &RetrievedTriangleDraw) -> bool {
+    let tile = retrieved.tile_binding;
+    if tile.bound == 0 {
+        return false;
+    }
+    let Some((ds_dx, dt_dx)) = texrect_horizontal_texcoord_gradient(retrieved) else {
+        return false;
+    };
+    let s_varies = ds_dx.abs() > 1e-6;
+    let t_varies = dt_dx.abs() > 1e-6;
+    if !s_varies && !t_varies {
+        return false;
+    }
+    let s_ok = !s_varies || (tile.mask_s > 0 && tile.mode_s_clamp == 0);
+    let t_ok = !t_varies || (tile.mask_t > 0 && tile.mode_t_clamp == 0);
+    s_ok && t_ok
+}
+
+fn classify_non3d_widening(
+    ops: &[WidescreenReplayOp],
+    layout: WidescreenCanvasLayout,
+) -> Vec<Non3dWidenPolicy> {
+    let mut policies = vec![Non3dWidenPolicy::Center; ops.len()];
+    if !layout.mode.is_widened() || layout.guest_width == 0 || layout.guest_height == 0 {
+        return policies;
+    }
+    let first_persp = ops
+        .iter()
+        .position(|op| matches!(op, WidescreenReplayOp::Perspective3dTriangle { .. }))
+        .unwrap_or(ops.len());
+
+    // Infer the active visible height from perspective 3D scissors so targets
+    // with inflated TargetRows height (e.g. 320x720 triple-buffer clear history)
+    // still evaluate vertical coverage ratios against their actual 240p/480p
+    // viewport height.
+    let mut max_persp_y = 0u32;
+    for op in ops {
+        if let WidescreenReplayOp::Perspective3dTriangle { scissor, .. } = op {
+            max_persp_y = max_persp_y.max(u32::from(scissor.lower_right_y()).div_ceil(4));
+        }
+    }
+    let effective_h =
+        if max_persp_y > 0 && max_persp_y.saturating_add(OVERSCAN_MARGIN_Y) < layout.guest_height {
+            max_persp_y.max(240).min(layout.guest_height)
+        } else {
+            layout.guest_height
+        };
+
+    let gw = layout.guest_width as f32;
+    let gh = effective_h as f32;
+    let edge_l = OVERSCAN_MARGIN_X as f32 + 1.0;
+    let edge_r = layout.guest_width.saturating_sub(OVERSCAN_MARGIN_X) as f32 - 1.0;
+
+    // Pass 1: individual pre-3D full-width background quads and repeating-tile
+    // or untextured full-width pre-3D TextureRectangles.
+    for (idx, op) in ops.iter().enumerate().take(first_persp) {
+        if let Some((pts, mode, _)) = non3d_screen_tri_pts(op) {
+            if mode.depth_compare_enabled() || mode.depth_update_enabled() {
+                continue;
+            }
+            if let Some((min_x, max_x, _, _, _)) = clipped_tri_bounds_and_area(pts, gw, gh) {
+                if min_x <= edge_l && max_x >= edge_r && (max_x - min_x) >= gw * 0.75 {
+                    let src_left = min_x.clamp(0.0, OVERSCAN_MARGIN_X as f32);
+                    let src_right = max_x.clamp(edge_r + 1.0, gw);
+                    if src_right > src_left + 1.0 {
+                        policies[idx] = Non3dWidenPolicy::ScaleHorizontalSpan {
+                            src_left,
+                            src_right,
+                        };
+                    }
+                }
+            }
+            continue;
+        }
+        let WidescreenReplayOp::Non3dDraw { retrieved, .. } = op else {
+            continue;
+        };
+        let mode = retrieved.other_mode;
+        if mode.depth_compare_enabled() || mode.depth_update_enabled() {
+            continue;
+        }
+        if retrieved.source == TriangleSource::TextureRectangle {
+            if let Some(rect) =
+                texrect_scissored_rect(retrieved, layout.guest_width, layout.guest_height)
+            {
+                if rect_covers_full_width_with_overscan(rect, layout.guest_width) {
+                    if texrect_can_tile_extend(retrieved) {
+                        policies[idx] = Non3dWidenPolicy::TileExtendTextureRect;
+                    } else if mode.cycle_type() != CycleType::Copy
+                        && !combine_reads_texels(
+                            retrieved.combine_params,
+                            mode.cycle_type() == CycleType::TwoCycle,
+                        )
+                    {
+                        policies[idx] = Non3dWidenPolicy::StretchTextureRect;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: contiguous pre-3D tiled ortho skybox grids (multiple depthless
+    // screen triangles that together tile across the full guest width with
+    // >= 75% clipped on-screen solid area coverage over a substantial sky band).
+    let mut run_start: Option<usize> = None;
+    let finalize_run = |start: usize, end: usize, policies: &mut [Non3dWidenPolicy]| {
+        if end.saturating_sub(start) < 2 {
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut total_area = 0.0f32;
+        let mut visible_tris = 0usize;
+        for op in &ops[start..end] {
+            let Some((pts, _, _)) = non3d_screen_tri_pts(op) else {
+                continue;
+            };
+            if let Some((x0, x1, y0, y1, area)) = clipped_tri_bounds_and_area(pts, gw, gh) {
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                total_area += area;
+                visible_tris += 1;
+            }
+        }
+        if visible_tris < 2 {
+            return;
+        }
+        let span_w = max_x - min_x;
+        let span_h = max_y - min_y;
+        if min_x <= edge_l
+            && max_x >= edge_r
+            && span_w >= gw * 0.75
+            && span_h >= gh * 0.35
+            && total_area >= 0.75 * span_w * span_h
+        {
+            let src_left = min_x.clamp(0.0, OVERSCAN_MARGIN_X as f32);
+            let src_right = max_x.clamp(edge_r + 1.0, gw);
+            if src_right > src_left + 1.0 {
+                for p in &mut policies[start..end] {
+                    *p = Non3dWidenPolicy::ScaleHorizontalSpan {
+                        src_left,
+                        src_right,
+                    };
+                }
+            }
+        }
+    };
+    for (idx, op) in ops.iter().enumerate().take(first_persp) {
+        let is_unmarked_pre3d_tri = policies[idx] == Non3dWidenPolicy::Center
+            && non3d_screen_tri_pts(op).is_some_and(|(_, mode, _)| {
+                !mode.depth_compare_enabled() && !mode.depth_update_enabled()
+            });
+        if is_unmarked_pre3d_tri {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(start) = run_start.take() {
+            finalize_run(start, idx, &mut policies);
+        }
+    }
+    if let Some(start) = run_start.take() {
+        finalize_run(start, first_persp, &mut policies);
+    }
+
+    // Pass 3: post-3D full-viewport untextured color fades drawn as
+    // TextureRectangles or ortho triangles (never stretches textured HUD).
+    let edge_t = OVERSCAN_MARGIN_Y as f32 + 1.0;
+    let edge_b = effective_h.saturating_sub(OVERSCAN_MARGIN_Y) as f32 - 1.0;
+    for (idx, op) in ops.iter().enumerate().skip(first_persp) {
+        if let Some((pts, mode, combine)) = non3d_screen_tri_pts(op) {
+            if mode.depth_compare_enabled()
+                || mode.depth_update_enabled()
+                || mode.cycle_type() == CycleType::Copy
+                || combine_reads_texels(combine, mode.cycle_type() == CycleType::TwoCycle)
+            {
+                continue;
+            }
+            if let Some((min_x, max_x, min_y, max_y, _)) = clipped_tri_bounds_and_area(pts, gw, gh)
+            {
+                if min_x <= edge_l
+                    && max_x >= edge_r
+                    && min_y <= edge_t
+                    && max_y >= edge_b
+                    && (max_x - min_x) >= gw * 0.75
+                    && (max_y - min_y) >= gh * 0.75
+                {
+                    let src_left = min_x.clamp(0.0, OVERSCAN_MARGIN_X as f32);
+                    let src_right = max_x.clamp(edge_r + 1.0, gw);
+                    if src_right > src_left + 1.0 {
+                        policies[idx] = Non3dWidenPolicy::ScaleHorizontalSpan {
+                            src_left,
+                            src_right,
+                        };
+                    }
+                }
+            }
+            continue;
+        }
+        let WidescreenReplayOp::Non3dDraw { retrieved, .. } = op else {
+            continue;
+        };
+        let mode = retrieved.other_mode;
+        if mode.depth_compare_enabled()
+            || mode.depth_update_enabled()
+            || mode.cycle_type() == CycleType::Copy
+            || combine_reads_texels(
+                retrieved.combine_params,
+                mode.cycle_type() == CycleType::TwoCycle,
+            )
+        {
+            continue;
+        }
+        if retrieved.source == TriangleSource::TextureRectangle {
+            if let Some(rect) =
+                texrect_scissored_rect(retrieved, layout.guest_width, layout.guest_height)
+            {
+                if rect_covers_viewport_with_overscan(rect, layout.guest_width, effective_h) {
+                    policies[idx] = Non3dWidenPolicy::StretchTextureRect;
+                }
+            }
+        }
+    }
+
+    policies
+}
+
+fn transform_non3d_draw(
+    retrieved: &RetrievedTriangleDraw,
+    layout: WidescreenCanvasLayout,
+    policy: Non3dWidenPolicy,
+) -> RetrievedTriangleDraw {
+    match policy {
+        Non3dWidenPolicy::Center => offset_non3d_draw(retrieved, layout),
+        Non3dWidenPolicy::ScaleHorizontalSpan {
+            src_left,
+            src_right,
+        } => {
+            let mut widened = *retrieved;
+            let span = src_right - src_left;
+            if span > 1e-4 {
+                let scale_x = layout.wide_width as f32 / span;
+                for v in &mut widened.vertices {
+                    v.x = (v.x - src_left) * scale_x;
+                }
+            }
+            if let Some(scissor) = widened.scissor {
+                widened.scissor = Some(expand_scissor_for_widescreen(scissor, layout, true));
+            }
+            widened
+        }
+        Non3dWidenPolicy::StretchTextureRect => {
+            let mut widened = *retrieved;
+            if let Some(vp) = widened.viewport.as_mut() {
+                vp.left = 0;
+                vp.right = layout.wide_width as i32;
+            }
+            if let Some(scissor) = widened.scissor {
+                widened.scissor = Some(expand_scissor_for_widescreen(scissor, layout, true));
+            }
+            widened
+        }
+        Non3dWidenPolicy::TileExtendTextureRect => {
+            let Some((ds_dx, dt_dx)) = texrect_horizontal_texcoord_gradient(retrieved) else {
+                return offset_non3d_draw(retrieved, layout);
+            };
+            let mut widened = *retrieved;
+            let Some(vp) = widened.viewport.as_mut() else {
+                return offset_non3d_draw(retrieved, layout);
+            };
+            let old_left_wide = vp.left.saturating_add(layout.pad_left as i32);
+            let old_right_wide = vp.right.saturating_add(layout.pad_left as i32);
+            let delta_left = -(old_left_wide as f32);
+            let delta_right = (layout.wide_width as i32 - old_right_wide) as f32;
+            vp.left = 0;
+            vp.right = layout.wide_width as i32;
+            for v in &mut widened.vertices {
+                let delta = if v.x < 0.0 { delta_left } else { delta_right };
+                v.texcoord[0] += ds_dx * delta;
+                v.texcoord[1] += dt_dx * delta;
+            }
+            // Shift wrapped coordinates by an exact integer multiple of the
+            // tile wrap period so extrapolated wing texcoords stay non-negative.
+            let tile = widened.tile_binding;
+            if ds_dx.abs() > 1e-6 && tile.mask_s > 0 && tile.mode_s_clamp == 0 {
+                let period = (1u32 << tile.mask_s.min(15))
+                    .saturating_mul(if tile.mode_s_mirror != 0 { 2 } else { 1 })
+                    as f32;
+                let min_s = widened
+                    .vertices
+                    .iter()
+                    .map(|v| v.texcoord[0])
+                    .fold(f32::INFINITY, f32::min);
+                if min_s < 0.0 && period > 0.0 {
+                    let shift = (-min_s / period).ceil() * period;
+                    for v in &mut widened.vertices {
+                        v.texcoord[0] += shift;
+                    }
+                }
+            }
+            if dt_dx.abs() > 1e-6 && tile.mask_t > 0 && tile.mode_t_clamp == 0 {
+                let period = (1u32 << tile.mask_t.min(15))
+                    .saturating_mul(if tile.mode_t_mirror != 0 { 2 } else { 1 })
+                    as f32;
+                let min_t = widened
+                    .vertices
+                    .iter()
+                    .map(|v| v.texcoord[1])
+                    .fold(f32::INFINITY, f32::min);
+                if min_t < 0.0 && period > 0.0 {
+                    let shift = (-min_t / period).ceil() * period;
+                    for v in &mut widened.vertices {
+                        v.texcoord[1] += shift;
+                    }
+                }
+            }
+            if let Some(scissor) = widened.scissor {
+                widened.scissor = Some(expand_scissor_for_widescreen(scissor, layout, true));
+            }
+            widened
+        }
+    }
 }
 
 /// Lower a committed [`WidescreenReplayPass`] into a [`HostReplay`] targeting
@@ -1431,8 +2432,9 @@ pub(crate) fn build_widescreen_host_replay(
 ) -> HostReplay {
     let wide_guest = layout.wide_extent();
     let mut out = HostReplay::default();
+    let non3d_policies = classify_non3d_widening(&pass.ops, layout);
 
-    for op in &pass.ops {
+    for (op_idx, op) in pass.ops.iter().enumerate() {
         match op {
             WidescreenReplayOp::ColorFill {
                 rect,
@@ -1443,11 +2445,8 @@ pub(crate) fn build_widescreen_host_replay(
                     continue;
                 }
                 let mapped = if *is_full_clear
-                    || covers_guest_extent_with_margin(
-                        *rect,
-                        layout.guest_width,
-                        layout.guest_height,
-                    ) {
+                    || rect_covers_full_width_with_overscan(*rect, layout.guest_width)
+                {
                     Rect {
                         x0: 0,
                         y0: rect.y0,
@@ -1464,22 +2463,59 @@ pub(crate) fn build_widescreen_host_replay(
                 };
                 append_solid_rect(&mut out, wide_guest, scale, mapped, *rgba, None);
             }
+            WidescreenReplayOp::PackedColorFill {
+                rect,
+                even_rgba16,
+                odd_rgba16,
+            } => {
+                let mapped = if rect_covers_full_width_with_overscan(*rect, layout.guest_width) {
+                    Rect {
+                        x0: 0,
+                        y0: rect.y0,
+                        x1: layout.wide_width,
+                        y1: rect.y1,
+                    }
+                } else {
+                    Rect {
+                        x0: rect.x0.saturating_add(layout.pad_left),
+                        y0: rect.y0,
+                        x1: rect.x1.saturating_add(layout.pad_left),
+                        y1: rect.y1,
+                    }
+                };
+                append_packed_fill(
+                    &mut out,
+                    wide_guest,
+                    scale,
+                    mapped,
+                    *even_rgba16,
+                    *odd_rgba16,
+                );
+            }
             WidescreenReplayOp::DepthFill {
                 rect,
                 depth_norm,
                 is_full_clear,
             } => {
                 let mapped = if *is_full_clear
-                    || covers_guest_extent_with_margin(
+                    || rect_covers_viewport_with_overscan(
                         *rect,
                         layout.guest_width,
                         layout.guest_height,
-                    ) {
+                    )
+                {
                     Rect {
                         x0: 0,
                         y0: 0,
                         x1: layout.wide_width,
                         y1: layout.guest_height,
+                    }
+                } else if rect_covers_full_width_with_overscan(*rect, layout.guest_width) {
+                    Rect {
+                        x0: 0,
+                        y0: rect.y0,
+                        x1: layout.wide_width,
+                        y1: rect.y1,
                     }
                 } else {
                     Rect {
@@ -1497,6 +2533,48 @@ pub(crate) fn build_widescreen_host_replay(
                     [0; 4],
                     Some(*depth_norm),
                 );
+            }
+            WidescreenReplayOp::ShadedFillRect {
+                draws,
+                rect,
+                tmem,
+                tiles,
+            } => {
+                let widen_h = rect_covers_full_width_with_overscan(*rect, layout.guest_width);
+                let draw_tiles = tiles.map(|t| DrawTiles {
+                    table: t.table,
+                    base: t.base,
+                    max_level: t.max_level,
+                });
+                for draw in draws {
+                    let mut mapped = *draw;
+                    if let Some(vp) = mapped.viewport.as_mut() {
+                        if widen_h {
+                            vp.left = 0;
+                            vp.right = layout.wide_width as i32;
+                        } else {
+                            vp.left = vp.left.saturating_add(layout.pad_left as i32);
+                            vp.right = vp.right.saturating_add(layout.pad_left as i32);
+                        }
+                    }
+                    if let Some(scissor) = mapped.scissor {
+                        mapped.scissor =
+                            Some(expand_scissor_for_widescreen(scissor, layout, widen_h));
+                    }
+                    append_triangle_draw(
+                        &mut out,
+                        wide_guest,
+                        scale,
+                        sprite_filter,
+                        fidelity,
+                        max_anisotropy,
+                        &mapped,
+                        **tmem,
+                        draw_tiles.as_ref(),
+                        None,
+                        None,
+                    );
+                }
             }
             WidescreenReplayOp::Perspective3dTriangle {
                 tri,
@@ -1562,12 +2640,74 @@ pub(crate) fn build_widescreen_host_replay(
                     );
                 }
             }
+            WidescreenReplayOp::OrthoGbiTriangle {
+                tri,
+                other_mode,
+                combine_params,
+                tile_binding,
+                blend_color,
+                env_color,
+                prim_color,
+                fog_color,
+                scissor,
+                prim_depth,
+                combiner_constants,
+                tmem,
+                tiles,
+            } => {
+                let policy = non3d_policies[op_idx];
+                let Some(verts) = project_ortho_gbi_raster_verts(tri, layout, policy) else {
+                    continue;
+                };
+                let expand_h = matches!(policy, Non3dWidenPolicy::ScaleHorizontalSpan { .. });
+                let expanded_scissor = expand_scissor_for_widescreen(*scissor, layout, expand_h);
+                let draw_tiles = tiles.map(|t| DrawTiles {
+                    table: t.table,
+                    base: t.base,
+                    max_level: t.max_level,
+                });
+                let template = RetrievedTriangleDraw {
+                    vertices: [NeutralTriangleVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                        texcoord: [0.0, 0.0],
+                        color: [1.0; 4],
+                    }; 3],
+                    source: TriangleSource::RawTriangle,
+                    viewport: None,
+                    other_mode: *other_mode,
+                    combine_params: *combine_params,
+                    tile_binding: *tile_binding,
+                    blend_color: *blend_color,
+                    env_color: *env_color,
+                    prim_color: *prim_color,
+                    fog_color: *fog_color,
+                    scissor: Some(expanded_scissor),
+                    prim_depth: *prim_depth,
+                    combiner_constants: *combiner_constants,
+                };
+                append_triangle_draw(
+                    &mut out,
+                    wide_guest,
+                    scale,
+                    sprite_filter,
+                    fidelity,
+                    max_anisotropy,
+                    &template,
+                    **tmem,
+                    draw_tiles.as_ref(),
+                    Some(verts),
+                    None,
+                );
+            }
             WidescreenReplayOp::Non3dDraw {
                 retrieved,
                 tmem,
                 tiles,
             } => {
-                let shifted = offset_non3d_draw(retrieved, layout);
+                let transformed = transform_non3d_draw(retrieved, layout, non3d_policies[op_idx]);
                 let draw_tiles = tiles.map(|t| DrawTiles {
                     table: t.table,
                     base: t.base,
@@ -1580,7 +2720,7 @@ pub(crate) fn build_widescreen_host_replay(
                     sprite_filter,
                     fidelity,
                     max_anisotropy,
-                    &shifted,
+                    &transformed,
                     **tmem,
                     draw_tiles.as_ref(),
                     None,
@@ -1829,6 +2969,7 @@ mod tests {
             fog_enabled: false,
             cull_front: false,
             cull_back: false,
+            shaded: true,
             textured: false,
             texture_perspective: true,
             tile: 0,
@@ -1919,6 +3060,7 @@ mod tests {
                          ops: Vec<WidescreenReplayOp>| {
             PendingWidescreenPass {
                 target_key: key,
+                active_range: key.range(),
                 touched_ranges: vec![key.range()],
                 replay_pass: WidescreenReplayPass {
                     clear_rgba,
@@ -1967,5 +3109,197 @@ mod tests {
             "stale 3D pass must be dropped rather than retained in side wings"
         );
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn store_active_range_keeps_triple_buffered_targets_and_shared_z_isolated() {
+        use fn64_render_ir::PhysicalAddress;
+
+        // Triple-buffered targets where FB0 has an inflated historical height
+        // (320x720 = 460,800 bytes spanning FB0+FB1+FB2), while its active
+        // drawn rows are only 240 rows (153,600 bytes).
+        let fb0_key = ColorTargetKey::try_new(
+            PhysicalAddress::try_new(0x0010_0000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 720).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let fb1_key = ColorTargetKey::try_new(
+            PhysicalAddress::try_new(0x0012_5800).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let z_range = fb0_key
+            .address()
+            .layout()
+            .range(0x0008_0000, 0x0008_0000 + 320 * 240 * 2)
+            .unwrap();
+        let fb0_active = fb0_key
+            .address()
+            .layout()
+            .range(0x0010_0000, 0x0010_0000 + 320 * 240 * 2)
+            .unwrap();
+        let bytes_large = Arc::new(vec![0u8; 320 * 720 * 2]);
+        let bytes_small = Arc::new(vec![0u8; 320 * 240 * 2]);
+
+        let mut store = HleWidescreenStore::new();
+        store.publish_committed(
+            PendingWidescreenPass {
+                target_key: fb0_key,
+                active_range: fb0_active,
+                touched_ranges: vec![fb0_key.range(), z_range],
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba: Some([0, 0, 0, 255]),
+                    ops: Vec::new(),
+                    has_perspective_3d: true,
+                    complete: true,
+                },
+            },
+            Arc::clone(&bytes_large),
+        );
+        store.publish_committed(
+            PendingWidescreenPass {
+                target_key: fb1_key,
+                active_range: fb1_key.range(),
+                touched_ranges: vec![fb1_key.range(), z_range],
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba: Some([0, 0, 0, 255]),
+                    ops: Vec::new(),
+                    has_perspective_3d: true,
+                    complete: true,
+                },
+            },
+            Arc::clone(&bytes_small),
+        );
+
+        // Publishing FB1 (and writing shared Z) MUST NOT evict FB0, and FB0's
+        // inflated 320x720 key MUST NOT match FB1's VI origin.
+        let p0 = store
+            .committed_pass_for_origin(0x0010_0000, |_| true)
+            .expect("FB0 must remain resident after FB1 + shared Z commit");
+        assert_eq!(p0.target_key, fb0_key);
+        let p1 = store
+            .committed_pass_for_origin(0x0012_5800, |_| true)
+            .expect("FB1 must resolve to its own pass");
+        assert_eq!(p1.target_key, fb1_key);
+
+        // Shared Z-buffer invalidation must leave both color passes resident.
+        store.invalidate_overlapping_range(z_range);
+        assert!(store.committed_pass_for_origin(0x0010_0000, |_| true).is_some());
+        assert!(store.committed_pass_for_origin(0x0012_5800, |_| true).is_some());
+
+        // Writing FB1's active color range evicts ONLY FB1, leaving FB0 intact.
+        store.invalidate_overlapping_range(fb1_key.range());
+        assert!(store.committed_pass_for_origin(0x0010_0000, |_| true).is_some());
+        assert!(store.committed_pass_for_origin(0x0012_5800, |_| true).is_none());
+    }
+
+    #[test]
+    fn ortho_gbi_skybox_widening_preserves_exact_shared_edges_and_rejects_sparse_sprites() {
+        let layout = WidescreenCanvasLayout::new(PresentationWidescreenMode::Wide16x9, 320, 240);
+        let vp = WidescreenViewport {
+            sx: 160.0,
+            sy: 120.0,
+            sz: 511.0,
+            tx: 160.0,
+            ty: 120.0,
+            tz: 511.0,
+        };
+        let to_clip = |sx: f32, sy: f32| WidescreenSourceVertex {
+            clip: [(sx - vp.tx) / vp.sx, (vp.ty - sy) / vp.sy, 0.0, 1.0],
+            s_texel_q5: sx * 32.0,
+            t_texel_q5: sy * 32.0,
+            rgba: [255.0; 4],
+        };
+        let zero_tmem = Arc::new(TmemGpuProjection {
+            bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
+            validity_words: [0; crate::tmem::TMEM_VALIDITY_WORDS],
+        });
+        let make_ortho_op = |p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]| {
+            WidescreenReplayOp::OrthoGbiTriangle {
+                tri: WidescreenGbiTriangle {
+                    rdp_word_start: 0,
+                    rdp_word_end: 8,
+                    verts: [
+                        to_clip(p0[0], p0[1]),
+                        to_clip(p1[0], p1[1]),
+                        to_clip(p2[0], p2[1]),
+                    ],
+                    flat_rgba: None,
+                    viewport: vp,
+                    projection_class: WidescreenProjectionClass::OrthographicOr2d,
+                    fog: FogFactor::default(),
+                    fog_enabled: false,
+                    cull_front: false,
+                    cull_back: false,
+                    shaded: true,
+                    textured: true,
+                    texture_perspective: false,
+                    tile: 0,
+                    max_level: 0,
+                    texture_scale: [1.0, 1.0],
+                },
+                other_mode: OtherMode::from_wire(0, 0),
+                combine_params: CombineParams::from_wire(0, 0),
+                tile_binding: TileBindingParams::unbound(),
+                blend_color: Color4::from_wire(0),
+                env_color: Color4::from_wire(0),
+                prim_color: PrimColor::from_wire(0, 0),
+                fog_color: Color4::from_wire(0),
+                scissor: RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4),
+                prim_depth: None,
+                combiner_constants: CombinerConstantRegisters {
+                    convert: None,
+                    key_r: None,
+                    key_gb: None,
+                },
+                tmem: Arc::clone(&zero_tmem),
+                tiles: None,
+            }
+        };
+
+        // 2x1 tiled skybox overhanging [-20, 340] x [-10, 250] (4 triangles):
+        // clipped on-screen coverage is 100% of [0, 320] x [0, 240].
+        let sky_ops = vec![
+            make_ortho_op([-20.0, -10.0], [160.0, -10.0], [-20.0, 250.0]),
+            make_ortho_op([160.0, -10.0], [160.0, 250.0], [-20.0, 250.0]),
+            make_ortho_op([160.0, -10.0], [340.0, -10.0], [160.0, 250.0]),
+            make_ortho_op([340.0, -10.0], [340.0, 250.0], [160.0, 250.0]),
+        ];
+        let policies = classify_non3d_widening(&sky_ops, layout);
+        assert_eq!(
+            policies,
+            vec![
+                Non3dWidenPolicy::ScaleHorizontalSpan {
+                    src_left: 0.0,
+                    src_right: 320.0,
+                };
+                4
+            ]
+        );
+        // Shared corner vertex `(160.0, -10.0)` and `(160.0, 250.0)` across
+        // adjacent tiles must project to bit-identical IEEE-754 coordinates.
+        let WidescreenReplayOp::OrthoGbiTriangle { tri: t1, .. } = &sky_ops[1] else {
+            unreachable!()
+        };
+        let WidescreenReplayOp::OrthoGbiTriangle { tri: t2, .. } = &sky_ops[2] else {
+            unreachable!()
+        };
+        let rv1 = project_ortho_gbi_raster_verts(t1, layout, policies[1]).unwrap();
+        let rv2 = project_ortho_gbi_raster_verts(t2, layout, policies[2]).unwrap();
+        assert_eq!(rv1[0].position[0].to_bits(), rv2[0].position[0].to_bits());
+        assert_eq!(rv1[1].position[0].to_bits(), rv2[2].position[0].to_bits());
+
+        // Sparse overhanging corner sprites (left edge + right edge, < 75%
+        // on-screen area) MUST stay centered, never stretched as a skybox!
+        let sparse_ops = vec![
+            make_ortho_op([-40.0, 0.0], [20.0, 0.0], [-40.0, 240.0]),
+            make_ortho_op([300.0, 0.0], [360.0, 0.0], [360.0, 240.0]),
+        ];
+        assert_eq!(
+            classify_non3d_widening(&sparse_ops, layout),
+            vec![Non3dWidenPolicy::Center; 2]
+        );
     }
 }

@@ -2312,6 +2312,16 @@ impl GbiGeometryState {
                         t_texel_q5: v.t_texel_q5,
                         rgba: v.rgba,
                     };
+                    let projection_class = match classify_row_vector_projection(
+                        self.matrices.projection().rows(),
+                    ) {
+                        super::widescreen::WidescreenProjectionClass::Perspective => {
+                            super::widescreen::WidescreenProjectionClass::Perspective
+                        }
+                        super::widescreen::WidescreenProjectionClass::OrthographicOr2d => {
+                            classify_row_vector_projection(self.matrices.mvp().rows())
+                        }
+                    };
                     rec.record_triangle(WidescreenGbiTriangle {
                         rdp_word_start: rdp_start,
                         rdp_word_end: rdp_words.len(),
@@ -2325,13 +2335,12 @@ impl GbiGeometryState {
                             ty: vp.ty,
                             tz: vp.tz,
                         },
-                        projection_class: classify_row_vector_projection(
-                            self.matrices.projection().rows(),
-                        ),
+                        projection_class,
                         fog: self.fog,
                         fog_enabled: self.geometry_mode.fog(),
                         cull_front: self.geometry_mode.cull_front(f3dex2),
                         cull_back: self.geometry_mode.cull_back(f3dex2),
+                        shaded: self.geometry_mode.shade(),
                         textured: self.texture.enabled,
                         texture_perspective,
                         tile: self.texture.tile.get(),

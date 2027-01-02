@@ -1501,6 +1501,12 @@ pub(super) struct Bank {
     /// The Z image and lineage version the depth attachment holds.
     depth: Option<(u32, u64)>,
     scene: Option<Scene>,
+    /// Start-of-commit cut point armed when an unpresented bank accumulates
+    /// past `MAX_DRAWS / 2` across separate commits (e.g. while 16:9 HLE
+    /// serves consecutive frames without touching `bank.presented`), so a
+    /// fresh Z-clear or imminent `MAX_DRAWS` overflow prunes stale frames
+    /// instead of dropping the fallback bank to 1x SD.
+    commit_boundary: Option<Scene>,
     opaque_overwrite: Option<OpaqueOverwrite>,
 }
 
@@ -1623,6 +1629,22 @@ impl Histories {
                 None => 0..key.extent().height(),
             };
             self.overwrite(*key, rows, bytes, Some(submission));
+        }
+        for bank in &mut self.banks {
+            bank.commit_boundary = if !bank.presented
+                && bank.scene.is_none()
+                && bank.generation > 0
+                && !bank.ops.is_empty()
+                && bank.count > MAX_DRAWS / 2
+            {
+                self.published.get(&bank.key).map(|last| Scene {
+                    seed: Arc::clone(&last.bytes),
+                    first: bank.ops.len(),
+                    count: bank.count,
+                })
+            } else {
+                None
+            };
         }
         let mut last_loss: Option<Option<Loss>> = packet.is_none().then_some(None);
         match packet {
@@ -2142,6 +2164,11 @@ impl Histories {
         if rect.contains(bank.touched) {
             *bank = Bank::new(key, Arc::clone(&bank.seed));
         }
+        if bank.count + op.draws() > MAX_DRAWS {
+            if let Some(boundary) = bank.commit_boundary.take() {
+                bank.cut(boundary);
+            }
+        }
         let op_index = bank.ops.len();
         bank.push(op);
         bank.touched = bank.touched.union(rect);
@@ -2446,7 +2473,17 @@ impl Histories {
                 let new_depth = bank.depth != Some((used.address, version)) && all_depth_fills;
                 match bank.scene.take() {
                     Some(scene) if new_depth => bank.cut(scene),
+                    _ if new_depth => {
+                        if let Some(boundary) = bank.commit_boundary.take() {
+                            bank.cut(boundary);
+                        }
+                    }
                     _ => {}
+                }
+            }
+            if bank.count + op.draws() > MAX_DRAWS {
+                if let Some(boundary) = bank.commit_boundary.take() {
+                    bank.cut(boundary);
                 }
             }
         }
@@ -2581,6 +2618,7 @@ impl Bank {
             touched: Rect::EMPTY,
             depth: None,
             scene: None,
+            commit_boundary: None,
             opaque_overwrite: None,
         }
     }
@@ -2601,6 +2639,7 @@ impl Bank {
         self.count -= scene.count;
         self.depth = None;
         self.scene = None;
+        self.commit_boundary = None;
         self.opaque_overwrite = None;
     }
 
@@ -2678,6 +2717,7 @@ impl Bank {
             self.touched = whole;
             self.depth = None;
             self.scene = None;
+            self.commit_boundary = None;
         } else if !is_uniform_seed_bytes(self.key, &self.seed) {
             self.lineage = Arc::default();
             self.seed = Arc::new(vec![0u8; self.seed.len()]);
@@ -5925,6 +5965,179 @@ mod tests {
         assert!(
             !lineage.known.contains_rect(whole),
             "aliased unsupported depth write must block border seeding on subsequent sub-full clear"
+        );
+    }
+
+    #[test]
+    fn unpresented_multi_commit_bank_prunes_stale_frames_without_too_many_draws() {
+        let mut histories = Histories::default();
+        let z_key = image(0x1000);
+        let fb = image(0x2000);
+        let whole = Rect::of(fb);
+        let inner = Rect {
+            x0: 0,
+            y0: 0,
+            x1: whole.x1,
+            y1: whole.y1 - 1,
+        };
+        let bytes = Arc::new(vec![0u8; 256]);
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let (mut backend, mut session) = crate::production::WgpuBackend::try_new().unwrap();
+        let raw_sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            vec![0x2700_0000, 0],
+        )
+        .unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            raw_sub,
+            layout,
+            1,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = fn64_render::RawDpcBackend::plan_raw_dpc(
+            &mut backend,
+            session.plan_request(cap),
+        )
+        .unwrap();
+        let submission = session
+            .finalize_and_submit(
+                planned,
+                fn64_render_ir::DeferredGuestReadCapture::new(Vec::new()),
+            )
+            .unwrap()
+            .submission();
+
+        let t = Arc::new(DrawTiles {
+            table: [TileBindingParams::unbound(); 8],
+            base: 0,
+            max_level: 0,
+        });
+        let inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+
+        // Seed published bytes and touch the full target once so subsequent
+        // overscan-inset fills (`inner`) do not trigger `rect.contains(touched)`.
+        for key in [z_key, fb] {
+            histories.published.insert(
+                key,
+                Published {
+                    generation: 0,
+                    bytes: Arc::clone(&bytes),
+                    commit: 0,
+                },
+            );
+        }
+
+        // Simulate 14 consecutive commits x 2,000 draws (28,000 total > MAX_DRAWS)
+        // while `bank.presented` remains `false` (as happens while 16:9 HLE serves
+        // consecutive frames). Each frame clears Z, clears color on `inner`, and
+        // draws 2,000 3D triangles covering `whole`.
+        for frame in 1u64..=14 {
+            let mut plan = MemberPlan {
+                stamp: frame,
+                steps: Vec::new(),
+                triangles: 2_000,
+                raw_triangles: vec![None; 2_000],
+                written_rects: Vec::new(),
+                backgrounds: Vec::new(),
+            };
+            plan.push(
+                z_key,
+                None,
+                whole,
+                StepKind::Fill {
+                    rect: whole,
+                    color: FillColor::from_wire(0xfffc_fffc),
+                },
+            );
+            plan.push(
+                fb,
+                None,
+                inner,
+                StepKind::Fill {
+                    rect: inner,
+                    color: FillColor::from_wire(0x0001_0001),
+                },
+            );
+            plan.push(
+                fb,
+                Some(DepthUse {
+                    address: z_key.address().get(),
+                    preserves_zero_depth: true,
+                    updates: true,
+                }),
+                whole,
+                StepKind::Draw {
+                    first: 0,
+                    tiles: vec![Arc::clone(&t); 2_000],
+                },
+            );
+            let res = histories.commit(
+                &submission,
+                Some((&plan, &inputs)),
+                vec![
+                    (z_key, frame, 1, Arc::clone(&bytes)),
+                    (fb, frame, 1, Arc::clone(&bytes)),
+                ],
+            );
+            assert_eq!(
+                res,
+                Ok(()),
+                "unpresented multi-commit frame {frame} must cut cleanly without TooManyDraws"
+            );
+        }
+        let bank = histories
+            .banks
+            .iter()
+            .find(|b| b.key == fb)
+            .expect("color bank must stay alive for seamless 4:3 fallback");
+        assert!(bank.count <= MAX_DRAWS);
+        // Latest commit's pre-3D inset fill + 2,000 3D draws were preserved!
+        assert!(bank.count >= 2_002);
+
+        // Single-commit overflow (> MAX_DRAWS in one packet) must STILL fail closed!
+        let mut huge_plan = MemberPlan {
+            stamp: 15,
+            steps: Vec::new(),
+            triangles: MAX_DRAWS + 1,
+            raw_triangles: vec![None; MAX_DRAWS + 1],
+            written_rects: Vec::new(),
+            backgrounds: Vec::new(),
+        };
+        huge_plan.push(
+            z_key,
+            None,
+            whole,
+            StepKind::Fill {
+                rect: whole,
+                color: FillColor::from_wire(0xfffc_fffc),
+            },
+        );
+        huge_plan.push(
+            fb,
+            Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: true,
+                updates: true,
+            }),
+            whole,
+            StepKind::Draw {
+                first: 0,
+                tiles: vec![Arc::clone(&t); MAX_DRAWS + 1],
+            },
+        );
+        let res = histories.commit(
+            &submission,
+            Some((&huge_plan, &inputs)),
+            vec![
+                (z_key, 15, 1, Arc::clone(&bytes)),
+                (fb, 15, 1, Arc::clone(&bytes)),
+            ],
+        );
+        assert_eq!(
+            res,
+            Err(Some(Loss::TooManyDraws)),
+            "single-packet draw overflow must still fail closed"
         );
     }
 }

@@ -1202,3 +1202,650 @@ fn presentation_catalog_observes_unadmitted_sdk_banner_without_mutating_rdram() 
         })
     );
 }
+
+#[cfg(feature = "host-gpu-tests")]
+fn submit_raw_dpc_words(
+    backend: &mut WgpuBackend,
+    session: &mut fn64_render::RawDpcAbiSession,
+    rdram: &mut [u8],
+    words: Vec<u32>,
+) {
+    use super::{admitted_fabric, full_sync_capture_in_layout};
+    use fn64_render::RawDpcBackend;
+    use fn64_render_ir::{CapturedGuestRead, DeferredGuestReadCapture, ResourceRegion};
+
+    let cap =
+        full_sync_capture_in_layout(words, fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32);
+    let planned = RawDpcBackend::plan_raw_dpc(backend, session.plan_request(cap)).unwrap();
+    let reads = {
+        let view = fn64_runtime::RdramView::from_storage(rdram);
+        DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let start = read.range().start().get();
+                    let mut buf = vec![0u8; read.range().len() as usize];
+                    view.copy_logical_bytes(RdramAddr::from_offset(start), &mut buf);
+                    CapturedGuestRead::try_new(*read, buf).unwrap()
+                })
+                .collect(),
+        )
+    };
+    let bound = session.finalize_and_submit(planned, reads).unwrap();
+    let submission = bound.submission();
+    let prepared = backend.execute_raw_dpc(bound).unwrap();
+    let writes = backend.staged_guest_render_target_writes(submission);
+    let committed = session
+        .commit_guest_render_target_writes(prepared, writes.clone())
+        .unwrap();
+    let payloads = backend.committed_guest_render_target_bytes(submission);
+    {
+        let mut view = RdramViewMut::from_storage(rdram);
+        for (write, bytes) in writes.iter().zip(&payloads) {
+            let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                panic!("render target lives in RDRAM");
+            };
+            let start = range.start().get();
+            for (i, &b) in bytes.iter().enumerate() {
+                view.write_u8(RdramAddr::from_offset(start + i as u32), b);
+            }
+        }
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn widescreen_widens_1cycle_shaded_fade_and_overscan_clear_while_centering_partial_ui() {
+    // Exercise the real-play raw-DPC + shadow-HLE (`observe_raw_gfx_task`) path
+    // with an unadmitted IMEM and a public Nintendo SDK F3DEX2 DMEM banner!
+    let imem_bytes = [0x7eu8; RSP_MEMORY_BANK_SIZE];
+    let mut sdk_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+    let banner = b"RSP Gfx ucode F3DEX         fifo 2.08  Nintendo.\0";
+    sdk_dmem[0x138..0x138 + banner.len()].copy_from_slice(banner);
+    let rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        sdk_dmem,
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, mut session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+
+    let control = backend.presentation_geometry_control();
+    control.set_scale(Some(PresentationGeometryScale::X2));
+    control.set_msaa(PresentationMsaa::Off);
+
+    // Build an F3DEX2 scene that exercises:
+    // 1. Overscan-inset Z and Color clears `[8..312, 8..232]` (navy-blue clear).
+    // 2. Combined M*V*P perspective matrix placed on MODELVIEW while PROJECTION
+    //    is Identity (proving generic `mvp()` perspective classification).
+    // 3. Untextured perspective triangle whose combiner references `TEXEL0`
+    //    alongside a bound tile table (proving zero `NoTileBinding` GPU failure).
+    // 4. Post-3D overscan-inset 1-cycle `FillRectangle` white fade `[12..308, 20..220]`
+    //    driven by `PrimColor` while `SetFillColor` holds stale black.
+    // 5. Post-3D partial 1-cycle `FillRectangle` red UI box `[24..72, 160..192]`.
+    let build_scene = |rdram: &mut [u8]| {
+        rdram.fill(0);
+        write_viewport(rdram, VP_ADDR, 320, 240);
+        let persp_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, -1.0],
+            [0.0, 0.0, -2.0, 0.0],
+        ];
+        let identity_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        write_n64_mtx(rdram, MTX_PERSP_ADDR, persp_row);
+        write_n64_mtx(rdram, MTX_ID_ADDR, identity_row);
+
+        let green = [0, 248, 0, 255];
+        write_vtx(rdram, VTX_PERSP_ADDR, [118, 25, -100], green);
+        write_vtx(rdram, VTX_PERSP_ADDR + 16, [108, -25, -100], green);
+        write_vtx(rdram, VTX_PERSP_ADDR + 32, [128, -25, -100], green);
+
+        let tex_white = pack_rgba5551(248, 248, 248, true);
+        {
+            let mut view = RdramViewMut::from_storage(rdram);
+            for i in 0..(16u32 * 16) {
+                view.write_u16(RdramAddr::from_offset(TEX_HUD_ADDR + i * 2), tex_white);
+            }
+        }
+
+        let mut dl: Vec<(u32, u32)> = Vec::new();
+        // Overscan scissor `[8..312, 8..232]`
+        push_cmd(
+            &mut dl,
+            (0xed << 24) | ((8 * 4) << 12) | (8 * 4),
+            ((312 * 4) << 12) | (232 * 4),
+        );
+        // Overscan-inset Z clear `[8..312, 8..232]`
+        push_cmd(&mut dl, (0xef << 24) | (3 << 20), 0);
+        push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, Z_ADDR);
+        push_cmd(&mut dl, 0xf7 << 24, 0xfffc_fffc);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((311 * 4) << 12) | (231 * 4),
+            ((8 * 4) << 12) | (8 * 4),
+        );
+        // Overscan-inset color clear `[8..312, 8..232]` to deep blue `[0, 32, 160, 255]`
+        let deep_blue = pack_rgba5551(0, 32, 160, true);
+        let deep_blue_pair = (u32::from(deep_blue) << 16) | u32::from(deep_blue);
+        push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, FB_ADDR);
+        push_cmd(&mut dl, 0xfe << 24, Z_ADDR);
+        push_cmd(&mut dl, 0xf7 << 24, deep_blue_pair);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((311 * 4) << 12) | (231 * 4),
+            ((8 * 4) << 12) | (8 * 4),
+        );
+        // Leave stale black in FillColor register to ensure 1-cycle fade reads PrimColor!
+        push_cmd(&mut dl, 0xf7 << 24, 0x0001_0001);
+
+        // Bind tile 0 in TMEM, then draw an UNTEXTURED perspective triangle with
+        // TEXEL0 still wired in CombineParams (0, 0, 0, TEXEL0).
+        push_cmd(&mut dl, (0xfd << 24) | (2 << 19) | 15, TEX_HUD_ADDR);
+        push_cmd(&mut dl, (0xf5 << 24) | (2 << 19), 7 << 24);
+        push_cmd(&mut dl, 0xf3 << 24, (7 << 24) | (255 << 12) | 512);
+        push_cmd(&mut dl, (0xf5 << 24) | (2 << 19) | (4 << 9), 0);
+        push_cmd(&mut dl, 0xf2 << 24, ((15 * 4) << 12) | (15 * 4));
+
+        push_cmd(&mut dl, (0xdc << 24) | (1 << 19) | 0x08, VP_ADDR);
+        // Combine: color = (0, 0, 0, TEXEL0(1)), alpha = (0, 0, 0, TEXEL0(1))
+        let tex0_w0: u32 =
+            (0xfc << 24) | (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+        let tex0_w1: u32 = (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (1 << 15)
+            | (1 << 12)
+            | (7 << 9)
+            | (1 << 6)
+            | (1 << 3)
+            | 1;
+        push_cmd(&mut dl, tex0_w0, tex0_w1);
+        push_cmd(&mut dl, 0xef << 24, 0x0040_0000);
+        push_cmd(&mut dl, 0xd9 << 24, 0x0020_0004);
+        // Identity on PROJECTION (0x07), perspective M*V*P on MODELVIEW (0x03)!
+        push_cmd(&mut dl, (0xda << 24) | 0x07, MTX_ID_ADDR);
+        push_cmd(&mut dl, (0xda << 24) | 0x03, MTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x01 << 24) | (3 << 12) | (3 * 2), VTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x05 << 24) | (2 << 8) | 4, 0);
+
+        // Post-3D 1-cycle FillRectangle full-screen white fade `[12..308, 20..220]`
+        // Combine: (0, 0, 0, PRIMITIVE(3)) in color & alpha.
+        let prim_w0: u32 =
+            (0xfc << 24) | (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+        let prim_w1: u32 = (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (3 << 15)
+            | (3 << 12)
+            | (7 << 9)
+            | (3 << 6)
+            | (3 << 3)
+            | 3;
+        push_cmd(&mut dl, prim_w0, prim_w1);
+        push_cmd(&mut dl, 0xef << 24, 0x0040_0000);
+        push_cmd(&mut dl, 0xfa << 24, 0xf8f8_f8ff);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((308 * 4) << 12) | (220 * 4),
+            ((12 * 4) << 12) | (20 * 4),
+        );
+
+        // Post-3D partial 1-cycle FillRectangle red UI box `[24..72, 160..192]`
+        push_cmd(&mut dl, 0xfa << 24, 0xf800_00ff);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((72 * 4) << 12) | (192 * 4),
+            ((24 * 4) << 12) | (160 * 4),
+        );
+
+        push_cmd(&mut dl, 0xe9 << 24, 0);
+        push_cmd(&mut dl, 0xdf << 24, 0);
+
+        let mut view = RdramViewMut::from_storage(rdram);
+        for (i, (w0, w1)) in dl.into_iter().enumerate() {
+            let off = DL_ADDR + (i as u32) * 8;
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+        }
+    };
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    backend
+        .presentation_geometry_control()
+        .set_widescreen_mode(PresentationWidescreenMode::Classic);
+    build_scene(&mut rdram);
+    let lowered_classic = crate::hle::lower_display_list_with_presentation_hooks(
+        KnownGraphicsUcode::F3dEx2,
+        &rdram,
+        &make_task(DL_ADDR),
+        crate::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("lower 1-cycle fade scene");
+    submit_raw_dpc_words(
+        &mut backend,
+        &mut session,
+        &mut rdram,
+        lowered_classic.rdp_words().to_vec(),
+    );
+    let classic_digest = sha256(&rdram);
+
+    backend
+        .presentation_geometry_control()
+        .set_widescreen_mode(PresentationWidescreenMode::Wide16x9);
+    build_scene(&mut rdram);
+    let lowered_wide = crate::hle::lower_display_list_with_presentation_hooks(
+        KnownGraphicsUcode::F3dEx2,
+        &rdram,
+        &make_task(DL_ADDR),
+        crate::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("lower 1-cycle fade scene wide");
+    backend.observe_raw_gfx_task(&rdram, &rsp_mem, &make_task(DL_ADDR));
+    submit_raw_dpc_words(
+        &mut backend,
+        &mut session,
+        &mut rdram,
+        lowered_wide.rdp_words().to_vec(),
+    );
+    assert_eq!(
+        sha256(&rdram),
+        classic_digest,
+        "16:9 Wide shadow HLE must keep guest RDRAM 100% bit-identical"
+    );
+
+    let field = present_and_wait_geometry(&mut backend, &rdram, 100);
+    let geom = field.presentation_geometry().unwrap_or_else(|err| {
+        panic!(
+            "16:9 scene with MODELVIEW perspective + TEXEL0 + 1-cycle fade must render HD, \
+             last_diag={:?}, err={err:?}",
+            backend
+                .presentation_geometry_control()
+                .last_fallback_diagnostic()
+        )
+    });
+    assert_eq!((geom.width(), geom.height()), (852, 480));
+    let rgba = geom.rgba8();
+
+    // 1. Overscan clear band `y = 14*2` (between clear y0=8 and fade y0=20)
+    //    must be deep blue seamlessly across left wing, center, and right wing!
+    let is_deep_blue = |p: [u8; 4]| p[0] < 24 && p[1] > 16 && p[1] < 64 && p[2] > 120;
+    for x in [2u32, 50, 426, 800, 849] {
+        let p = pixel_at(rgba, 852, x, 14 * 2);
+        assert!(
+            is_deep_blue(p),
+            "overscan-inset clear must widen seamlessly to x={x}, got {p:?}"
+        );
+    }
+
+    // 2. 1-cycle white fade `y = 100*2` must cover left wing, center, and right wing
+    //    in bright white (never black 4:3 center or un-faded side wings!).
+    let is_white = |p: [u8; 4]| p[0] > 220 && p[1] > 220 && p[2] > 220;
+    for x in [4u32, 80, 426, 780, 848] {
+        let p = pixel_at(rgba, 852, x, 100 * 2);
+        assert!(
+            is_white(p),
+            "1-cycle full-screen white fade must cover x={x} in 16:9, got {p:?}"
+        );
+    }
+
+    // 3. Partial red UI box `[24..72, 160..192]` must stay centered & unstretched!
+    let is_red = |p: [u8; 4]| p[0] > 220 && p[1] < 32 && p[2] < 32;
+    let red_box = bounding_box_matching(rgba, 852, 480, is_red).expect("red UI box visible");
+    assert_eq!(
+        red_box,
+        ((24 + 53) * 2, 160 * 2, (72 + 53) * 2, 192 * 2),
+        "partial 1-cycle FillRectangle UI box must stay centered and unstretched"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn widescreen_widens_tiled_ortho_skybox_seamlessly_and_preserves_hud() {
+    let imem_bytes = [0x7fu8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+
+    let control = backend.presentation_geometry_control();
+    control.set_scale(Some(PresentationGeometryScale::X2));
+    control.set_msaa(PresentationMsaa::Off);
+
+    const VTX_SKY_ADDR: u32 = 0x0008_2600;
+    let build_scene = |rdram: &mut [u8]| {
+        rdram.fill(0);
+        write_viewport(rdram, VP_ADDR, 320, 240);
+        let persp_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, -1.0],
+            [0.0, 0.0, -2.0, 0.0],
+        ];
+        let ortho_row = [
+            [2.0 / 320.0, 0.0, 0.0, 0.0],
+            [0.0, -2.0 / 240.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let identity_row = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        write_n64_mtx(rdram, MTX_PERSP_ADDR, persp_row);
+        write_n64_mtx(rdram, MTX_ORTHO_ADDR, ortho_row);
+        write_n64_mtx(rdram, MTX_ID_ADDR, identity_row);
+
+        // 2x2 tiled ortho skybox overhanging [-16..336, -12..252] so outer tiles
+        // are clipped by guest RSP FRUSTRATIO_1 into multi-triangle fans:
+        // vertices are 3x3 grid at x in {-16, 160, 336}, y in {-12, 120, 252}.
+        let sky_cyan = [0, 192, 248, 255];
+        let xs = [-16i16, 160, 336];
+        let ys = [-12i16, 120, 252];
+        for (row, &y) in ys.iter().enumerate() {
+            for (col, &x) in xs.iter().enumerate() {
+                let idx = (row * 3 + col) as u32;
+                write_vtx(rdram, VTX_SKY_ADDR + idx * 16, [x, y, 0], sky_cyan);
+            }
+        }
+
+        // Perspective 3D red center triangle.
+        let red = [248, 0, 0, 255];
+        write_vtx(rdram, VTX_PERSP_ADDR, [0, 20, -100], red);
+        write_vtx(rdram, VTX_PERSP_ADDR + 16, [-20, -20, -100], red);
+        write_vtx(rdram, VTX_PERSP_ADDR + 32, [20, -20, -100], red);
+
+        // Post-3D yellow 32x32 ortho HUD square at [20..52, 20..52].
+        let yellow = [248, 248, 0, 255];
+        write_vtx(rdram, VTX_ORTHO_ADDR, [20, 20, 0], yellow);
+        write_vtx(rdram, VTX_ORTHO_ADDR + 16, [20, 52, 0], yellow);
+        write_vtx(rdram, VTX_ORTHO_ADDR + 32, [52, 52, 0], yellow);
+        write_vtx(rdram, VTX_ORTHO_ADDR + 48, [52, 20, 0], yellow);
+
+        let mut dl: Vec<(u32, u32)> = Vec::new();
+        push_cmd(&mut dl, 0xed << 24, ((320 * 4) << 12) | (240 * 4));
+        push_cmd(&mut dl, (0xef << 24) | (3 << 20), 0);
+        push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, Z_ADDR);
+        push_cmd(&mut dl, 0xf7 << 24, 0xfffc_fffc);
+        push_cmd(&mut dl, (0xf6 << 24) | ((319 * 4) << 12) | (239 * 4), 0);
+        push_cmd(&mut dl, (0xff << 24) | (2 << 19) | 319, FB_ADDR);
+        push_cmd(&mut dl, 0xfe << 24, Z_ADDR);
+        push_cmd(&mut dl, 0xf7 << 24, 0x0001_0001);
+        push_cmd(&mut dl, (0xf6 << 24) | ((319 * 4) << 12) | (239 * 4), 0);
+
+        push_cmd(&mut dl, (0xdc << 24) | (1 << 19) | 0x08, VP_ADDR);
+        let shade_w0: u32 =
+            (0xfc << 24) | (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+        let shade_w1: u32 = (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (4 << 15)
+            | (4 << 12)
+            | (7 << 9)
+            | (4 << 6)
+            | (4 << 3)
+            | 4;
+        push_cmd(&mut dl, shade_w0, shade_w1);
+        push_cmd(&mut dl, 0xef << 24, 0x0040_0000);
+        push_cmd(&mut dl, 0xd9 << 24, 0x0020_0004);
+        push_cmd(&mut dl, (0xda << 24) | 0x03, MTX_ID_ADDR);
+
+        // Pre-3D tiled ortho skybox (4 tiles = 8 triangles)
+        push_cmd(&mut dl, (0xda << 24) | 0x07, MTX_ORTHO_ADDR);
+        push_cmd(&mut dl, (0x01 << 24) | (9 << 12) | (9 * 2), VTX_SKY_ADDR);
+        for row in 0u32..2 {
+            for col in 0u32..2 {
+                let tl = (row * 3 + col) * 2;
+                let tr = (row * 3 + col + 1) * 2;
+                let bl = ((row + 1) * 3 + col) * 2;
+                let br = ((row + 1) * 3 + col + 1) * 2;
+                push_cmd(
+                    &mut dl,
+                    (0x06 << 24) | (tl << 16) | (bl << 8) | br,
+                    (tl << 16) | (br << 8) | tr,
+                );
+            }
+        }
+
+        // Perspective 3D triangle
+        push_cmd(&mut dl, (0xda << 24) | 0x07, MTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x01 << 24) | (3 << 12) | (3 * 2), VTX_PERSP_ADDR);
+        push_cmd(&mut dl, (0x05 << 24) | (2 << 8) | 4, 0);
+
+        // Post-3D yellow HUD quad
+        push_cmd(&mut dl, (0xda << 24) | 0x07, MTX_ORTHO_ADDR);
+        push_cmd(&mut dl, (0x01 << 24) | (4 << 12) | (4 * 2), VTX_ORTHO_ADDR);
+        push_cmd(&mut dl, (0x06 << 24) | (2 << 8) | 4, (4 << 8) | 6);
+
+        // Overscan top & bottom 8px black letterbox bars
+        push_cmd(&mut dl, (0xef << 24) | (3 << 20), 0);
+        push_cmd(&mut dl, 0xf7 << 24, 0x0001_0001);
+        push_cmd(&mut dl, (0xf6 << 24) | ((319 * 4) << 12) | (7 * 4), 0);
+        push_cmd(
+            &mut dl,
+            (0xf6 << 24) | ((319 * 4) << 12) | (239 * 4),
+            232 * 4,
+        );
+
+        push_cmd(&mut dl, 0xe9 << 24, 0);
+        push_cmd(&mut dl, 0xdf << 24, 0);
+
+        let mut view = RdramViewMut::from_storage(rdram);
+        for (i, (w0, w1)) in dl.into_iter().enumerate() {
+            let off = DL_ADDR + (i as u32) * 8;
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+        }
+    };
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    backend
+        .presentation_geometry_control()
+        .set_widescreen_mode(PresentationWidescreenMode::Classic);
+    build_scene(&mut rdram);
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(DL_ADDR), 0)
+            .expect("classic process_task ok"),
+        FrameStatus::Complete
+    );
+    let classic_digest = sha256(&rdram);
+
+    backend
+        .presentation_geometry_control()
+        .set_widescreen_mode(PresentationWidescreenMode::Wide16x9);
+    build_scene(&mut rdram);
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(DL_ADDR), 0)
+            .expect("16:9 process_task ok"),
+        FrameStatus::Complete
+    );
+    assert_eq!(sha256(&rdram), classic_digest);
+
+    let field = present_and_wait_geometry(&mut backend, &rdram, 200);
+    let geom = field
+        .presentation_geometry()
+        .expect("16:9 tiled skybox scene must render HD");
+    assert_eq!((geom.width(), geom.height()), (852, 480));
+    let rgba = geom.rgba8();
+
+    // 1. Every pixel in both 16:9 wings inside `y in [8*2..232*2)` MUST be solid
+    //    sky cyan with ZERO black gaps and ZERO 1px diagonal corner cracks!
+    let is_sky = |p: [u8; 4]| p[0] < 16 && p[1] > 170 && p[2] > 220;
+    for y in (8 * 2)..(232 * 2) {
+        for x in (0..(53 * 2)).chain(((53 + 320) * 2)..852) {
+            let p = pixel_at(rgba, 852, x, y);
+            assert!(
+                is_sky(p),
+                "skybox wing pixel ({x}, {y}) must be seamless sky cyan, got {p:?}"
+            );
+        }
+    }
+
+    // 2. Top and bottom 8px letterbox bars widen cleanly edge-to-edge across 852px.
+    let is_black = |p: [u8; 4]| p[0] < 8 && p[1] < 8 && p[2] < 8;
+    for x in [0u32, 50, 426, 800, 851] {
+        assert!(is_black(pixel_at(rgba, 852, x, 4)), "top bar at x={x}");
+        assert!(is_black(pixel_at(rgba, 852, x, 476)), "bottom bar at x={x}");
+    }
+
+    // 3. Yellow HUD quad stays strictly centered and exact 32x32*2 unstretched!
+    let is_yellow = |p: [u8; 4]| p[0] > 220 && p[1] > 220 && p[2] < 32;
+    let hud = bounding_box_matching(rgba, 852, 480, is_yellow).expect("yellow HUD visible");
+    assert_eq!(
+        hud,
+        ((20 + 53) * 2, 20 * 2, (52 + 53) * 2, 52 * 2),
+        "post-3D ortho HUD must stay centered and unstretched above widened skybox"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn shadow_hle_widescreen_fallback_keeps_4x_hd_without_sd_drops() {
+    // Unadmitted IMEM + public Nintendo SDK F3DEX2 banner in DMEM exercises the
+    // real-play shadow-HLE + raw-DPC dual pipeline!
+    let imem_bytes = [0x8au8; RSP_MEMORY_BANK_SIZE];
+    let mut sdk_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+    let banner = b"RSP Gfx ucode F3DEX         fifo 2.08  Nintendo.\0";
+    sdk_dmem[0x138..0x138 + banner.len()].copy_from_slice(banner);
+    let rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        sdk_dmem,
+        imem_bytes,
+        1,
+    ));
+
+    let (mut backend, mut session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    let control = backend.presentation_geometry_control();
+    control.set_scale(Some(PresentationGeometryScale::X2));
+    control.set_msaa(PresentationMsaa::Off);
+    control.set_widescreen_mode(PresentationWidescreenMode::Wide16x9);
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let mut tick = 1u64;
+
+    // Frame 1: shadow HLE observes 3D perspective scene while raw-DPC updates
+    // `self.histories` -> serves 16:9 widened HD (852x480) WITHOUT wiping
+    // raw-DPC `self.histories`!
+    write_widescreen_test_scene(&mut rdram, true);
+    let lowered_f1 = crate::hle::lower_display_list_with_presentation_hooks(
+        KnownGraphicsUcode::F3dEx2,
+        &rdram,
+        &make_task(DL_ADDR),
+        crate::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("lower 3D test scene");
+    backend.observe_raw_gfx_task(&rdram, &rsp_mem, &make_task(DL_ADDR));
+    submit_raw_dpc_words(
+        &mut backend,
+        &mut session,
+        &mut rdram,
+        lowered_f1.rdp_words().to_vec(),
+    );
+    let f1 = present_and_wait_geometry(&mut backend, &rdram, tick * 100);
+    tick += 1;
+    let g1 = f1
+        .presentation_geometry()
+        .expect("shadow-HLE 16:9 frame must render HD");
+    assert_eq!((g1.width(), g1.height()), (852, 480));
+
+    // Frame 2: non-clearing partial raw-DPC update on the SAME framebuffer
+    // (simulating an unadmitted/pure-2D frame that does NOT do a full-target
+    // clear). If Frame 1's shadow HLE had wiped `self.histories`, this partial
+    // update would hit `Loss::NoGuestBytes` and drop to 1x SD! With shadow HLE
+    // preserving raw-DPC histories, it falls back seamlessly to 4:3 HD (640x480).
+    let partial_dl_words: Vec<(u32, u32)> = vec![
+        (0xed << 24, ((320 * 4) << 12) | (240 * 4)),
+        ((0xff << 24) | (2 << 19) | 319, FB_ADDR),
+        ((0xef << 24) | (3 << 20), 0),
+        (
+            0xf7 << 24,
+            (u32::from(pack_rgba5551(248, 128, 0, true)) << 16)
+                | u32::from(pack_rgba5551(248, 128, 0, true)),
+        ),
+        (
+            (0xf6 << 24) | ((99 * 4) << 12) | (59 * 4),
+            ((20 * 4) << 12) | (20 * 4),
+        ),
+        (0xe9 << 24, 0),
+        (0xdf << 24, 0),
+    ];
+    {
+        let mut view = RdramViewMut::from_storage(&mut rdram);
+        for (i, (w0, w1)) in partial_dl_words.into_iter().enumerate() {
+            let off = DL_ADDR + (i as u32) * 8;
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+        }
+    }
+    let lowered_f2 = crate::hle::lower_display_list_with_presentation_hooks(
+        KnownGraphicsUcode::F3dEx2,
+        &rdram,
+        &make_task(DL_ADDR),
+        crate::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("lower partial fallback scene");
+    // Shadow HLE observes this pure-2D task on the already-presented FB ->
+    // drops the stale 3D widescreen pass without touching raw-DPC `histories`.
+    backend.observe_raw_gfx_task(&rdram, &rsp_mem, &make_task(DL_ADDR));
+    submit_raw_dpc_words(
+        &mut backend,
+        &mut session,
+        &mut rdram,
+        lowered_f2.rdp_words().to_vec(),
+    );
+    let f2 = present_and_wait_geometry(&mut backend, &rdram, tick * 100);
+    let g2 = f2.presentation_geometry().unwrap_or_else(|err| {
+        panic!(
+            "16:9 -> 4:3 non-clearing fallback MUST stay 2x HD (zero SD drop!), last_diag={:?}, err={err:?}",
+            backend
+                .presentation_geometry_control()
+                .last_fallback_diagnostic()
+        )
+    });
+    assert_eq!((g2.width(), g2.height()), (640, 480));
+}

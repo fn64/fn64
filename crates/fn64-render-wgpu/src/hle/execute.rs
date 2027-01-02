@@ -259,7 +259,9 @@ fn build_hle_rdp_batches(
     let mut runs: Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)> = Vec::new();
     let mut touched_write_ranges: Vec<PhysicalRange> = Vec::new();
     let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
-    let mut ws_joiner = lowered.widescreen().map(WidescreenBatchJoiner::new);
+    let mut ws_joiner = lowered
+        .widescreen()
+        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height));
 
     let rdram_view = RdramView::from_storage(rdram);
 
@@ -756,7 +758,16 @@ fn build_hle_rdp_batches(
                         joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, true);
                     }
                     if let Some(ws) = ws_joiner.as_mut() {
-                        ws.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, true);
+                        ws.on_fill_rect(
+                            key,
+                            current_other_mode,
+                            Some(fill_color),
+                            fill,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            true,
+                        );
                     }
                     continue;
                 };
@@ -764,7 +775,16 @@ fn build_hle_rdp_batches(
                     joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
                 }
                 if let Some(ws) = ws_joiner.as_mut() {
-                    ws.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
+                    ws.on_fill_rect(
+                        key,
+                        current_other_mode,
+                        Some(fill_color),
+                        fill,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
                 }
                 push_draw_command(
                     &mut runs,
@@ -1319,7 +1339,9 @@ pub(crate) fn extract_presentation_passes_readonly(
     let mut touched_write_ranges: Vec<PhysicalRange> = Vec::new();
     let mut draw_count = 0usize;
     let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
-    let mut ws_joiner = lowered.widescreen().map(WidescreenBatchJoiner::new);
+    let mut ws_joiner = lowered
+        .widescreen()
+        .map(|ws| WidescreenBatchJoiner::new(ws, configured_extent.height));
 
     let rdram_view = RdramView::from_storage(rdram);
 
@@ -1540,7 +1562,7 @@ pub(crate) fn extract_presentation_passes_readonly(
             }
             // FillRectangle (0x36)
             0x36 => {
-                let (Some(key), Some(fill_color)) = (current_key, current_fill_color) else {
+                let Some(key) = current_key else {
                     continue;
                 };
                 let lrx_q = ((w0 >> 12) & 0xfff) as u16;
@@ -1552,11 +1574,22 @@ pub(crate) fn extract_presentation_passes_readonly(
                 let fill = FillRectangle::from_wire_fields(ulx_q, uly_q, lrx_q, lry_q);
                 touched_write_ranges.push(key.range());
                 draw_count += 1;
-                if let Some(joiner) = prov_joiner.as_mut() {
+                if let (Some(joiner), Some(fill_color)) =
+                    (prov_joiner.as_mut(), current_fill_color)
+                {
                     joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
                 }
                 if let Some(ws) = ws_joiner.as_mut() {
-                    ws.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
+                    ws.on_fill_rect(
+                        key,
+                        current_other_mode,
+                        current_fill_color,
+                        fill,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
                 }
             }
             0x37 => {
@@ -1643,6 +1676,16 @@ pub(crate) fn extract_presentation_passes_readonly(
 
     let pending_provenance = prov_joiner
         .and_then(|joiner| joiner.finish(lowered.active_3d_matrix_count(), draw_count.max(1)));
-    let pending_widescreen = ws_joiner.and_then(WidescreenBatchJoiner::finish);
+    let mut pending_widescreen = ws_joiner.and_then(WidescreenBatchJoiner::finish);
+    // Shadow-HLE observation runs alongside canonical LLE raw-DPC execution,
+    // which has already updated `CommittedGeometry::histories` for this task.
+    // Leaving `touched_ranges` populated here would cause
+    // `publish_hle_widescreen_pass` to evict the just-published 4:3 HD banks
+    // and depth lineages, forcing a 1x SD fallback whenever a subsequent task
+    // falls back to 4:3. Direct-HLE (`build_hle_rdp_batches`) keeps
+    // `touched_ranges` populated because LLE did not run.
+    if let Some(ws) = pending_widescreen.as_mut() {
+        ws.touched_ranges.clear();
+    }
     Ok((pending_provenance, pending_widescreen))
 }
