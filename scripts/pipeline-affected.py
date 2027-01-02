@@ -354,14 +354,29 @@ def _extract_attr_paths(attr_tokens: list[tuple[str, str]], src_rel: str) -> lis
 
 
 def _crate_build_rs_emits_env(owner_dir: str, var_name: str, root: Path) -> bool:
-    """True only when `<owner_dir>/build.rs` explicitly emits `cargo:rustc-env=<var_name>=`."""
+    """True only when `<owner_dir>/build.rs` contains an active (non-comment)
+    `println!("cargo:rustc-env=<var_name>=..." ...)` (or `cargo::rustc-env=`) call."""
     if not owner_dir or not var_name:
         return False
     build_rs = root / owner_dir / "build.rs"
     if not build_rs.is_file():
         return False
     text = build_rs.read_text(encoding="utf-8", errors="replace")
-    return f"rustc-env={var_name}=" in text
+    if var_name not in text:
+        return False
+    tokens = _lex_rust_tokens(text)
+    prefixes = (f"cargo:rustc-env={var_name}=", f"cargo::rustc-env={var_name}=")
+    for i in range(len(tokens) - 3):
+        if (
+            tokens[i] == ("IDENT", "println")
+            and tokens[i + 1] == ("PUNCT", "!")
+            and tokens[i + 2][0] == "PUNCT"
+            and tokens[i + 2][1] in ("(", "[", "{")
+            and tokens[i + 3][0] == "STR"
+            and tokens[i + 3][1].startswith(prefixes)
+        ):
+            return True
+    return False
 
 
 def _resolve_include_macro_args(

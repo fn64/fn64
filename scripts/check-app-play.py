@@ -2960,31 +2960,37 @@ def run_self_test() -> int:
         audio_errs = compare_against_baseline(audio_act, audio_base, thresholds)
         assert any("exceeded absolute ceiling" in e for e in audio_errs), audio_errs
 
-        # R3-New: CLI main() printing a rejected report with native_instructions=False MUST NOT
-        # raise ValueError; it must exit 1 and print the validation failure cleanly.
-        bad_cli_bin = root / "mock_bad_cli.py"
-        bad_cli_rep = make_report(native_instructions=False)
-        bad_cli_bin.write_text(
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "rep = Path(args[args.index('--play-report') + 1])\n"
-            "rep.parent.mkdir(parents=True, exist_ok=True)\n"
-            f"rep.write_text({json.dumps(json.dumps(bad_cli_rep))}, encoding='utf-8')\n",
-            encoding="utf-8",
-        )
-        bad_cli_bin.chmod(0o700)
-        with contextlib.redirect_stdout(io.StringIO()) as cli_out, contextlib.redirect_stderr(io.StringIO()) as cli_err:
-            cli_rc = main([
-                "--bin", str(bad_cli_bin),
-                "--scenes", str(scenes_path),
-                "--expected-engine-sha", expected_sha,
-                "--allow-busy-host",
-            ])
-        assert cli_rc == 1, f"expected rc=1 on rejected bool native_instructions report, got {cli_rc}"
-        assert "non-integer or negative counter" in cli_err.getvalue(), cli_err.getvalue()
-        assert "invalid report metrics" in cli_out.getvalue(), cli_out.getvalue()
+        # R3-New: CLI main() printing a rejected report (bool native_instructions OR missing gpu_backend)
+        # MUST NOT raise ValueError/KeyError; it must exit 1 and print the validation failure cleanly.
+        for cli_lbl, cli_rep, expected_err_needle in (
+            ("bool_native_instructions", make_report(native_instructions=False), "non-integer or negative counter"),
+            (
+                "missing_gpu_backend",
+                {k: v for k, v in make_report().items() if k != "gpu_backend"},
+                "report missing required keys: gpu_backend",
+            ),
+        ):
+            bad_cli_bin = root / f"mock_bad_cli_{cli_lbl}.py"
+            bad_cli_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "rep = Path(args[args.index('--play-report') + 1])\n"
+                "rep.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"rep.write_text({json.dumps(json.dumps(cli_rep))}, encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            bad_cli_bin.chmod(0o700)
+            with contextlib.redirect_stdout(io.StringIO()) as cli_out, contextlib.redirect_stderr(io.StringIO()) as cli_err:
+                cli_rc = main([
+                    "--bin", str(bad_cli_bin),
+                    "--scenes", str(scenes_path),
+                    "--expected-engine-sha", expected_sha,
+                    "--allow-busy-host",
+                ])
+            assert cli_rc == 1, f"{cli_lbl}: expected rc=1, got {cli_rc}"
+            assert expected_err_needle in cli_err.getvalue(), (cli_lbl, cli_err.getvalue())
 
         print("[self-test] PASS (truthful scoreboard 6-variant matrix + 50Hz PAL + bursty-gap + <=16.67ms + CPU lane identity + R2-B1..B5 + R3)")
 
@@ -3226,23 +3232,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (ValueError, KeyError, TypeError):
                     metrics = None
             if metrics is not None:
-                emu = rep["emulation_ms"]
-                cpu = rep.get("emulation_cpu_ms") or {}
-                wall = rep["wall_ms"]
-                print(
-                    f"[{entry['status'].upper()}] {entry['id']}: "
-                    f"lane={metrics['effective_cpu_lane']} ({rep['execution_lane']}) "
-                    f"backend={rep['gpu_backend']} "
-                    f"emu_p50={emu['p50']:.2f}ms cpu_p50={cpu.get('p50', 0.0):.2f}ms "
-                    f"emu_p95={emu['p95']:.2f}ms (<= {metrics['field_budget_ms']:.2f}ms: {metrics['product_verdict']}) "
-                    f"worst_fps={wall['worst_second_fps']:.2f}/{metrics['target_hz']}Hz "
-                    f"submits={rep['submitted_presents']}/{rep['fields_run']} ({metrics['submission_coverage_pct']:.1f}%) "
-                    f"native={rep['play_native_share']:.3f}/{rep['non_idle_native_share']:.3f} "
-                    f"hd={metrics['hd_per_field_pct']:.1f}%/field ({metrics['hd_per_submission_pct']:.1f}%/sub) "
-                    f"ws={metrics['ws_per_field_pct']:.1f}%/field ({metrics['ws_per_submission_pct']:.1f}%/sub) "
-                    f"audio_active_underrun={rep['audio_active_underrun_slots']} "
-                    f"visible={rep['window_visible_all_seconds']}"
-                )
+                try:
+                    emu = rep.get("emulation_ms") if isinstance(rep.get("emulation_ms"), Mapping) else {}
+                    cpu = rep.get("emulation_cpu_ms") if isinstance(rep.get("emulation_cpu_ms"), Mapping) else {}
+                    wall = rep.get("wall_ms") if isinstance(rep.get("wall_ms"), Mapping) else {}
+                    print(
+                        f"[{entry['status'].upper()}] {entry['id']}: "
+                        f"lane={metrics['effective_cpu_lane']} ({rep.get('execution_lane', 'unknown')}) "
+                        f"backend={rep.get('gpu_backend', 'unknown')} "
+                        f"emu_p50={float(emu.get('p50', 0.0)):.2f}ms cpu_p50={float(cpu.get('p50', 0.0)):.2f}ms "
+                        f"emu_p95={float(emu.get('p95', 0.0)):.2f}ms (<= {metrics['field_budget_ms']:.2f}ms: {metrics['product_verdict']}) "
+                        f"worst_fps={float(wall.get('worst_second_fps', 0.0)):.2f}/{metrics['target_hz']}Hz "
+                        f"submits={rep.get('submitted_presents', 0)}/{rep.get('fields_run', 0)} ({metrics['submission_coverage_pct']:.1f}%) "
+                        f"native={float(rep.get('play_native_share', 0.0)):.3f}/{float(rep.get('non_idle_native_share', 0.0)):.3f} "
+                        f"hd={metrics['hd_per_field_pct']:.1f}%/field ({metrics['hd_per_submission_pct']:.1f}%/sub) "
+                        f"ws={metrics['ws_per_field_pct']:.1f}%/field ({metrics['ws_per_submission_pct']:.1f}%/sub) "
+                        f"audio_active_underrun={rep.get('audio_active_underrun_slots', 0)} "
+                        f"visible={rep.get('window_visible_all_seconds', False)}"
+                    )
+                except (KeyError, TypeError, ValueError):
+                    print(f"[{entry['status'].upper()}] {entry['id']}: invalid report fields")
             else:
                 print(f"[{entry['status'].upper()}] {entry['id']}: invalid report metrics")
         else:

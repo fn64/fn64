@@ -278,16 +278,23 @@ class ShellCoverageTests(unittest.TestCase):
                 found = pa_mod.cross_package_source_consumers(fdirs, root=repo)
                 self.assertEqual(found.get("crates/b/src/x.rs"), {"a"}, (label, found))
 
-        # Unresolved dynamic includes (arbitrary macro OR external env! var) MUST fail closed.
-        for dyn_label, dyn_body in (
-            ("macro_expr", "include!(some_macro!());\n"),
-            ("external_env_var", 'const S: &str = include_str!(env!("SHARED_INPUT"));\n'),
+        # Unresolved dynamic includes (arbitrary macro OR external env! var, even with commented build.rs) MUST fail closed.
+        for dyn_label, dyn_body, build_rs_body in (
+            ("macro_expr", "include!(some_macro!());\n", None),
+            ("external_env_var", 'const S: &str = include_str!(env!("SHARED_INPUT"));\n', None),
+            (
+                "commented_build_rs_env",
+                'const S: &str = include_str!(env!("SHARED_INPUT"));\n',
+                'fn main() {\n    // println!("cargo:rustc-env=SHARED_INPUT=/tmp/x");\n    /* cargo:rustc-env=SHARED_INPUT=1 */\n}\n',
+            ),
         ):
             with self.subTest(unresolved=dyn_label), tempfile.TemporaryDirectory(prefix=f"fn64-inc-{dyn_label}-") as td:
                 repo = Path(td)
                 subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
                 (repo / "crates" / "a" / "src").mkdir(parents=True)
                 (repo / "crates" / "a" / "src" / "lib.rs").write_text(dyn_body, encoding="utf-8")
+                if build_rs_body is not None:
+                    (repo / "crates" / "a" / "build.rs").write_text(build_rs_body, encoding="utf-8")
                 subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
                 subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
                 with self.assertRaises(RuntimeError):
