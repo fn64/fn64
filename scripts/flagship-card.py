@@ -527,11 +527,14 @@ def run(args):
         if args.allow_hd_picture_change:
             hd_target_failures = list(hd_only_by_scene.values())
         else:
-            for scene, failure in hd_only_by_scene.items():
-                if failure in hd_hashes and policy.authorize_hd_picture_change(head, {failure: hd_hashes[failure]}, None):
-                    hd_target_failures.append(failure)
-                else:
-                    sim_target_scenes.add(scene)
+            hd_target_failures, sim_target_scenes = policy.partition_hd_only_scenes(
+                head,
+                hd_only_by_scene,
+                hd_hashes,
+                scene_sim_hashes,
+                sim_1x_scenes,
+                sim_request=args.allow_simulation_picture_change,
+            )
         used_hd_hashes = {f: hd_hashes[f] for f in hd_target_failures if f in hd_hashes}
         sim_hashes = {s: scene_sim_hashes[s] for s in sorted(sim_target_scenes) if s in scene_sim_hashes}
         if set(used_hd_hashes) == set(hd_target_failures) and set(sim_hashes) == sim_target_scenes:

@@ -1270,6 +1270,48 @@ class FlagshipPolicy:
     def authorize_simulation_picture_change(self, head, sim_hashes, request):
         return self.authorize_all(head, sim_hashes=sim_hashes, sim_request=request)[2]
 
+    def partition_hd_only_scenes(self, head, hd_only_by_scene, hd_hashes, scene_sim_hashes, sim_1x_scenes, *, sim_request=None):
+        """Split HD-only picture mismatches between existing active HD grants and simulation
+        grants using exact multi-scene conflict checks (never single-scene probes)."""
+        if not hd_only_by_scene:
+            return [], set(sim_1x_scenes)
+        import itertools
+        state = self.read()
+        active_hd = list(self.active_hd_picture_changes(state, head))
+        active_sim = list(self.active_simulation_picture_changes(state, head))
+        new_sim_card = bool(sim_request) and card_number(sim_request[0]) not in (state.get("simulation_picture_changes") or {})
+        scenes = sorted(hd_only_by_scene)
+        for r in range(len(scenes), -1, -1):
+            for hd_subset in itertools.combinations(scenes, r):
+                hd_set = set(hd_subset)
+                cand_hd = {hd_only_by_scene[s]: hd_hashes[hd_only_by_scene[s]] for s in hd_subset if hd_only_by_scene[s] in hd_hashes}
+                if len(cand_hd) != len(hd_subset):
+                    continue
+                if cand_hd:
+                    picked_hd = _select_minimal_grants(
+                        active_hd,
+                        set(cand_hd),
+                        "hd_picture_hashes",
+                        lambda g, ch=cand_hd: _grant_matches_hd(g, ch),
+                    )
+                    if not self.covers_hd_picture_changes(picked_hd, cand_hd):
+                        continue
+                sim_scenes = set(sim_1x_scenes) | (set(scenes) - hd_set)
+                if not sim_scenes or new_sim_card:
+                    return [hd_only_by_scene[s] for s in hd_subset], sim_scenes
+                cand_sim = {s: scene_sim_hashes[s] for s in sorted(sim_scenes) if s in scene_sim_hashes}
+                if len(cand_sim) != len(sim_scenes):
+                    continue
+                picked_sim = _select_minimal_grants(
+                    active_sim,
+                    set(cand_sim),
+                    "simulation_picture_hashes",
+                    lambda g, cs=cand_sim: _grant_matches_sim(g, cs),
+                )
+                if self.covers_simulation_picture_changes(picked_sim, cand_sim):
+                    return [hd_only_by_scene[s] for s in hd_subset], sim_scenes
+        return [], set(sim_1x_scenes) | set(scenes)
+
     def authorize_all(
         self,
         head,

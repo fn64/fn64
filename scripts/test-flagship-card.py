@@ -934,6 +934,54 @@ class Gate(unittest.TestCase):
             self.assertFalse(train.valid_flagship(card1, self.head, "run", self.policy))
             self.assertTrue(train.valid_flagship(card2, self.head, "run", self.policy))
 
+    def test_mixed_replay_routes_hd_conflict_to_exact_simulation_grant(self):
+        # Reproduces the R2 cross-scene HD-conflict replay bug:
+        # - Older HD grant 1560 covers {scene 2 HD: 4..., scene 3 HD: 5...}
+        # - Newer HD grant 1561 covers {scene 3 HD: 6...}
+        # - Active simulation grant 1562 covers {scene 2: (base 1x, 4...)}
+        # Replaying {scene 2 HD: 4..., scene 3 HD: 6...} with no --allow-* flags must route
+        # scene 2 to simulation grant 1562 and scene 3 to HD grant 1561 and pass valid_flagship.
+        orig_simulate = self.simulate
+        scene2_rom = gate.digest(self.root / "fixture-0")
+        scene3_rom = gate.digest(self.root / "fixture-1")
+
+        def make_hd_sim(s2_hex=None, s3_hex=None):
+            def _sim(cmd, **kwargs):
+                res = orig_simulate(cmd, **kwargs)
+                if cmd[1] == "--flagship":
+                    rom_sha = gate.digest(cmd[2])
+                    rep = json.loads(cmd[5].read_text())
+                    if s2_hex and rom_sha == scene2_rom:
+                        rep["hd_picture_hashes"] = [s2_hex * 64] * 5
+                    elif s3_hex and rom_sha == scene3_rom:
+                        rep["hd_picture_hashes"] = [s3_hex * 64] * 5
+                    cmd[5].write_text(json.dumps(rep))
+                return res
+            return _sim
+
+        with patch.object(self, "simulate", make_hd_sim(s2_hex="4")):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-simulation-picture-change", "1562", "scene 2 sim"),
+                0,
+            )
+        self.assertIn("1562", self.policy.read()["simulation_picture_changes"])
+        with patch.object(self, "simulate", make_hd_sim(s2_hex="4", s3_hex="5")):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "1560", "old pair"),
+                0,
+            )
+        with patch.object(self, "simulate", make_hd_sim(s3_hex="6")):
+            self.assertEqual(
+                self.invoke("--receipt", str(self.receipt), "--allow-hd-picture-change", "1561", "new scene 3"),
+                0,
+            )
+        with patch.object(self, "simulate", make_hd_sim(s2_hex="4", s3_hex="6")):
+            self.assertEqual(self.invoke("--receipt", str(self.receipt)), 0)
+            replayed = json.loads(self.receipt.read_bytes())
+            self.assertTrue(train.valid_flagship(replayed, self.head, "run", self.policy))
+            self.assertEqual([g["card"] for g in replayed["hd_picture_changes"]], ["1561"])
+            self.assertEqual([g["card"] for g in replayed["simulation_picture_changes"]], ["1562"])
+
     def test_concurrent_baseline_advance_blocks_stale_grant_authorization(self):
         # Concurrency interleaving closed: Thread 1 reads baseline A before scene execution;
         # Thread 2 advances `.flagship.json` to baseline B while scenes execute; Thread 1
