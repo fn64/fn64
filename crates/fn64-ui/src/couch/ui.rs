@@ -1425,8 +1425,29 @@ impl CouchUi {
             return;
         }
         let active = self.focus.active_zone().zip(self.focus.active_control());
-        let hovered = self.focus.hovered_target();
-        let candidate = if self.focus.input_mode() == FocusInputMode::Pointer {
+        // Hit-test the current frame's pointer position against the already-
+        // harvested zones so a same-frame PointerMoved + click (with no prior
+        // hover frame) still resolves the exact clicked opener control.
+        let (pointer_pos, pointer_clicked) = self.context().input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.any_pressed() || i.pointer.any_released(),
+            )
+        });
+        let pointer_hit = pointer_pos.and_then(|pos| {
+            self.focus.zones().iter().find_map(|z| {
+                if z.id() == FocusZoneId::POPUP_MENU {
+                    return None;
+                }
+                z.enabled_controls()
+                    .find(|c| z.control_rect(c.id).is_some_and(|r| r.contains(pos)))
+                    .map(|c| (z.id(), c.id))
+            })
+        });
+        let hovered = pointer_hit.or_else(|| self.focus.hovered_target());
+        let opened_by_pointer =
+            self.focus.input_mode() == FocusInputMode::Pointer || pointer_clicked;
+        let candidate = if opened_by_pointer {
             hovered.or(active)
         } else {
             active.or(hovered)
@@ -6312,14 +6333,14 @@ mod dual_input_nav_tests {
             "dismissing Add ROM popup must restore focus to the Add ROM opener"
         );
 
-        // Pointer-open after focusing a DIFFERENT top-bar control with the gamepad:
-        // hovering & clicking Add ROM must record Add ROM (not the prior pad focus) as opener!
+        // Pointer-open after focusing a DIFFERENT top-bar control with the gamepad,
+        // with PointerMoved + click delivered in the SAME frame (no intervening hover
+        // frame): must record Add ROM (not the stale pad focus) as opener!
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Left));
         let _ = step_home(&mut ui, &hb_snap);
         let other_pad_control = ui.focus_graph().active_control();
         assert_ne!(other_pad_control, Some(add_rom_opener));
         ui.push_event(egui::Event::PointerMoved(add_rom_pos));
-        let _ = step_home(&mut ui, &hb_snap);
         ui.push_event(egui::Event::PointerButton {
             pos: add_rom_pos,
             button: egui::PointerButton::Primary,
@@ -6341,7 +6362,7 @@ mod dual_input_nav_tests {
         assert_eq!(
             ui.focus_graph().active_control(),
             Some(add_rom_opener),
-            "pointer-opened Add ROM popup must restore focus to Add ROM, not stale pad control"
+            "same-frame pointer move+click on Add ROM must restore focus to Add ROM, not stale pad control"
         );
 
         // Part B: Quick Drawer Saves subview + Save Chip dropdown popup.
