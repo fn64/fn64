@@ -58,6 +58,10 @@
       "sub_12pt_fonts": 38,
       "raw_colors": 5
     },
+    "crates/fn64-ui/src/couch/ui.rs": {
+      "sub_12pt_fonts": 0,
+      "raw_colors": 1
+    },
     "crates/fn64-ui/src/input_visualizer.rs": {
       "sub_12pt_fonts": 0,
       "raw_colors": 10

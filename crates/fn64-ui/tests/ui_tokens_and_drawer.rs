@@ -242,22 +242,25 @@ fn leave_match_gamepad_activate_moves_focus_to_stay_and_never_reopens_on_confirm
 }
 
 #[test]
-fn couch_ui_focus_ring_does_not_misclassify_fractional_os_scales() {
+fn couch_ui_tv_scale_mode_activates_2pt_focus_ring_while_compact_and_couch_keep_1_5pt() {
     let snap = GameSnapshot {
         game_title: Some("Sample Cartridge"),
         glyph_set: InputGlyphSet::StandardAbxy,
         ..GameSnapshot::default()
     };
-    // Until couch/ui.rs (out of scope for UX PR 5) propagates UiScaleMode via
-    // theme::set_ctx_ui_scale_mode, logical focus ring stroke stays strictly at
-    // FOCUS_RING_WIDTH_BASE (1.5 pt) across integer and fractional OS scales
-    // (including 1.5x and 1.75x) rather than misclassifying from pixels_per_point.
-    for (mode, viewport, os_scale) in [
-        (UiScaleMode::Compact, (1280, 720), 1.0),
-        (UiScaleMode::Compact, (1920, 1080), 1.5),
-        (UiScaleMode::Couch, (1920, 1080), 1.5),
-        (UiScaleMode::Tv, (2240, 1260), 1.75),
-        (UiScaleMode::Couch, (2560, 1440), 2.0),
+    // CouchUi explicitly propagates UiScaleMode into egui::Context, so TV mode
+    // paints a 2.0 pt focus ring and Compact/Couch keep 1.5 pt across BOTH
+    // integer (1.0x, 2.0x) and fractional (1.5x, 1.75x) OS display scales.
+    for (mode, viewport, os_scale, expected_w) in [
+        (UiScaleMode::Compact, (1280, 720), 1.0, 1.5),
+        (UiScaleMode::Couch, (1280, 720), 1.0, 1.5),
+        (UiScaleMode::Tv, (1280, 720), 1.0, 2.0),
+        (UiScaleMode::Compact, (1920, 1080), 1.5, 1.5),
+        (UiScaleMode::Couch, (1920, 1080), 1.5, 1.5),
+        (UiScaleMode::Tv, (2240, 1260), 1.75, 2.0),
+        (UiScaleMode::Compact, (2560, 1440), 2.0, 1.5),
+        (UiScaleMode::Couch, (2560, 1440), 2.0, 1.5),
+        (UiScaleMode::Tv, (2560, 1440), 2.0, 2.0),
     ] {
         let mut ui = CouchUi::new();
         ui.set_ui_scale_mode(mode);
@@ -267,11 +270,11 @@ fn couch_ui_focus_ring_does_not_misclassify_fractional_os_scales() {
         let mut f2 = ui.run_game(viewport, os_scale, &snap);
         let (resume_rect, _) =
             find_label_rect(&f2, "Resume").expect("Resume label must be painted");
-        let has_base = has_focus_ring_near(&f2, resume_rect, 1.5);
+        let has_expected = has_focus_ring_near(&f2, resume_rect, expected_w);
         f2.full_output.textures_delta.clear();
         assert!(
-            has_base,
-            "{mode:?} @ {os_scale}x: expected consistent 1.5pt FOCUS_RING around Resume {resume_rect:?}"
+            has_expected,
+            "{mode:?} @ {os_scale}x: expected {expected_w}pt FOCUS_RING around Resume {resume_rect:?}"
         );
     }
 }

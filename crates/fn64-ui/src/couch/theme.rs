@@ -180,7 +180,6 @@ const UI_SCALE_MODE_DATA_KEY: &str = "fn64-ui-scale-mode";
 
 /// Store the active [`UiScaleMode`] on `ctx` so shared focus-ring painters
 /// scale ring weight automatically in TV mode.
-#[allow(dead_code)]
 pub(crate) fn set_ctx_ui_scale_mode(ctx: &egui::Context, mode: UiScaleMode) {
     let id = egui::Id::new(UI_SCALE_MODE_DATA_KEY);
     ctx.data_mut(|d| d.insert_temp(id, mode));
@@ -188,11 +187,9 @@ pub(crate) fn set_ctx_ui_scale_mode(ctx: &egui::Context, mode: UiScaleMode) {
 
 /// Read the active [`UiScaleMode`] from `ctx`, defaulting to [`UiScaleMode::Couch`].
 ///
-/// Never infers `UiScaleMode` from `ctx.pixels_per_point()` because
-/// `pixels_per_point = os_scale_factor * scale_mode.factor()` is non-injective
-/// across fractional OS scales (e.g. `1.5x` Compact vs `1.0x` TV). Callers that
-/// own `UiScaleMode` (such as `CouchUi` in `couch/ui.rs`, wired post-Stack-94)
-/// propagate it explicitly via [`set_ctx_ui_scale_mode`].
+/// Propagated explicitly by `CouchUi` via [`set_ctx_ui_scale_mode`] so
+/// fractional OS scales (e.g. `1.5x` Compact vs `1.0x` TV) are never
+/// misclassified from `ctx.pixels_per_point()`.
 pub(crate) fn current_ui_scale_mode(ctx: &egui::Context) -> UiScaleMode {
     let id = egui::Id::new(UI_SCALE_MODE_DATA_KEY);
     ctx.data(|d| d.get_temp::<UiScaleMode>(id).unwrap_or_default())

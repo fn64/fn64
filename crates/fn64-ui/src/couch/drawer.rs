@@ -74,6 +74,7 @@ pub(super) struct DrawerState {
     pub focus_resume_next_frame: bool,
     pub confirm_leave_match: bool,
     pub focus_stay_next_frame: bool,
+    pub leave_match_trigger_id: Option<egui::Id>,
     pub chat_input: String,
     pub cheat_input: String,
     pub save_cards: SaveCardsState,
@@ -89,6 +90,7 @@ impl DrawerState {
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
+        self.leave_match_trigger_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -98,6 +100,7 @@ impl DrawerState {
         self.focus_resume_next_frame = subview == QuickSubview::Root;
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
+        self.leave_match_trigger_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -106,6 +109,7 @@ impl DrawerState {
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
         self.focus_stay_next_frame = false;
+        self.leave_match_trigger_id = None;
         self.advanced_engine_open = false;
     }
 
@@ -213,6 +217,7 @@ pub(super) fn draw_quick_drawer(
     let footer_rect = Rect::from_min_max(Pos2::new(available.left(), split), available.max);
 
     let mut body = child_at(ui, body_rect);
+    let mut confirm_handled_this_frame = false;
     scroll(&mut body, "fn64-esc-rail-root", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(if tight { 0.0 } else { 2.0 });
@@ -259,6 +264,7 @@ pub(super) fn draw_quick_drawer(
         if !snapshot.in_match {
             state.confirm_leave_match = false;
             state.focus_stay_next_frame = false;
+            state.leave_match_trigger_id = None;
         }
         if state.confirm_leave_match && snapshot.in_match {
             ui.add_space(8.0);
@@ -280,23 +286,28 @@ pub(super) fn draw_quick_drawer(
                         if confirm_leave.clicked() {
                             state.confirm_leave_match = false;
                             state.focus_stay_next_frame = false;
+                            state.leave_match_trigger_id = None;
+                            confirm_handled_this_frame = true;
                             commands.push(CouchCommand::ReturnToLibrary);
                         }
                         let stay = form_secondary_button(ui, "Stay");
                         zone.register_with_rect(stay.id, stay.rect);
                         let current_focus = ui.memory(|m| m.focused());
+                        let focus_on_trigger_or_none = current_focus.is_none()
+                            || current_focus == state.leave_match_trigger_id;
                         let mut stay_activated = stay.clicked();
                         if state.focus_stay_next_frame {
-                            if stay.has_focus()
-                                || current_focus.is_some_and(|id| id != stay.id)
-                            {
+                            if stay.has_focus() || !focus_on_trigger_or_none {
                                 state.focus_stay_next_frame = false;
+                                state.leave_match_trigger_id = None;
                             } else {
                                 // Transfer focus immediately to Stay and bring the prompt
                                 // into view. Paint Stay's focus ring on this very first
                                 // confirmation frame in directional mode and handle a
                                 // rapid Confirm/Space arriving before egui commits focus
-                                // or after a pointer->gamepad handoff.
+                                // (including when PendingEguiFocus re-requests the stale
+                                // footer Leave Match trigger) or after a pointer->gamepad
+                                // handoff.
                                 stay.request_focus();
                                 ui.scroll_to_rect(stay.rect, Some(egui::Align::Center));
                                 if focus.input_mode() != FocusInputMode::Pointer {
@@ -313,7 +324,14 @@ pub(super) fn draw_quick_drawer(
                         if stay_activated {
                             state.confirm_leave_match = false;
                             state.focus_stay_next_frame = false;
+                            state.leave_match_trigger_id = None;
                             state.focus_resume_next_frame = true;
+                            confirm_handled_this_frame = true;
+                            ui.ctx().memory_mut(|m| {
+                                if let Some(fid) = m.focused() {
+                                    m.surrender_focus(fid);
+                                }
+                            });
                         }
                     });
                 });
@@ -440,12 +458,14 @@ pub(super) fn draw_quick_drawer(
     } else {
         "Quit to Library"
     };
-    let footer_action_enabled = !(state.confirm_leave_match && snapshot.in_match);
+    let footer_action_enabled =
+        !(state.confirm_leave_match && snapshot.in_match) && !confirm_handled_this_frame;
     let quit = draw_rail_action_button_enabled(&mut footer, footer_label, compact, footer_action_enabled);
     if footer_action_enabled && activated_by_click_or_gamepad(&footer, &quit) {
         if snapshot.in_match {
             state.confirm_leave_match = true;
             state.focus_stay_next_frame = true;
+            state.leave_match_trigger_id = Some(quit.id);
             quit.surrender_focus();
             footer.ctx().request_repaint();
         } else {

@@ -20,7 +20,7 @@ use super::layout::{compute_command_rail_rect, ViewportRect};
 use super::model::{
     CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, InputGlyphSet, Toast,
 };
-use super::theme::{apply_couch_theme, UiScaleMode};
+use super::theme::{apply_couch_theme, set_ctx_ui_scale_mode, UiScaleMode};
 use super::widgets::draw_toast;
 use crate::model::GamepadNavEvent;
 use crate::overlay::Overlay;
@@ -239,11 +239,13 @@ impl Default for CouchUi {
 impl CouchUi {
     pub fn new() -> Self {
         let painter = Overlay::new();
+        let scale_mode = UiScaleMode::default();
         apply_couch_theme(painter.context());
+        set_ctx_ui_scale_mode(painter.context(), scale_mode);
         Self {
             painter,
             view: View::Home,
-            scale_mode: UiScaleMode::default(),
+            scale_mode,
             home: HomeState::default(),
             ftue_view: FtueViewState::default(),
             drawer: DrawerState::default(),
@@ -436,6 +438,7 @@ impl CouchUi {
 
     pub fn set_ui_scale_mode(&mut self, mode: UiScaleMode) {
         self.scale_mode = mode;
+        set_ctx_ui_scale_mode(self.context(), mode);
     }
 
     pub fn home_tab(&self) -> HomeTab {
@@ -3795,6 +3798,7 @@ impl CouchUi {
     }
 
     fn raw_input(&mut self, viewport_px: (u32, u32), scale_factor: f32) -> (egui::RawInput, f32) {
+        set_ctx_ui_scale_mode(self.context(), self.scale_mode);
         let scale = self.effective_scale(scale_factor);
         let size = Vec2::new(viewport_px.0.max(1) as f32, viewport_px.1.max(1) as f32) / scale;
         let mut raw = egui::RawInput {
