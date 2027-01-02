@@ -2,7 +2,7 @@
 //! interpolation (`FrameRateTarget`).
 //!
 //! Strictly `Presentation`-scoped:
-//! - Guest logic ticks, VI cadence, RDRAM bytes, exact CPU/compute rasterizers,
+//! - Guest logic ticks, VI cadence, RDRAM bytes, guest rasterizers,
 //!   and `SimulationStateDigest` are never modified.
 //! - Per-title [`TransformInterpolationHook`]s receive only a read-only `&[u8]`
 //!   slice of guest RDRAM, enforcing the no-guest-mutation invariant in the

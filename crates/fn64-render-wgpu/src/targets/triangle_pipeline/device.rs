@@ -1,27 +1,21 @@
 use crate::pipeline_timing::PipelineDevice;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use super::compute::compute_gpu_timing_enabled;
 use super::params::{
     ALPHA_COMPARE_PARAMS_BYTES, BLEND_PARAMS_BYTES, COMBINE_PARAMS_BYTES, COVERAGE_PARAMS_BYTES,
     MATERIAL_PARAMS_BYTES, RASTER_PARAMS_BYTES, TMEM_BYTES_BUFFER_SIZE, TMEM_VALIDITY_BUFFER_SIZE,
 };
 use super::{
-    ComputeHotColorPlanScratch, FixtureUpload, RasterVertex, TrianglePipelineError,
-    TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT, STATUS_FORMAT,
+    FixtureUpload, RasterVertex, TrianglePipelineError, TrianglePipelineRenderer, COLOR_FORMAT,
+    DEPTH_FORMAT, STATUS_FORMAT,
 };
 use crate::shader_manifest::{
-    triangle_pipeline_fragment_wgsl, COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT,
+    triangle_pipeline_fragment_wgsl,
     PRESENTATION_STATUS_REDUCE_1X_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_1X_WGSL,
     PRESENTATION_STATUS_REDUCE_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_WGSL,
     TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT,
     TRIANGLE_PIPELINE_VERTEX_WGSL,
-};
-#[cfg(all(test, feature = "host-gpu-tests"))]
-use crate::shader_manifest::{
-    COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT, COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL,
-    COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
 };
 use crate::device::pass_timing::{optional_features, optional_shared_features, GpuPassClock};
 use crate::production::presentation_geometry::trace;
@@ -208,17 +202,7 @@ impl UninitializedTrianglePipeline {
             Err(error) => return Err(TrianglePipelineError::RequestAdapter(error.to_string())),
         };
         crate::device::adapter_selection::assert_expected_adapter(&adapter);
-        let required_features = if compute_gpu_timing_enabled() {
-            let feature = wgpu::Features::TIMESTAMP_QUERY;
-            if !adapter.features().contains(feature) {
-                return Err(TrianglePipelineError::TimestampQueryUnsupported {
-                    adapter: adapter.get_info().name,
-                });
-            }
-            feature
-        } else {
-            wgpu::Features::empty()
-        } | optional_features(adapter.features(), trace::armed());
+        let required_features = optional_features(adapter.features(), trace::armed());
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("fn64-triangle-pipeline"),
@@ -262,22 +246,12 @@ impl TrianglePipelineRenderer {
     /// presenter requests when it creates the device it will share.
     /// An armed geometry trace adds timestamps to the request, not to the requirement.
     pub fn shared_device_requirements() -> (wgpu::Features, wgpu::Limits) {
-        let (required, limits) = Self::shared_device_minimum();
-        (required | optional_shared_features(), limits)
-    }
-
-    fn shared_device_minimum() -> (wgpu::Features, wgpu::Limits) {
-        let features = if compute_gpu_timing_enabled() {
-            wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
-        };
-        (features, wgpu::Limits::default())
+        (optional_shared_features(), wgpu::Limits::default())
     }
 
     /// Build the renderer on a device its owner already created, so its
     /// textures can be sampled by that owner's other pipelines without a
-    /// host round trip. The device must meet [`Self::shared_device_minimum`].
+    /// host round trip. The shared device must meet the default limits.
     ///
     /// Uncaptured errors on the shared device are recorded by the renderer
     /// and logged for the device owner.
@@ -307,14 +281,9 @@ impl TrianglePipelineRenderer {
         downlevel: wgpu::DownlevelCapabilities,
         device_token: crate::GpuDeviceToken,
     ) -> Result<Box<Self>, TrianglePipelineError> {
-        let (features, limits) = Self::shared_device_minimum();
+        let limits = wgpu::Limits::default();
         if !limits.check_limits(&device.limits()) {
             return Err(TrianglePipelineError::SharedDeviceLimits {
-                adapter: adapter_info.name,
-            });
-        }
-        if !device.features().contains(features) {
-            return Err(TrianglePipelineError::TimestampQueryUnsupported {
                 adapter: adapter_info.name,
             });
         }
@@ -664,11 +633,6 @@ impl TrianglePipelineRenderer {
             gpu,
             pipelines,
             bind_group_layout,
-            #[cfg(all(test, feature = "host-gpu-tests"))]
-            compute_raster_round_trip_pipeline: OnceLock::new(),
-            #[cfg(all(test, feature = "host-gpu-tests"))]
-            compute_triangle_coverage_pipeline: OnceLock::new(),
-            compute_triangle_color_pipeline: OnceLock::new(),
             framebuffer_color_dummy_buffer,
             geometry_span: None,
             retained_span_targets: None,
@@ -677,88 +641,10 @@ impl TrianglePipelineRenderer {
             presentation_status_reduce_1x_pipeline,
             presentation_pipelines: None,
             fixture_upload: FixtureUpload::new(),
-            compute_hot_color_buffers: Vec::new(),
-            compute_hot_color_chain_status_readback: None,
-            compute_hot_color_plan_scratch: ComputeHotColorPlanScratch::default(),
-            compute_hot_color_resource_generations: 0,
-            compute_hot_color_chain_groups: Vec::new(),
-            compute_hot_color_chain_groups_generation: u64::MAX,
             readback_pool: None,
             sync_wait_count: 0,
             vi_scanout_pass: None,
         }))
-    }
-
-    #[cfg(all(test, feature = "host-gpu-tests"))]
-    pub(super) fn compute_raster_round_trip_pipeline(&self) -> &wgpu::ComputePipeline {
-        self.compute_raster_round_trip_pipeline.get_or_init(|| {
-            let shader = self
-                .gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-compute-raster-rgba16-round-trip"),
-                    source: wgpu::ShaderSource::Wgsl(COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL.into()),
-                });
-            self.gpu
-                .device
-                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("fn64-compute-raster-rgba16-round-trip"),
-                    layout: None,
-                    module: &shader,
-                    entry_point: Some(COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                })
-        })
-    }
-
-    #[cfg(all(test, feature = "host-gpu-tests"))]
-    pub(super) fn compute_triangle_coverage_pipeline(&self) -> &wgpu::ComputePipeline {
-        self.compute_triangle_coverage_pipeline.get_or_init(|| {
-            let shader = self
-                .gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-compute-triangle-coverage"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        crate::shader_manifest::compute_triangle_color_wgsl().into(),
-                    ),
-                });
-            self.gpu
-                .device
-                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("fn64-compute-triangle-coverage"),
-                    layout: None,
-                    module: &shader,
-                    entry_point: Some(COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                })
-        })
-    }
-
-    pub(super) fn compute_triangle_color_pipeline(&self) -> &wgpu::ComputePipeline {
-        self.compute_triangle_color_pipeline.get_or_init(|| {
-            let shader = self
-                .gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-compute-triangle-hot-color"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        crate::shader_manifest::compute_triangle_color_wgsl().into(),
-                    ),
-                });
-            self.gpu
-                .device
-                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("fn64-compute-triangle-hot-color"),
-                    layout: None,
-                    module: &shader,
-                    entry_point: Some(COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                })
-        })
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]

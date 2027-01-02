@@ -56,7 +56,7 @@ fn command_index_round_trips_and_indexes_scheduled_raw_triangles() {
 }
 
 #[test]
-fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
+fn ordered_cpu_batch_moves_accumulators_and_flushes_at_segment_boundaries() {
     let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x20_0000).unwrap();
     let key = crate::targets::ColorTargetKey::try_new(
         layout.address(0x1000).unwrap(),
@@ -108,7 +108,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
     );
     batch.tail = Some(second);
 
-    // CPU -> compute: the hard boundary moves the tail into the private
+    // The hard boundary moves the tail into the private
     // registry, preserving both allocation identity and generation.
     batch.flush(&mut registry).unwrap();
     let resident = &registry.residents()[0];
@@ -119,7 +119,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
     );
     assert_eq!(resident.coverage(), &expected_coverage);
 
-    // Compute -> CPU: beginning a new CPU segment observes the flushed
+    // Beginning a new CPU segment observes the flushed
     // private resident and reserves its exact successor.
     let (third, third_input) = batch.begin_member(&mut registry, key).unwrap();
     assert_eq!(third.generation().get(), 3);
@@ -352,13 +352,6 @@ fn a_captured_rdram_seed_preserves_logical_byte_order_against_reference() {
         resident_bytes, &expected_logical[..],
         "seeded resident bytes must match ReferenceBackend byte-for-byte on both covered and untouched non-palindromic pixels"
     );
-}
-
-#[test]
-fn compute_replacement_threshold_is_inclusive_and_keeps_small_work_on_cpu() {
-    assert!(!compute_raster_replacement_admitted(16_383, 16_384));
-    assert!(compute_raster_replacement_admitted(16_384, 16_384));
-    assert!(compute_raster_replacement_admitted(16_385, 16_384));
 }
 
 /// A transfer word's `source_access_byte_offset` is relative to **its

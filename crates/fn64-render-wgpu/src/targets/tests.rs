@@ -608,7 +608,7 @@ fn execution_batch_reserves_successors_without_publishing_placeholder_bytes() {
 }
 
 #[test]
-fn task_color_segment_installs_only_its_chain_final_checkpoint() {
+fn task_color_shadow_chains_completed_targets() {
     let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
     let key = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let (first, second) = {
@@ -629,27 +629,31 @@ fn task_color_segment_installs_only_its_chain_final_checkpoint() {
         .unwrap();
 
     let expected_final_bytes = second.device_bytes().device_bytes().to_vec();
-    let mut segment = CompletedTaskColorSegment::new(&first);
-    segment.append(&second).unwrap();
-    let resident = registry.commit_task_shadow_segment(segment, std::iter::empty()).unwrap();
+    registry
+        .commit_task_shadow(&first, std::iter::empty())
+        .unwrap();
+    let resident = registry
+        .commit_task_shadow(&second, std::iter::empty())
+        .unwrap();
 
     assert_eq!(resident.generation().get(), 2);
     assert_eq!(resident.device_bytes().device_bytes(), expected_final_bytes);
 }
 
 #[test]
-fn task_color_segment_rejects_a_missing_generation_edge() {
-    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+fn task_color_shadow_rejects_a_missing_generation_edge() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
     let key = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let first = initialized(&registry, key);
     let independently_planned = initialized(&registry, key);
-    let mut segment = CompletedTaskColorSegment::new(&first);
-
+    registry
+        .commit_task_shadow(&first, std::iter::empty())
+        .unwrap();
     assert!(matches!(
-        segment.append(&independently_planned),
-        Err(TargetError::DiscontinuousTaskColorSegment {
-            expected_predecessor: Some(TargetGeneration(1)),
-            actual_predecessor: None,
+        registry.commit_task_shadow(&independently_planned, std::iter::empty()),
+        Err(TargetError::StaleCandidateGeneration {
+            expected_predecessor: None,
+            actual_resident: Some(TargetGeneration(1)),
             ..
         })
     ));

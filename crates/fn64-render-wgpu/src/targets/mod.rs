@@ -21,7 +21,6 @@ use fn64_render_ir::{
 
 use crate::{ColorImage, ImageFormat, PixelSize};
 
-mod compute_batch;
 mod fill;
 mod fragment;
 mod hidden_coverage;
@@ -31,16 +30,6 @@ pub(crate) mod rdp_raster;
 pub(crate) mod texrect;
 mod triangle_pipeline;
 
-pub(crate) use compute_batch::{
-    ComputeRasterAdmissionRefusal, ComputeRasterBatch, ComputeRasterBatchBuilder,
-    ComputeRasterDrawAdmission, ComputeRasterProgramKey,
-};
-#[cfg(test)]
-pub(crate) use compute_batch::{
-    FULL_COVERAGE_COMBINE_HIGH, FULL_COVERAGE_COMBINE_LOW, FULL_COVERAGE_OTHER_MODE_HIGH,
-    FULL_COVERAGE_OTHER_MODE_LOW, HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH,
-    HOT_OTHER_MODE_LOW,
-};
 pub use fill::{resolve_fill_pixel_rectangle, FillExecutionError};
 pub(crate) use fill::resolve_fill_bounds;
 pub(crate) use texrect::ClippedPixelBounds;
@@ -80,13 +69,12 @@ pub(crate) use texrect::{
 pub(crate) use texrect::execute_texture_rectangle_owned;
 pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
-    admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
-    MotionScratchSpan,
-    HostDepthCompare, HostDrawState, HostReplay, PresentationStatusCheck, ReplaySpan,
-    ResolvedFragmentBlendParams, EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
+    admitted_triangle_fixture, GeometrySpanSeed, HostDepthCompare, HostDrawState, HostReplay,
+    MotionScratchSpan, PresentationStatusCheck, ReplaySpan, ResolvedFragmentBlendParams,
+    EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
 };
 pub use triangle_pipeline::{
-    ComputeCoverageTriangle, RasterVertex, TriangleDrawOutput, TriangleFixture,
+    RasterVertex, TriangleDrawOutput, TriangleFixture,
     TrianglePipelineDeviceOutcome, TrianglePipelineError, TrianglePipelineRenderer,
     TriangleRasterParams, TriangleTargetExtent, UninitializedTrianglePipeline,
     TMEM_SAMPLE_STATUS_OK,
@@ -2277,18 +2265,7 @@ pub(crate) enum TaskColorInput {
     SupersededInTask { by: ColorTargetKey },
 }
 
-/// Non-empty proof that a task's completed color checkpoints form one exact
-/// generation chain. The proof retains only the chain head's predecessor and
-/// the final checkpoint: intermediate framebuffer bytes have no remaining
-/// consumer once their successor has completed.
-pub(crate) struct CompletedTaskColorSegment<'a> {
-    key: ColorTargetKey,
-    first_predecessor: Option<TargetGeneration>,
-    final_checkpoint: &'a InitializedCandidateColorTarget,
-}
-
-/// Move-only final image for a task-private CPU segment. Unlike the borrowed
-/// compute-segment proof, this transfers the accumulator into the private
+/// Transfers the accumulator into the private
 /// registry at a hard execution boundary without cloning it.
 pub(crate) struct OwnedTaskColorSegment {
     first_predecessor: Option<TargetGeneration>,
@@ -2419,33 +2396,6 @@ impl OrderedCpuColorContinuity {
     }
 }
 
-impl<'a> CompletedTaskColorSegment<'a> {
-    pub(crate) fn new(first: &'a InitializedCandidateColorTarget) -> Self {
-        Self {
-            key: first.candidate.key,
-            first_predecessor: first.candidate.predecessor,
-            final_checkpoint: first,
-        }
-    }
-
-    pub(crate) fn append(
-        &mut self,
-        next: &'a InitializedCandidateColorTarget,
-    ) -> Result<(), TargetError> {
-        let expected_predecessor = Some(self.final_checkpoint.candidate.generation);
-        if next.candidate.key != self.key || next.candidate.predecessor != expected_predecessor {
-            return Err(TargetError::DiscontinuousTaskColorSegment {
-                expected_key: self.key,
-                actual_key: next.candidate.key,
-                expected_predecessor,
-                actual_predecessor: next.candidate.predecessor,
-            });
-        }
-        self.final_checkpoint = next;
-        Ok(())
-    }
-}
-
 impl ColorTargetExecutionBatch {
     pub(crate) fn new() -> Self {
         Self {
@@ -2468,10 +2418,6 @@ impl ColorTargetExecutionBatch {
 
     /// Derives the next task-private generation without reserving it.
     ///
-    /// Deferred compute admission uses this value before it decides whether
-    /// the member belongs to a device segment. A rejected member can therefore
-    /// take the ordered CPU path without leaving a generation reservation that
-    /// only a compute completion could redeem.
     pub(crate) fn preview_candidate(
         &self,
         registry: &ColorTargetRegistry,
@@ -3096,22 +3042,17 @@ impl ColorTargetRegistry {
         Ok(self.prepare_publication(initialized)?.publish(None))
     }
 
-    /// Installs the final task-private view of a completed compute segment
-    /// without duplicating any intermediate framebuffer. The segment proof
-    /// validates every generation edge before this method validates its head
-    /// against the registry. Publication authority remains move-only in each
-    /// member's pending token.
-    pub(crate) fn commit_task_shadow_segment(
+    /// Make a completed target visible to later members before guest publication.
+    pub(crate) fn commit_task_shadow(
         &mut self,
-        segment: CompletedTaskColorSegment<'_>,
+        initialized: &InitializedCandidateColorTarget,
         writes: impl Iterator<Item = CompletedWrite> + Clone,
     ) -> Result<&ResidentColorTarget, TargetError> {
-        let key = segment.key;
-        let initialized = segment.final_checkpoint;
+        let key = initialized.candidate.key;
         self.validate_install(
             key,
             initialized.candidate.generation,
-            segment.first_predecessor,
+            initialized.candidate.predecessor,
         )?;
         let next = ResidentColorTarget {
             key,

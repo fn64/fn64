@@ -351,18 +351,9 @@ fn a_short_scissor_keeps_the_configured_height() {
 }
 
 #[test]
-fn visual_snapshot_refuses_compute_coverage_and_colorless_publications_by_name() {
+fn visual_snapshot_refuses_colorless_publications_by_name() {
     let (mut backend, _) = WgpuBackend::try_new().unwrap();
     let submission = planned_submission_identity(whole_target_fill_words());
-    backend.last_published_visual_target = Some((
-        submission,
-        PublishedVisualTargetMarker::ComputeCoverageUnavailable,
-    ));
-    assert_eq!(
-        backend.take_raw_dpc_visual_target_snapshot(submission),
-        Err(fn64_render::RawDpcVisualTargetSnapshotRefusal::ComputeCoverageUnavailable)
-    );
-
     backend.last_published_visual_target =
         Some((submission, PublishedVisualTargetMarker::NoColorTarget));
     assert_eq!(
@@ -478,13 +469,7 @@ fn task_batch_privately_chains_a_whole_target_then_partial_fill_before_ordered_p
         submissions.push(bound.submission());
         bounds.push(bound);
     }
-    task_compute_census::begin_enabled_segment_test();
     let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
-    let programs = task_compute_census::finish_enabled_segment_test();
-    assert!(
-        programs.is_empty(),
-        "fill-only task members must not be attributed to a compute program"
-    );
     assert_eq!(prepared.len(), 2);
     assert_eq!(
         backend.take_raw_dpc_task_batch_execution_mechanism(),
@@ -681,25 +666,6 @@ fn rejected_task_batch_plan_installs_neither_state_nor_pending_members() {
 }
 
 #[test]
-fn checkpoint_images_close_cardinality_before_ordered_redemption() {
-    for (images, expected, actual) in [(vec![vec![1]], 2, 1), (vec![vec![1], vec![2]], 1, 2)] {
-        match ExactCheckpointImages::try_new(images, expected) {
-            Err(WgpuRawDpcExecutionError::ComputeRasterCheckpointCount {
-                expected: rejected_expected,
-                actual: rejected_actual,
-            }) => assert_eq!((rejected_expected, rejected_actual), (expected, actual)),
-            Err(other) => panic!("unexpected checkpoint cardinality error: {other}"),
-            Ok(_) => panic!("mismatched checkpoint cardinality was accepted"),
-        }
-    }
-
-    let mut exact = ExactCheckpointImages::try_new(vec![vec![1], vec![2]], 2).unwrap();
-    assert_eq!(exact.take_next(), vec![1]);
-    assert_eq!(exact.take_next(), vec![2]);
-    exact.finish();
-}
-
-#[test]
 fn task_planning_reason_codes_non_triangle_and_mixed_color_cpu_members() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     let planned = backend
@@ -712,13 +678,11 @@ fn task_planning_reason_codes_non_triangle_and_mixed_color_cpu_members() {
     let pending = backend.pending_raw_dpc_task_batch.as_ref().unwrap();
     assert_eq!(
         pending.members[0].execution,
-        PlannedTaskExecution::Cpu(PlannedTaskCpuReason::NoRawTriangle(
-            PlannedNoRawTriangleReason::FillOnly,
-        ))
+        PlannedTaskCpuReason::NoRawTriangle(PlannedNoRawTriangleReason::FillOnly)
     );
     assert_eq!(
         pending.members[1].execution,
-        PlannedTaskExecution::Cpu(PlannedTaskCpuReason::MixedFillOrTexrect)
+        PlannedTaskCpuReason::MixedFillOrTexrect
     );
 }
 
@@ -754,136 +718,19 @@ fn no_triangle_reason_partition_is_exhaustive_and_non_overlapping() {
 }
 
 #[test]
-fn compute_program_attribution_closes_draws_and_segment_members() {
-    assert_eq!(
-        compute_program_attribution_from_ids([2, 2, 2]),
-        ComputeProgramAttribution::Program(2),
-    );
-    assert_eq!(
-        compute_program_attribution_from_ids([0, 2]),
-        ComputeProgramAttribution::MixedPrograms,
-    );
-    assert_eq!(
-        compute_program_attribution_from_members([
-            ComputeProgramAttribution::Program(2),
-            ComputeProgramAttribution::Program(2),
-        ]),
-        ComputeProgramAttribution::Program(2),
-    );
-    assert_eq!(
-        compute_program_attribution_from_members([
-            ComputeProgramAttribution::Program(2),
-            ComputeProgramAttribution::MixedPrograms,
-        ]),
-        ComputeProgramAttribution::MixedPrograms,
-    );
-    assert_eq!(
-        compute_program_attribution_from_members([
-            ComputeProgramAttribution::Program(0),
-            ComputeProgramAttribution::Program(2),
-        ]),
-        ComputeProgramAttribution::MixedPrograms,
-    );
-}
-
-#[test]
-fn task_planning_refuses_missing_coverage_and_preserves_full_coverage_candidate() {
-    const COVERAGE_FOG_COMBINE_LOW: u32 = 0xfc15_fea3;
-    const COVERAGE_FOG_COMBINE_HIGH: u32 = 0xf00f_f23f;
-    const COVERAGE_FOG_OTHER_MODE_LOW: u32 = 0x0f0a_7008;
-    use crate::targets::{
-        HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH, HOT_OTHER_MODE_LOW,
-    };
-
-    let (mut backend, session) = WgpuBackend::try_new().unwrap();
-    configure_fill_target_height(&mut backend);
-    let planned = backend
-        .plan_raw_dpc_task_batch(vec![
-            session.plan_request(capture(textured_triangle_packet_words(
-                COVERAGE_FOG_COMBINE_LOW,
-                COVERAGE_FOG_COMBINE_HIGH,
-                0x0018_ac8f,
-                COVERAGE_FOG_OTHER_MODE_LOW,
-            ))),
-            session.plan_request(capture(textured_triangle_packet_words(
-                COVERAGE_FOG_COMBINE_LOW,
-                COVERAGE_FOG_COMBINE_HIGH,
-                0x0018_acff,
-                COVERAGE_FOG_OTHER_MODE_LOW,
-            ))),
-            session.plan_request(capture(textured_triangle_packet_words(
-                HOT_COMBINE_LOW,
-                HOT_COMBINE_HIGH,
-                HOT_OTHER_MODE_HIGH,
-                HOT_OTHER_MODE_LOW,
-            ))),
-            session.plan_request(capture(full_coverage_triangle_packet_words())),
-        ])
-        .unwrap();
-    assert_eq!(planned.len(), 4);
-    let pending = backend.pending_raw_dpc_task_batch.as_ref().unwrap();
-    let executions = pending
-        .members
-        .iter()
-        .map(|member| member.execution)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        executions,
-        vec![
-            PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
-                TaskComputeAdmissionRefusal::CycleType([
-                    COVERAGE_FOG_COMBINE_LOW,
-                    COVERAGE_FOG_COMBINE_HIGH,
-                    0x0018_ac8f,
-                    COVERAGE_FOG_OTHER_MODE_LOW,
-                ]),
-            )),
-            PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
-                TaskComputeAdmissionRefusal::CycleType([
-                    COVERAGE_FOG_COMBINE_LOW,
-                    COVERAGE_FOG_COMBINE_HIGH,
-                    0x0018_acff,
-                    COVERAGE_FOG_OTHER_MODE_LOW,
-                ]),
-            )),
-            PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
-                TaskComputeAdmissionRefusal::PriorCoverageUnavailable([
-                    HOT_COMBINE_LOW,
-                    HOT_COMBINE_HIGH,
-                    HOT_OTHER_MODE_HIGH,
-                    HOT_OTHER_MODE_LOW,
-                ]),
-            )),
-            PlannedTaskExecution::ComputeCandidate,
-        ],
-    );
-}
-
-#[test]
-fn task_compute_routes_an_exactly_unadmitted_raw_triangle_through_cpu() {
+fn task_batch_publishes_a_flat_triangle_through_cpu() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
-    backend.set_task_compute_raster_enabled(true);
     backend.set_task_cpu_color_batch_enabled(true);
     backend.probes.gpu_triangle_draw_enabled = false;
     backend.probes.project_gpu_tmem = false;
 
-    // The flat primitive-color program is a raw-triangle-only planning
-    // candidate, but it is intentionally outside the first compute
-    // kernel's exact hottest-state key. Restoring the old coarse-bool
-    // behavior makes execution fail here instead of producing CPU bytes.
     let planned = backend
         .plan_raw_dpc_task_batch(vec![
             session.plan_request(capture(flat_triangle_packet_words()))
         ])
         .unwrap();
-    assert_eq!(
-        backend.pending_raw_dpc_task_batch.as_ref().unwrap().members[0].execution,
-        PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
-            TaskComputeAdmissionRefusal::Untextured,
-        )),
-    );
     let bound =
         finalize_and_submit_pair(&mut session, planned.into_iter().next().unwrap()).unwrap();
     let submission = bound.submission();
@@ -917,7 +764,6 @@ fn ordered_cpu_task_batch_publishes_each_sparse_triangle_generation_and_bytes() 
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
-    backend.set_task_compute_raster_enabled(true);
     backend.probes.gpu_triangle_draw_enabled = false;
     backend.probes.project_gpu_tmem = false;
 
@@ -982,9 +828,8 @@ fn ordered_cpu_task_batch_publishes_each_sparse_triangle_generation_and_bytes() 
 }
 
 #[test]
-fn task_compute_routes_a_non_deferred_triangle_completion_through_cpu() {
+fn task_batch_triangle_without_writes_keeps_ordinary_completion() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
-    backend.set_task_compute_raster_enabled(true);
     backend.probes.gpu_triangle_draw_enabled = false;
     backend.probes.project_gpu_tmem = false;
 
@@ -1006,95 +851,25 @@ fn task_compute_routes_a_non_deferred_triangle_completion_through_cpu() {
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
-fn task_compute_batches_two_raw_triangle_packets_and_publishes_each_generation() {
-    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
-    match backend.create_inner(&fn64_render::RenderConfig {
-        width: FILL_TARGET_WIDTH,
-        height: FILL_TARGET_HEIGHT,
-        tv_type: fn64_runtime::TvType::default(),
-    }) {
-        Ok(()) => {}
-        Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!("required host GPU evidence unavailable: {no_adapter:?}")
-        }
-        Err(other) => panic!("create() failed for an unexpected reason: {other}"),
-    }
-    publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
-    load_and_publish_full_tmem_fixture(&mut backend, &mut session);
-    let _ = cpu_oracle_sample(backend.physical_tmem(), 16, 16);
-    backend.set_task_compute_raster_enabled(true);
-
-    let requests = vec![
-        session.plan_request(capture(full_coverage_triangle_packet_words())),
-        session.plan_request(capture(full_coverage_triangle_packet_words())),
-    ];
-    let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
-    let mut bounds = Vec::new();
-    let mut submissions = Vec::new();
-    for member in planned {
-        let bound = finalize_and_submit_pair(&mut session, member).unwrap();
-        submissions.push(bound.submission());
-        bounds.push(bound);
-    }
-    let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
-    assert_eq!(prepared.len(), 2);
-    assert_eq!(
-        backend.color_targets().unwrap().residents()[0]
-            .generation()
-            .get(),
-        1,
-        "device checkpoints remain private until ordered publication"
-    );
-
-    for (index, member) in prepared.into_iter().enumerate() {
-        let writes = backend.staged_guest_render_target_writes(submissions[index]);
-        assert_eq!(writes.len(), 3);
-        let committed = session
-            .commit_guest_render_target_writes(member, writes)
-            .unwrap();
-        let mut fabric = admitted_fabric();
-        let token = fabric.pending_dpc_submission().unwrap().token;
-        let ready = fabric.prepare_dpc_commit(token).unwrap();
-        let capsule = session.seal_publication(committed, ready).unwrap();
-        backend.publish_raw_dpc(capsule);
-        assert_eq!(
-            backend.color_targets().unwrap().residents()[0]
-                .generation()
-                .get(),
-            u64::try_from(index + 2).unwrap()
-        );
-    }
-
-    assert_eq!(
-        backend.color_targets().unwrap().residents()[0]
-            .generation()
-            .get(),
-        3,
-        "both private GPU checkpoints must publish in task order"
-    );
-}
-
-#[cfg(feature = "host-gpu-tests")]
-#[test]
-fn task_compute_preserves_published_presentation_geometry() {
+fn task_batch_preserves_published_presentation_geometry() {
     use fn64_render::{
         PresentRequest, PresentedPostViFieldAvailability, ViPresentation, ViScanoutRegisters,
         ViScanoutState,
     };
     use fn64_runtime::{PhysicalRdramRead, RdramAddr, RdramViewMut};
 
-    let render = |compute: bool| {
+    let render = |batch: bool| {
         let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
         configure_fill_target_height(&mut backend);
         backend.enable_presented_post_vi_field_delivery().unwrap();
         let control = backend.presentation_geometry_control();
         control.set_scale(Some(PresentationGeometryScale::X2));
-        backend.set_task_compute_raster_enabled(compute);
-        backend.probes.gpu_triangle_draw_enabled = compute;
+        backend.set_task_cpu_color_batch_enabled(batch);
+        backend.probes.gpu_triangle_draw_enabled = false;
         backend.probes.project_gpu_tmem = false;
         publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
         // The first draw samples its own load. The second inherits that
-        // unpublished TMEM inside the same compute segment.
+        // unpublished TMEM inside the same task.
         let mut load_and_draw = Vec::new();
         load_and_draw.extend(set_texture_image(0, 2, 64, 0x200));
         load_and_draw.extend(set_tile(0, 16, 0));
@@ -1125,14 +900,11 @@ fn task_compute_preserves_published_presentation_geometry() {
         let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
         assert_eq!(
             backend.take_raw_dpc_task_batch_execution_mechanism(),
-            fn64_render::RawDpcTaskBatchExecutionMechanism::try_new(
-                if compute { 0 } else { 2 },
-                if compute { 2 } else { 0 }
-            ),
+            fn64_render::RawDpcTaskBatchExecutionMechanism::try_new(2, 0),
         );
         assert!(
             backend.last_triangle_draw().is_none(),
-            "compute checkpoints must skip diagnostic draw submission"
+            "diagnostic draw is disabled"
         );
         for member in prepared {
             let writes = backend.staged_guest_render_target_writes(member.submission());
@@ -1192,7 +964,6 @@ fn task_compute_preserves_published_presentation_geometry() {
         assert_eq!(
             native.presentation_geometry(),
             Err(fn64_render::PresentationGeometryUnavailable::Pending),
-            "compute={compute}"
         );
         let field = control
             .wait_for_field(
@@ -1207,20 +978,19 @@ fn task_compute_preserves_published_presentation_geometry() {
         );
         (guest, enhanced.rgba8().to_vec())
     };
-    let cpu = render(false);
-    assert_eq!(render(true), cpu);
+    let unbatched = render(false);
+    assert_eq!(render(true), unbatched);
     crate::PresentationGeometryControl::trace_flush();
 }
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
-fn task_compute_preserves_published_presentation_geometry_on_diagnostic_failure() {
+fn task_batch_preserves_published_presentation_geometry_on_diagnostic_failure() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     backend
         .presentation_geometry_control()
         .set_scale(Some(PresentationGeometryScale::X2));
-    backend.set_task_compute_raster_enabled(true);
     publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
     load_and_publish_full_tmem_fixture(&mut backend, &mut session);
 
@@ -1253,7 +1023,7 @@ fn task_compute_preserves_published_presentation_geometry_on_diagnostic_failure(
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
-fn task_compute_keeps_compute_cpu_compute_members_in_generation_order() {
+fn task_batch_keeps_mixed_triangle_programs_in_generation_order() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     match backend.create_inner(&fn64_render::RenderConfig {
         width: FILL_TARGET_WIDTH,
@@ -1268,7 +1038,6 @@ fn task_compute_keeps_compute_cpu_compute_members_in_generation_order() {
     }
     publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
     load_and_publish_full_tmem_fixture(&mut backend, &mut session);
-    backend.set_task_compute_raster_enabled(true);
 
     let requests = vec![
         session.plan_request(capture(full_coverage_triangle_packet_words())),
@@ -1302,7 +1071,7 @@ fn task_compute_keeps_compute_cpu_compute_members_in_generation_order() {
                 .generation()
                 .get(),
             u64::try_from(index + 2).unwrap(),
-            "compute/CPU boundaries must not reorder task color generations"
+            "mixed programs must not reorder task color generations"
         );
     }
 }
@@ -3011,7 +2780,7 @@ fn a_failed_triangle_draw_leaves_no_redeemable_fill_token() {
     let planned = plan_with_no_reads(&mut backend, &session, whole_target_fill_words());
     let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
 
-    let (_prepared, _triangles, pending, _draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+    let (_prepared, _triangles, pending, _draw_tmem) = execute_raw_dpc_inner(
         &mut backend.coordinator,
         bound,
         backend
@@ -3020,9 +2789,6 @@ fn a_failed_triangle_draw_leaves_no_redeemable_fill_token() {
         &mut backend.color_targets,
         backend.configured_target_extent,
         true,
-        false,
-        false,
-        None,
         None,
         None,
         None,
@@ -4392,16 +4158,8 @@ fn a_draw_before_its_packets_first_set_tile_carries_the_previous_packets_tile() 
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,
@@ -4601,7 +4359,7 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
     // sibling documents at
     // `execute_raw_dpc_seeds_the_tile_walk_from_the_pre_delta_snapshot`.
     let mut color_targets = None;
-    let (_, triangles, _, _, _, _) = execute_raw_dpc_inner(
+    let (_, triangles, _, _) = execute_raw_dpc_inner(
         &mut backend.coordinator,
         bound,
         backend
@@ -4610,9 +4368,6 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
         &mut color_targets,
         backend.configured_target_extent,
         true,
-        false,
-        false,
-        None,
         None,
         None,
         None,
@@ -4891,56 +4646,6 @@ fn a_fill_and_a_declaring_raw_triangle_stage_exactly_the_writes_the_journal_decl
          in the journal's order -- no extra write the journal never declared, and no \
          declared write left unstaged"
     );
-}
-
-#[cfg(feature = "host-gpu-tests")]
-#[test]
-fn single_packet_visual_snapshot_tracks_actual_compute_replacement() {
-    // This small fixture needs the packet size cutoff disabled. A child
-    // process isolates the diagnostic setting from other parallel tests.
-    if crate::production::color::compute_raster_min_target_pixels() != 0 {
-        let name = "production::tests::execute::single_packet_visual_snapshot_tracks_actual_compute_replacement";
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env("FN64_COMPUTE_RASTER_MIN_TARGET_PIXELS", "0")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        return;
-    }
-
-    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
-    configure_fill_target_height(&mut backend);
-    publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
-    backend.set_compute_raster_replace_enabled(true);
-    let (_, cpu) = publish_one_fill_with_submission(
-        &mut backend,
-        &mut session,
-        whole_target_cpu_triangle_words(),
-    );
-    assert!(backend.take_compute_raster_replace_receipt().is_none());
-    let cpu_snapshot = backend.take_raw_dpc_visual_target_snapshot(cpu);
-
-    load_and_publish_full_tmem_fixture(&mut backend, &mut session);
-    let (_, gpu) = publish_one_fill_with_submission(
-        &mut backend,
-        &mut session,
-        full_coverage_triangle_packet_words(),
-    );
-    let receipt = backend.take_compute_raster_replace_receipt().unwrap();
-    assert_eq!(receipt.draw_count(), 1);
-    assert_eq!(
-        backend.take_raw_dpc_visual_target_snapshot(gpu),
-        Err(fn64_render::RawDpcVisualTargetSnapshotRefusal::ComputeCoverageUnavailable),
-    );
-    let snapshot = cpu_snapshot.unwrap();
-    assert_eq!(snapshot.submission(), cpu);
-    assert!(snapshot.coverage().iter().all(|c| (1..=8).contains(c)));
 }
 
 /// `FillRectangle` with `x1 >= image.width()` clips horizontally to scissor and

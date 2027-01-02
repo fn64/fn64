@@ -93,141 +93,7 @@ pub(super) enum TexrectTmemSource<'a> {
     Committed(&'a PhysicalTmemState),
 }
 
-pub(super) struct ComputeRasterReplacementPlan {
-    pub(super) dispatches: Vec<ComputeRasterDispatch>,
-    pub(super) declared: Vec<ResourceAccess>,
-    pub(super) claimed: TargetRectangle,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TaskComputeAdmissionRefusal {
-    MixedColorCommands,
-    TargetFormat,
-    Untextured,
-    AffineTexture,
-    Depth,
-    CycleType([u32; 4]),
-    ProgramBits([u32; 4]),
-    PriorCoverageUnavailable([u32; 4]),
-    EmptyAccesses,
-    AccessMode,
-    AccessPurpose,
-    AccessRegion,
-    AccessOutsideTarget,
-    TriangleScissor,
-    CommandOrder,
-    EmptyDispatch,
-    NoDispatches,
-    /// An earlier member of the same compute segment wrote an overlapping
-    /// target, whose bytes exist only after the segment completes.
-    SupersededTargetInSegment,
-}
-
-impl From<ComputeRasterAdmissionRefusal> for TaskComputeAdmissionRefusal {
-    fn from(reason: ComputeRasterAdmissionRefusal) -> Self {
-        match reason {
-            ComputeRasterAdmissionRefusal::TargetFormat => Self::TargetFormat,
-            ComputeRasterAdmissionRefusal::Untextured => Self::Untextured,
-            ComputeRasterAdmissionRefusal::AffineTexture => Self::AffineTexture,
-            ComputeRasterAdmissionRefusal::Depth => Self::Depth,
-            ComputeRasterAdmissionRefusal::CycleType(words) => Self::CycleType(words),
-            ComputeRasterAdmissionRefusal::ProgramBits(words) => Self::ProgramBits(words),
-            ComputeRasterAdmissionRefusal::PriorCoverageUnavailable(words) => {
-                Self::PriorCoverageUnavailable(words)
-            }
-            ComputeRasterAdmissionRefusal::EmptyAccesses => Self::EmptyAccesses,
-            ComputeRasterAdmissionRefusal::AccessMode => Self::AccessMode,
-            ComputeRasterAdmissionRefusal::AccessPurpose => Self::AccessPurpose,
-            ComputeRasterAdmissionRefusal::AccessRegion => Self::AccessRegion,
-            ComputeRasterAdmissionRefusal::AccessOutsideTarget => Self::AccessOutsideTarget,
-            ComputeRasterAdmissionRefusal::TriangleScissor => Self::TriangleScissor,
-            ComputeRasterAdmissionRefusal::CommandOrder => Self::CommandOrder,
-        }
-    }
-}
-
-pub(super) enum ComputeRasterReplacementAdmission {
-    Admitted(ComputeRasterReplacementPlan),
-    Refused(TaskComputeAdmissionRefusal),
-}
-
-pub(super) fn compute_replacement_target_pixels(
-    plan: &ComputeRasterReplacementPlan,
-    key: ColorTargetKey,
-    target_width: u32,
-) -> Result<u32, WgpuRawDpcExecutionError> {
-    plan.dispatches.iter().try_fold(0u32, |count, dispatch| {
-        let accesses: Vec<_> = dispatch
-            .batch
-            .draws()
-            .iter()
-            .flat_map(ComputeRasterDrawAdmission::accesses)
-            .copied()
-            .collect();
-        let first_triangle_index = dispatch
-            .batch
-            .draws()
-            .first()
-            .expect("a sealed compute dispatch has an admitted draw")
-            .triangle_index();
-        let claimed = claimed_rectangle_from_accesses(key, &accesses, first_triangle_index)?;
-        let column_count = if compute_column_bounds_enabled() {
-            let first = claimed.x() & !1;
-            let limit = claimed
-                .x()
-                .checked_add(claimed.width())
-                .expect("claimed rectangle was checked when constructed")
-                .checked_add(1)
-                .map(|limit| limit & !1)
-                .unwrap_or(target_width)
-                .min(target_width);
-            limit - first
-        } else {
-            target_width
-        };
-        let dispatch_pixels = column_count
-            .checked_mul(claimed.height())
-            .expect("bounded replacement dispatch target-pixel count fits u32");
-        Ok(count
-            .checked_add(dispatch_pixels)
-            .expect("bounded replacement chain target-pixel count fits u32"))
-    })
-}
-
-pub(super) fn retain_compute_replacement_draw<S: crate::TmemByteSource + ?Sized>(
-    builder: &mut Option<ComputeRasterProbeBuilder>,
-    dispatches: &mut Vec<ComputeRasterDispatch>,
-    collector: &ExecutionCollector<'_>,
-    candidate: &CandidateColorTarget,
-    index: CommandIndex,
-    tmem: &S,
-) -> Result<Option<TaskComputeAdmissionRefusal>, WgpuRawDpcExecutionError> {
-    if let Some(active) = builder.as_mut() {
-        match active.push(collector, candidate, index, tmem)? {
-            ComputeRasterProbePush::Admitted => return Ok(None),
-            ComputeRasterProbePush::SplitDispatch => {}
-            ComputeRasterProbePush::Refused(reason) => return Ok(Some(reason.into())),
-        }
-    }
-    if let Some(previous) = builder.take() {
-        let Some((dispatch, _)) = previous.finish_dispatch() else {
-            return Ok(Some(TaskComputeAdmissionRefusal::EmptyDispatch));
-        };
-        dispatches.push(dispatch);
-    }
-    let mut next = ComputeRasterProbeBuilder::new(candidate, Vec::new());
-    match next.push(collector, candidate, index, tmem)? {
-        ComputeRasterProbePush::Admitted => {}
-        ComputeRasterProbePush::SplitDispatch => {
-            return Ok(Some(TaskComputeAdmissionRefusal::EmptyDispatch));
-        }
-        ComputeRasterProbePush::Refused(reason) => return Ok(Some(reason.into())),
-    }
-    *builder = Some(next);
-    Ok(None)
-}
-
-pub(super) fn claimed_rectangle_from_accesses(
+fn claimed_rectangle_from_accesses(
     key: ColorTargetKey,
     accesses: &[ResourceAccess],
     triangle_index: usize,
@@ -270,111 +136,6 @@ pub(super) fn claimed_rectangle_from_accesses(
         ));
     }
     claimed.ok_or(WgpuRawDpcExecutionError::RawTriangleDeclaredNoWrite { triangle_index })
-}
-
-pub(super) fn plan_compute_raster_replacement(
-    collector: &ExecutionCollector<'_>,
-    candidate: &CandidateColorTarget,
-    schedule: &[(u32, ColorCommandKind)],
-    tmem: &TexrectTmemSource<'_>,
-) -> Result<ComputeRasterReplacementAdmission, WgpuRawDpcExecutionError> {
-    if candidate.key().has_partial_row() {
-        return Ok(ComputeRasterReplacementAdmission::Refused(
-            TaskComputeAdmissionRefusal::AccessOutsideTarget,
-        ));
-    }
-    if schedule
-        .iter()
-        .any(|(_, kind)| !matches!(kind, ColorCommandKind::RawTriangle(_)))
-    {
-        return Ok(ComputeRasterReplacementAdmission::Refused(
-            TaskComputeAdmissionRefusal::MixedColorCommands,
-        ));
-    }
-    let mut builder = None;
-    let mut dispatches = Vec::new();
-    for (_, kind) in schedule {
-        let ColorCommandKind::RawTriangle(index) = *kind else {
-            unreachable!("the all-raw-triangle preflight rejected every other command kind")
-        };
-        let index = CommandIndex::new(index);
-        let command_index = collector.plan.raw_triangle_commands[index].command_index;
-        let refusal = match tmem {
-            TexrectTmemSource::Pending { pending, prefixes } => {
-                match prefix_before(prefixes, command_index) {
-                    Some(prefix) => retain_compute_replacement_draw(
-                        &mut builder,
-                        &mut dispatches,
-                        collector,
-                        candidate,
-                        index,
-                        &pending.prefix_image(prefix)?,
-                    )?,
-                    None => retain_compute_replacement_draw(
-                        &mut builder,
-                        &mut dispatches,
-                        collector,
-                        candidate,
-                        index,
-                        collector.physical,
-                    )?,
-                }
-            }
-            TexrectTmemSource::Committed(state) => retain_compute_replacement_draw(
-                &mut builder,
-                &mut dispatches,
-                collector,
-                candidate,
-                index,
-                *state,
-            )?,
-        };
-        if let Some(reason) = refusal {
-            return Ok(ComputeRasterReplacementAdmission::Refused(reason));
-        }
-    }
-    if let Some(builder) = builder {
-        let Some((dispatch, _)) = builder.finish_dispatch() else {
-            return Ok(ComputeRasterReplacementAdmission::Refused(
-                TaskComputeAdmissionRefusal::EmptyDispatch,
-            ));
-        };
-        dispatches.push(dispatch);
-    }
-    if dispatches.is_empty() {
-        return Ok(ComputeRasterReplacementAdmission::Refused(
-            TaskComputeAdmissionRefusal::NoDispatches,
-        ));
-    }
-    for draw in dispatches
-        .iter()
-        .flat_map(|dispatch| dispatch.batch.draws())
-    {
-        if let Err(reason) = draw.program().require_color_only_replacement() {
-            return Ok(ComputeRasterReplacementAdmission::Refused(reason.into()));
-        }
-    }
-    let declared: Vec<_> = dispatches
-        .iter()
-        .flat_map(|dispatch| dispatch.batch.draws())
-        .flat_map(ComputeRasterDrawAdmission::accesses)
-        .copied()
-        .collect();
-    let first_triangle_index = dispatches[0]
-        .batch
-        .draws()
-        .first()
-        .expect("a sealed compute dispatch has an admitted draw")
-        .triangle_index();
-    let claimed =
-        claimed_rectangle_from_accesses(candidate.key(), &declared, first_triangle_index)?;
-    Ok(ComputeRasterReplacementAdmission::Admitted(
-        ComputeRasterReplacementPlan {
-            dispatches,
-            declared,
-            claimed,
-        },
-    ))
 }
 
 /// **The N-command accumulation seam.**
@@ -522,17 +283,6 @@ pub(super) fn stage_color_commands(
             }
         }
     }
-    if collector.defer_compute_replacement {
-        if !runs.is_empty() {
-            // Deferred compute replacement commits a single target per member
-            // and drops `prior_targets`; multi-target packets (including
-            // intra-packet aliased A -> B) must run on the ordered CPU path.
-            return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
-                ordinal: collector.ordinal,
-                reason: TaskComputeAdmissionRefusal::SupersededTargetInSegment,
-            });
-        }
-    }
     let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
     let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
@@ -574,102 +324,6 @@ pub(super) fn stage_color_commands(
 
     StripEvent::FinalDraws.record(schedule.len() as u64);
     let key = color_target_key_for_image(collector, packet, final_image)?;
-    if collector.defer_compute_replacement {
-        let registry = collector
-            .color_targets
-            .as_ref()
-            .expect("color_target_key populates the registry");
-        let batch = collector
-            .color_execution_batch
-            .as_deref()
-            .expect("deferred compute execution requires a task color planner");
-        let (preview, task_input) = batch.preview_candidate(registry, key)?;
-        if let TaskColorInput::SupersededInTask { .. } = task_input {
-            // The superseding member's bytes exist only once this compute
-            // segment completes; the ordered CPU retry sees them.
-            return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
-                ordinal: collector.ordinal,
-                reason: TaskComputeAdmissionRefusal::SupersededTargetInSegment,
-            });
-        }
-        let plan = match plan_compute_raster_replacement(collector, &preview, &schedule, &tmem)? {
-            ComputeRasterReplacementAdmission::Admitted(plan) => plan,
-            ComputeRasterReplacementAdmission::Refused(reason) => {
-                return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
-                    ordinal: collector.ordinal,
-                    reason,
-                });
-            }
-        };
-        let program_attribution = compute_program_attribution_from_ids(
-            plan.dispatches
-                .iter()
-                .flat_map(|dispatch| dispatch.batch.draws())
-                .map(|draw| draw.program().shader_id()),
-        );
-
-        // Exact admission completed without mutating the generation planner.
-        // Reserve only now. No other operation can interleave between preview
-        // and reservation because both values are held inside this exclusive
-        // execution borrow.
-        materialize_gpu_overlapping_into_registry(collector, key.range())?;
-        let registry = collector
-            .color_targets
-            .as_ref()
-            .expect("color_target_key populates the registry");
-        let (candidate, reserved_input) = collector
-            .color_execution_batch
-            .as_deref_mut()
-            .expect("the previewed task color planner remains present")
-            .begin_candidate(registry, key)?;
-        assert_eq!(candidate, preview);
-        assert_eq!(reserved_input, task_input);
-
-        let initial_bytes = match task_input {
-            TaskColorInput::DurableRegistry => {
-                if let Some(resident) = registry.residents().iter().find(|resident| {
-                    resident.key() == key && Some(resident.generation()) == candidate.predecessor()
-                }) {
-                    resident
-                        .try_device_bytes()
-                        .map(|bytes| bytes.device_bytes().to_vec())
-                } else if candidate.predecessor().is_none() {
-                    Some(
-                        resolve_transaction_seed_bytes(
-                            &collector.plan,
-                            &collector.reads,
-                            collector.earlier_task_writes,
-                            Some(registry),
-                            PriorTargetRuns {
-                                targets: &prior_targets,
-                                write_counts: &prior_target_write_counts,
-                                writes: &prior_guest_writes,
-                            },
-                            key,
-                            &schedule,
-                        )?
-                        .ok_or(crate::targets::TexrectExecutionError::MissingSeedBytes { key })?,
-                    )
-                } else {
-                    return Err(
-                        crate::targets::TexrectExecutionError::MissingResidentBytes { key }.into(),
-                    );
-                }
-            }
-            TaskColorInput::PriorTaskCheckpoint => None,
-            TaskColorInput::SupersededInTask { .. } => {
-                unreachable!("a superseded compute candidate was refused before reservation")
-            }
-        };
-        collector.deferred_compute = Some(DeferredComputeColor {
-            candidate,
-            plan,
-            program_attribution,
-            initial_bytes,
-        });
-        return Ok(None);
-    }
-
     let wants_depth = collector.plan.triangles.iter().any(|planned| {
         matches!(
             planned.draw.other_mode.cycle_type(),
@@ -689,11 +343,10 @@ pub(super) fn stage_color_commands(
         && schedule
             .iter()
             .all(|(_, command)| matches!(command, ColorCommandKind::RawTriangle(_)))
-        && !collector.compute_replacement_enabled
         && prior_targets.is_empty();
 
     let mut ordered_seed: Option<(Vec<u8>, ColorCoverageState)> = None;
-    let (candidate, task_input) = task_cpu_phase_census::timed(
+    let candidate = task_cpu_phase_census::timed(
         collector.task_cpu_phase_census.as_deref_mut(),
         cpu_phase_attributed,
         task_cpu_phase_census::Phase::CandidateSeedCopy,
@@ -719,16 +372,18 @@ pub(super) fn stage_color_commands(
                         .map(|bytes| (bytes, ColorCoverageState::unknown(key.extent()))),
                         OrderedMemberInput::DurableResident => None,
                     };
-                    (candidate, None)
+                    candidate
                 }
-                Some(batch) => {
-                    if batch.tail.is_some() {
-                        batch.flush(
-                            collector
-                                .color_targets
-                                .as_mut()
-                                .expect("an ordered CPU accumulator implies a registry"),
-                        )?;
+                batch => {
+                    if let Some(batch) = batch {
+                        if batch.tail.is_some() {
+                            batch.flush(
+                                collector
+                                    .color_targets
+                                    .as_mut()
+                                    .expect("an ordered CPU accumulator implies a registry"),
+                            )?;
+                        }
                     }
                     let registry = collector
                         .color_targets
@@ -736,61 +391,14 @@ pub(super) fn stage_color_commands(
                         .expect("color_target_key populates the registry");
                     if let Some(prior_batch) = packet_prior_batch.as_mut() {
                         let (candidate, _) = prior_batch.begin_candidate(registry, key)?;
-                        (candidate, None)
+                        candidate
                     } else {
-                        (registry.begin_candidate(key)?, None)
+                        registry.begin_candidate(key)?
                     }
                 }
-                None => match collector.color_execution_batch.as_deref_mut() {
-                    Some(batch) => {
-                        let registry = collector
-                            .color_targets
-                            .as_ref()
-                            .expect("color_target_key populates the registry");
-                        let (candidate, input) = batch.begin_candidate(registry, key)?;
-                        (candidate, Some(input))
-                    }
-                    None => {
-                        let registry = collector
-                            .color_targets
-                            .as_ref()
-                            .expect("color_target_key populates the registry");
-                        if let Some(prior_batch) = packet_prior_batch.as_mut() {
-                            let (candidate, _) = prior_batch.begin_candidate(registry, key)?;
-                            (candidate, None)
-                        } else {
-                            (registry.begin_candidate(key)?, None)
-                        }
-                    }
-                },
             })
         },
     )?;
-
-    let replacement = if collector.compute_replacement_enabled {
-        let admission_started = Instant::now();
-        let replacement =
-            match plan_compute_raster_replacement(collector, &candidate, &schedule, &tmem)? {
-                ComputeRasterReplacementAdmission::Admitted(plan) => Some(plan),
-                ComputeRasterReplacementAdmission::Refused(_) => None,
-            }
-            .map(|plan| -> Result<_, WgpuRawDpcExecutionError> {
-                let target_pixels = compute_replacement_target_pixels(
-                    &plan,
-                    key,
-                    candidate.key().extent().width(),
-                )?;
-                Ok((plan, target_pixels))
-            })
-            .transpose()?;
-        replacement
-            .filter(|(_, pixels)| {
-                compute_raster_replacement_admitted(*pixels, compute_raster_min_target_pixels())
-            })
-            .map(|(plan, pixels)| (plan, pixels, admission_started.elapsed()))
-    } else {
-        None
-    };
 
     // The accumulator. Seeded from the exact generation this candidate
     // chains from (a prior run of this packet or the resident), or, for a
@@ -811,8 +419,6 @@ pub(super) fn stage_color_commands(
     // unless GPU execution declines and falls back to CPU.
     let try_gpu_rdp_raster = key.format() != crate::ColorTargetFormat::Index8
         && collector.rdp_raster_session.is_some()
-        && replacement.is_none()
-        && !collector.collect_compute_probe
         && collector.ordered_cpu_color_batch.is_none()
         // An earlier Z writer publishes after this draw executes. Merge a
         // color clear through the shadow so that publication cannot evict it.
@@ -874,8 +480,6 @@ pub(super) fn stage_color_commands(
         }
     }
 
-    // Any path below needs host-materialized seed bytes from `ColorTargetRegistry`
-    // (either for initial GPU upload, CPU fallback, or compute probe/replacement).
     // Lazily materialize any overlapping dirty GPU surfaces into the registry first.
     materialize_gpu_overlapping_into_registry(collector, key.range())?;
 
@@ -886,8 +490,6 @@ pub(super) fn stage_color_commands(
     // cloning the entire framebuffer and coverage plane on every submission.
     if ordered_seed.is_none()
         && prior_targets.is_empty()
-        && replacement.is_none()
-        && !collector.collect_compute_probe
         && collector.ordered_cpu_color_batch.is_none()
         && collector.earlier_task_writes.is_none()
         && collector.task_gpu_coherence.is_none()
@@ -947,184 +549,44 @@ pub(super) fn stage_color_commands(
                 .color_targets
                 .as_ref()
                 .expect("color_target_key populates the registry");
-            let chained = || {
-                chained_target_seed(
-                    registry,
-                    prior_runs.targets,
-                    &candidate,
-                    task_input == Some(TaskColorInput::PriorTaskCheckpoint),
-                )
+            let chained = || chained_target_seed(registry, prior_runs.targets, &candidate);
+            let seed = ordered_seed.or_else(chained);
+            let seed = match seed {
+                Some(found) => Some(found),
+                None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
+                    &collector.plan,
+                    &collector.reads,
+                    collector.earlier_task_writes,
+                    Some(registry),
+                    prior_runs,
+                    key,
+                    &schedule,
+                )?
+                .map(|bytes| (bytes, ColorCoverageState::unknown(candidate.key().extent()))),
+                None => None,
             };
-            if replacement.is_none() {
-                let seed = ordered_seed.or_else(chained);
-                let seed = match seed {
-                    Some(found) => Some(found),
-                    None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
-                        &collector.plan,
-                        &collector.reads,
-                        collector.earlier_task_writes,
-                        Some(registry),
-                        prior_runs,
+            match seed {
+                Some((bytes, mut coverage)) => {
+                    coverage.reconcile_unknown_from_hidden(
+                        || {
+                            resolve_transaction_hidden_coverage(
+                                registry,
+                                collector.earlier_task_writes,
+                                prior_runs,
+                            )
+                        },
                         key,
-                        &schedule,
-                    )?
-                    .map(|bytes| (bytes, ColorCoverageState::unknown(candidate.key().extent()))),
-                    None => None,
-                };
-                match seed {
-                    Some((bytes, mut coverage)) => {
-                        coverage.reconcile_unknown_from_hidden(
-                            || {
-                                resolve_transaction_hidden_coverage(
-                                    registry,
-                                    collector.earlier_task_writes,
-                                    prior_runs,
-                                )
-                            },
-                            key,
-                            &bytes,
-                        );
-                        Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
-                    }
-                    None => Ok((
-                        None,
-                        Some(ColorCoverageState::unknown(candidate.key().extent())),
-                    )),
+                        &bytes,
+                    );
+                    Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
                 }
-            } else {
-                let bytes = ordered_seed.or_else(chained).map(|(bytes, _)| bytes);
-                let bytes = match bytes {
-                    Some(found) => Some(found),
-                    None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
-                        &collector.plan,
-                        &collector.reads,
-                        collector.earlier_task_writes,
-                        Some(registry),
-                        prior_runs,
-                        key,
-                        &schedule,
-                    )?,
-                    None => None,
-                };
-                Ok((bytes, None))
+                None => Ok((
+                    None,
+                    Some(ColorCoverageState::unknown(candidate.key().extent())),
+                )),
             }
         },
     )?;
-
-    if let Some((plan, target_pixels, admission_elapsed)) = replacement {
-        let initial = accumulated
-            .take()
-            .ok_or_else(|| missing_target_bytes_error(&candidate))?;
-        let pipeline = collector
-            .compute_replacement_pipeline
-            .as_deref_mut()
-            .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
-        let dispatches: Vec<_> = plan
-            .dispatches
-            .iter()
-            .map(|dispatch| {
-                let accesses: Vec<_> = dispatch
-                    .batch
-                    .draws()
-                    .iter()
-                    .flat_map(ComputeRasterDrawAdmission::accesses)
-                    .copied()
-                    .collect();
-                let first_triangle_index = dispatch
-                    .batch
-                    .draws()
-                    .first()
-                    .expect("a sealed compute dispatch has an admitted draw")
-                    .triangle_index();
-                let claimed =
-                    claimed_rectangle_from_accesses(key, &accesses, first_triangle_index)?;
-                let target_width = candidate.key().extent().width();
-                let (first_column, column_count) = if compute_column_bounds_enabled() {
-                    let first = claimed.x() & !1;
-                    let limit = claimed
-                        .x()
-                        .checked_add(claimed.width())
-                        .expect("claimed rectangle was checked when constructed")
-                        .checked_add(1)
-                        .map(|limit| limit & !1)
-                        .unwrap_or(target_width)
-                        .min(target_width);
-                    (first, limit - first)
-                } else {
-                    (0, target_width)
-                };
-                Ok(ComputeHotColorDispatch {
-                    triangles: &dispatch.triangles,
-                    tmem: &dispatch.tmem,
-                    tile: dispatch.tile,
-                    first_row: claimed.y(),
-                    row_count: claimed.height(),
-                    first_column,
-                    column_count,
-                })
-            })
-            .collect::<Result<_, WgpuRawDpcExecutionError>>()?;
-        let extent = plan.dispatches[0].extent;
-        let started = Instant::now();
-        let output = pipeline
-            .compute_triangle_hot_color_chain(extent, &initial, &dispatches)
-            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-        let elapsed = started.elapsed();
-        let draw_count = plan.dispatches.iter().try_fold(0u32, |count, dispatch| {
-            count.checked_add(u32::try_from(dispatch.batch.draws().len()).ok()?)
-        });
-        let draw_count = draw_count.expect("bounded raw-DPC replacement draw count fits u32");
-        let batch_count = u32::try_from(plan.dispatches.len())
-            .expect("bounded raw-DPC replacement batch count fits u32");
-        let effects_started = Instant::now();
-        let device_bytes = crate::DeviceColorBytes::new_for_fill(
-            key,
-            candidate.generation(),
-            key.format(),
-            output,
-        )?;
-        let completed = CompletedColorTargetWrite::new_for_fill(
-            key,
-            candidate.generation(),
-            key.range(),
-            plan.claimed,
-            device_bytes,
-            None,
-        );
-        let final_writes = fill_completed_writes(
-            key,
-            completed.device_bytes(),
-            &plan.declared,
-        )?;
-        depth_workspace.sync_color_write(
-            key,
-            completed.device_bytes().device_bytes(),
-            &final_writes,
-        );
-        let mut guest_writes = prior_guest_writes;
-        guest_writes.extend(final_writes);
-        let initialized = candidate.admit_completed_initialization(completed)?;
-        let effects_elapsed = effects_started.elapsed();
-        collector.compute_replacement_receipt = Some(ComputeRasterProbeReceipt {
-            submission_count: 1,
-            batch_count,
-            draw_count,
-            target_pixels,
-            admission_elapsed,
-            elapsed,
-            effects_elapsed,
-        });
-        return Ok(Some(StagedFill {
-            prior_targets,
-            prior_target_write_counts,
-            staged_depths: depth_workspace.into_staged(),
-            color: PendingColorPublication::Full(initialized),
-            guest_writes,
-            prepared_sparse_checkpoint: None,
-            cpu_phase_attributed: false,
-            execution_backend: ColorExecutionBackend::Cpu,
-        }));
-    }
 
     // Default live GPU-resident RDP compute tile rasterizer routing (initial
     // surface upload or re-seed path when `gpu_color_coherent` was false above).
@@ -1169,8 +631,7 @@ pub(super) fn stage_color_commands(
 
     let move_accumulator = move_color_accumulator_enabled();
     let own_command_input = own_color_command_input_enabled();
-    let strips = strip_schedule_enabled(collector, own_command_input, move_accumulator);
-    let mut compute_probe_builder = None;
+    let strips = strip_schedule_enabled(own_command_input, move_accumulator);
     let schedule_started = task_cpu_phase_census::started(
         collector.task_cpu_phase_census.as_deref(),
         cpu_phase_attributed,
@@ -1209,17 +670,6 @@ pub(super) fn stage_color_commands(
         }
         let (_, kind) = schedule[schedule_index];
         let kind = &kind;
-        if compute_probe_builder.is_some() && !matches!(*kind, ColorCommandKind::RawTriangle(_)) {
-            let expected = accumulated
-                .as_deref()
-                .expect("an active compute batch has resident CPU output");
-            flush_compute_probe(
-                &mut compute_probe_builder,
-                collector.ordinal,
-                expected,
-                &mut collector.compute_probes,
-            );
-        }
         let color_phase = match *kind {
             ColorCommandKind::Fill(_) => raw_dpc_execute_census::Phase::ColorFill,
             ColorCommandKind::Texrect(_) => raw_dpc_execute_census::Phase::ColorTexrect,
@@ -1380,23 +830,6 @@ pub(super) fn stage_color_commands(
                                 match prefix_before(prefixes, command_index) {
                                     Some(prefix) => {
                                         let image = pending.prefix_image(prefix)?;
-                                        if collector.collect_compute_probe {
-                                            if let Some(previous) = retain_compute_probe_draw(
-                                                &mut compute_probe_builder,
-                                                collector,
-                                                &candidate,
-                                                index,
-                                                &image,
-                                                resident.as_ref(),
-                                            )? {
-                                                push_finished_compute_probe(
-                                                    previous,
-                                                    collector.ordinal,
-                                                    resident.as_ref(),
-                                                    &mut collector.compute_probes,
-                                                );
-                                            }
-                                        }
                                         execute_scheduled_raw_triangle(
                                             collector,
                                             &candidate,
@@ -1414,66 +847,28 @@ pub(super) fn stage_color_commands(
                                     // read through the same one sampler. The absence
                                     // of a preceding load IS the stream fact that
                                     // makes committed correct; it is not a fallback.
-                                    None => {
-                                        if collector.collect_compute_probe {
-                                            if let Some(previous) = retain_compute_probe_draw(
-                                                &mut compute_probe_builder,
-                                                collector,
-                                                &candidate,
-                                                index,
-                                                collector.physical,
-                                                resident.as_ref(),
-                                            )? {
-                                                push_finished_compute_probe(
-                                                    previous,
-                                                    collector.ordinal,
-                                                    resident.as_ref(),
-                                                    &mut collector.compute_probes,
-                                                );
-                                            }
-                                        }
-                                        execute_scheduled_raw_triangle(
-                                            collector,
-                                            &candidate,
-                                            index,
-                                            resident,
-                                            collector.physical,
-                                            false,
-                                            depth_cells,
-                                            command_coverage,
-                                        )?
-                                    }
-                                }
-                            }
-                            TexrectTmemSource::Committed(state) => {
-                                if collector.collect_compute_probe {
-                                    if let Some(previous) = retain_compute_probe_draw(
-                                        &mut compute_probe_builder,
+                                    None => execute_scheduled_raw_triangle(
                                         collector,
                                         &candidate,
                                         index,
-                                        state,
-                                        resident.as_ref(),
-                                    )? {
-                                        push_finished_compute_probe(
-                                            previous,
-                                            collector.ordinal,
-                                            resident.as_ref(),
-                                            &mut collector.compute_probes,
-                                        );
-                                    }
+                                        resident,
+                                        collector.physical,
+                                        false,
+                                        depth_cells,
+                                        command_coverage,
+                                    )?,
                                 }
-                                execute_scheduled_raw_triangle(
-                                    collector,
-                                    &candidate,
-                                    index,
-                                    resident,
-                                    state,
-                                    false,
-                                    depth_cells,
-                                    command_coverage,
-                                )?
                             }
+                            TexrectTmemSource::Committed(state) => execute_scheduled_raw_triangle(
+                                collector,
+                                &candidate,
+                                index,
+                                resident,
+                                state,
+                                false,
+                                depth_cells,
+                                command_coverage,
+                            )?,
                         };
                         crate::PrimitiveClip::Visible(drawn)
                     }
@@ -1481,27 +876,9 @@ pub(super) fn stage_color_commands(
             },
         )?;
         let crate::PrimitiveClip::Visible((completed, accesses)) = outcome else {
-            if schedule_index + 1 == schedule.len() {
-                if let Some(expected) = accumulated.as_deref() {
-                    flush_compute_probe(
-                        &mut compute_probe_builder,
-                        collector.ordinal,
-                        expected,
-                        &mut collector.compute_probes,
-                    );
-                }
-            }
             schedule_index += 1;
             continue;
         };
-        if schedule_index + 1 == schedule.len() {
-            flush_compute_probe(
-                &mut compute_probe_builder,
-                collector.ordinal,
-                completed.device_bytes().device_bytes(),
-                &mut collector.compute_probes,
-            );
-        }
         claimed = Some(union_target_rectangle(completed.rectangle(), claimed));
         declared.extend(accesses);
         if move_accumulator {
@@ -1813,12 +1190,9 @@ fn try_execute_sparse_resident_texrect_strip(
     })
 }
 
-fn strip_schedule_enabled(
-    collector: &ExecutionCollector<'_>,
-    own_command_input: bool,
-    move_accumulator: bool,
-) -> bool {
-    let reason = if !crate::targets::parallel_raster_enabled() || strip_parallel_disabled_for_test() {
+fn strip_schedule_enabled(own_command_input: bool, move_accumulator: bool) -> bool {
+    let reason = if !crate::targets::parallel_raster_enabled() || strip_parallel_disabled_for_test()
+    {
         StripEvent::Disabled
     } else if crate::targets::force_exact_stepping() {
         StripEvent::ExactStepping
@@ -1828,8 +1202,6 @@ fn strip_schedule_enabled(
         StripEvent::DrawCensus
     } else if crate::targets::texrect_timing_census_enabled() {
         StripEvent::TexrectCensus
-    } else if collector.collect_compute_probe {
-        StripEvent::ComputeProbe
     } else if !own_command_input {
         StripEvent::BorrowedInput
     } else if !move_accumulator {
@@ -2226,8 +1598,6 @@ pub(super) fn ordered_depth_free_acff_triangle_member(collector: &ExecutionColle
         collector.plan.fills.len(),
         collector.plan.texrect_commands.len(),
         collector.plan.raw_triangle_commands.len(),
-        collector.defer_compute_replacement,
-        collector.compute_replacement_enabled,
     ) && collector
         .plan
         .raw_triangle_commands
@@ -2255,16 +1625,12 @@ pub(super) const fn task_cpu_phase_shape(
     fill_count: usize,
     texrect_count: usize,
     raw_triangle_count: usize,
-    deferred_compute: bool,
-    compute_replacement: bool,
 ) -> bool {
     ordered_batch
         && rgba16_target
         && fill_count == 0
         && texrect_count == 0
         && raw_triangle_count > 0
-        && !deferred_compute
-        && !compute_replacement
 }
 
 pub(super) const fn task_cpu_phase_hot_program(
@@ -2327,38 +1693,6 @@ pub(super) fn shared_copyback_payloads_enabled() -> bool {
             None => true,
         },
     )
-}
-
-pub(super) fn compute_column_bounds_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(
-        || match crate::diag_env::diag_env("FN64_COMPUTE_RASTER_COLUMN_BOUNDS") {
-            Some(value) if value == "0" => false,
-            Some(value) if value == "1" => true,
-            Some(value) => {
-                panic!("FN64_COMPUTE_RASTER_COLUMN_BOUNDS must be exactly 0 or 1, got {value:?}")
-            }
-            None => true,
-        },
-    )
-}
-
-pub(super) fn compute_raster_min_target_pixels() -> u32 {
-    static MINIMUM: OnceLock<u32> = OnceLock::new();
-    *MINIMUM.get_or_init(
-        || match crate::diag_env::diag_env("FN64_COMPUTE_RASTER_MIN_TARGET_PIXELS") {
-            Some(value) => value.parse::<u32>().unwrap_or_else(|error| {
-                panic!(
-                    "FN64_COMPUTE_RASTER_MIN_TARGET_PIXELS must be a decimal u32, got {value:?}: {error}"
-                )
-            }),
-            None => 16_384,
-        },
-    )
-}
-
-pub(super) const fn compute_raster_replacement_admitted(target_pixels: u32, minimum: u32) -> bool {
-    target_pixels >= minimum
 }
 
 pub(super) fn own_color_command_input_enabled() -> bool {
@@ -2582,7 +1916,6 @@ fn chained_target_seed(
     registry: &ColorTargetRegistry,
     prior_targets: &[InitializedCandidateColorTarget],
     candidate: &CandidateColorTarget,
-    prior_task_checkpoint: bool,
 ) -> Option<(Vec<u8>, ColorCoverageState)> {
     let predecessor = candidate.predecessor()?;
     let key = candidate.key();
@@ -2593,9 +1926,6 @@ fn chained_target_seed(
                 prior.coverage().clone(),
             )
         });
-    }
-    if prior_task_checkpoint {
-        return None;
     }
     registry
         .residents()
@@ -3155,7 +2485,7 @@ fn stage_prior_target_run(
         .color_targets
         .as_ref()
         .expect("color_target_key_for_image populates the registry");
-    let seed = match chained_target_seed(registry, prior_targets, &candidate, false) {
+    let seed = match chained_target_seed(registry, prior_targets, &candidate) {
         Some(found) => Some(found),
         None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
             &collector.plan,
@@ -3199,7 +2529,6 @@ fn stage_prior_target_run(
     let mut last_completed: Option<CompletedColorTargetWrite> = None;
 
     let strips = strip_schedule_enabled(
-        collector,
         own_color_command_input_enabled(),
         move_color_accumulator_enabled(),
     );

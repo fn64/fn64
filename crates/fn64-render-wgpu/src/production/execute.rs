@@ -49,32 +49,11 @@ pub(super) struct ExecutionCollector<'coord> {
     /// The measurement control can request them without submitting a draw;
     /// the guest-visible CPU raster path never consumes them.
     pub(super) project_gpu_tmem: bool,
-    /// Whether to collect one strict hottest-state CPU/compute differential
-    /// from this packet's already-resolved production schedule.
-    pub(super) collect_compute_probe: bool,
-    /// Filled only when the complete color-command schedule is one closed
-    /// probe batch. Any boundary or unadmitted state leaves it absent.
-    pub(super) compute_probes: Vec<ComputeRasterProbe>,
-    pub(super) compute_replacement_enabled: bool,
-    /// Mutable device executor borrowed from the backend only when the
-    /// replacement A/B is enabled. The color stage consumes it before
-    /// effect validation so GPU bytes, not a post-completion probe, become
-    /// the transaction's typed completion.
-    pub(super) compute_replacement_pipeline: Option<&'coord mut TrianglePipelineRenderer>,
-    pub(super) compute_replacement_receipt: Option<ComputeRasterProbeReceipt>,
-    /// Present only while the task executor is assembling an ordered device
-    /// transaction. It reserves generation successors without publishing
-    /// placeholder color bytes.
-    pub(super) color_execution_batch: Option<&'coord mut ColorTargetExecutionBatch>,
     pub(super) ordered_cpu_color_batch: Option<&'coord mut OrderedCpuColorBatch>,
     pub(super) task_cpu_phase_census: Option<&'coord mut task_cpu_phase_census::Task>,
-    /// Selects planning-only compute admission. The resulting owned plan is
-    /// retained below and completed after the task's single GPU submission.
-    pub(super) defer_compute_replacement: bool,
-    pub(super) deferred_compute: Option<DeferredComputeColor>,
     /// Production GPU-resident RDP compute tile rasterizer session borrowed
     /// from [`WgpuBackend`] for live `execute_raw_dpc` draw routing. `None` on
-    /// adapterless hosts or when explicit A/B compute replacement/probing is active.
+    /// adapterless hosts and during ordered CPU batching.
     pub(super) rdp_raster_session:
         Option<&'coord mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
     /// Strongly-typed readback policy (`MaterializeHostDigest` vs `DeferredGpuResident`).
@@ -239,19 +218,6 @@ pub(super) enum StagedOutcome {
     /// so the TMEM postimage this packet loaded would be silently discarded
     /// while its writes were still reported as completed.
     MixedFillAndTmemLoads(BackendEffectReport, PhysicalTmemState, StagedFill),
-    DeferredGuestWritesOnly(DeferredBackendEffectReport, DeferredComputeColor),
-    DeferredMixedColorAndTmem {
-        effects: DeferredBackendEffectReport,
-        tmem: DeferredPhysicalTmemSuccessor,
-        color: DeferredComputeColor,
-    },
-}
-
-pub(super) struct DeferredComputeColor {
-    pub(super) candidate: CandidateColorTarget,
-    pub(super) plan: ComputeRasterReplacementPlan,
-    pub(super) program_attribution: ComputeProgramAttribution,
-    pub(super) initial_bytes: Option<Vec<u8>>,
 }
 
 /// Which execution backend produced a [`StagedFill`]'s color+coverage bytes.
@@ -367,51 +333,6 @@ pub enum WgpuRawDpcExecutionError {
     /// poisoned, submission/readback failure) -- never silently skipped.
     TriangleDraw(TrianglePipelineError),
     GpuRdpRaster(String),
-    /// The explicitly-enabled game-derived probe produced a different byte
-    /// from the existing CPU executor's complete target.
-    ComputeRasterProbeMismatch {
-        ordinal: u64,
-        first_program: [u32; 4],
-        last_program: [u32; 4],
-        first_command_index: u32,
-        last_command_index: u32,
-        first_triangle_index: usize,
-        last_triangle_index: usize,
-        x: u32,
-        y: u32,
-        expected: u16,
-        actual: u16,
-    },
-    /// The explicitly-enabled game-derived probe returned a target of the
-    /// wrong length, so no byte-for-byte comparison is possible.
-    ComputeRasterProbeLength {
-        expected: usize,
-        actual: usize,
-    },
-    /// The compute chain returned a different number of packet images than
-    /// the ordered checkpoint request. Pairing with `Iterator::zip` would
-    /// silently discard the unmatched authority on either side.
-    ComputeRasterCheckpointCount {
-        expected: usize,
-        actual: usize,
-    },
-    /// An ordered chain crossed a target generation or extent boundary.
-    /// Such a boundary requires publication/seed recovery, not an on-device
-    /// target copy, so the diagnostic refuses instead of composing targets.
-    ComputeRasterProbeChainIncompatible {
-        ordinal: u64,
-        batch: usize,
-    },
-    /// A task checkpoint probe encountered a packet with no complete typed
-    /// compute representation. Silently skipping it could hide target work.
-    ComputeRasterCheckpointPacketIneligible {
-        packet: usize,
-    },
-    /// Consecutive retained probes did not form one exact target history.
-    ComputeRasterCheckpointDiscontinuity {
-        previous_ordinal: u64,
-        ordinal: u64,
-    },
     AcffRowBinEmptySegment,
     AcffRowBinEmptyMember {
         member: usize,
@@ -448,14 +369,6 @@ pub enum WgpuRawDpcExecutionError {
     AcffRowBinCheckpointAccessMismatch {
         member: usize,
         ordinal: u64,
-    },
-    /// Exact execution-time admission proved that a coarse planning
-    /// candidate has no complete typed compute representation. This is a
-    /// normal, explicitly typed CPU disposition; only the task-segment
-    /// dispatcher consumes it. Every other caller treats it as an error.
-    TaskBatchComputeNotAdmitted {
-        ordinal: u64,
-        reason: TaskComputeAdmissionRefusal,
     },
     /// A triangle-bearing plan reached execution with no successful prior
     /// `RenderBackend::create` call -- `triangle_pipeline`/
@@ -693,51 +606,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             Self::GpuRdpRaster(error) => {
                 write!(formatter, "GPU RDP tile rasterizer failed: {error}")
             }
-            Self::ComputeRasterProbeMismatch {
-                ordinal,
-                first_program,
-                last_program,
-                first_command_index,
-                last_command_index,
-                first_triangle_index,
-                last_triangle_index,
-                x,
-                y,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "compute-raster probe disagreed with the CPU target in packet ordinal {ordinal}, \
-                 program range {first_program:08x?}..={last_program:08x?}, command range \
-                 #{first_command_index}..=#{last_command_index}, triangle range \
-                 #{first_triangle_index}..=#{last_triangle_index}, pixel ({x}, {y}): expected RGBA16 \
-                 {expected:#06x}, got {actual:#06x}"
-            ),
-            Self::ComputeRasterProbeLength { expected, actual } => write!(
-                formatter,
-                "compute-raster probe returned {actual} target bytes; CPU produced {expected}"
-            ),
-            Self::ComputeRasterCheckpointCount { expected, actual } => write!(
-                formatter,
-                "compute-raster chain returned {actual} checkpoint images; requested {expected}"
-            ),
-            Self::ComputeRasterProbeChainIncompatible { ordinal, batch } => write!(
-                formatter,
-                "compute-raster probe batch {batch} in packet ordinal {ordinal} crosses an \
-                 on-device target generation or extent boundary"
-            ),
-            Self::ComputeRasterCheckpointPacketIneligible { packet } => write!(
-                formatter,
-                "compute-raster checkpoint packet {packet} has no complete typed compute batch"
-            ),
-            Self::ComputeRasterCheckpointDiscontinuity {
-                previous_ordinal,
-                ordinal,
-            } => write!(
-                formatter,
-                "compute-raster checkpoint target history is discontinuous between packet \
-                ordinals {previous_ordinal} and {ordinal}"
-            ),
             Self::AcffRowBinEmptySegment => {
                 formatter.write_str("ACFF row-bin execution requires a non-empty task segment")
             }
@@ -786,10 +654,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             Self::AcffRowBinCheckpointAccessMismatch { member, ordinal } => write!(
                 formatter,
                 "ACFF row-bin task member {member} (ordinal {ordinal}) command writes do not equal its checkpoint journal writes in exact order"
-            ),
-            Self::TaskBatchComputeNotAdmitted { ordinal, reason } => write!(
-                formatter,
-                "raw-DPC task member ordinal {ordinal} was explicitly not admitted by the typed compute executor: {reason:?}"
             ),
             Self::TriangleDrawBeforeCreate => formatter.write_str(
                 "a triangle-bearing plan reached execution with no successful prior \
@@ -1320,121 +1184,29 @@ pub(super) struct StagedRawDpcMember {
     pub(super) outcome: StagedOutcome,
     pub(super) triangles: Vec<RetrievedTriangleDraw>,
     pub(super) draw_tmem: Option<Vec<TmemGpuProjection>>,
-    pub(super) compute_probes: Vec<ComputeRasterProbe>,
-    pub(super) compute_replacement_receipt: Option<ComputeRasterProbeReceipt>,
     pub(super) execution_view_gross_ns: Option<u64>,
-}
-
-pub(super) fn compute_segment_program_attribution(
-    members: &[StagedRawDpcMember],
-) -> ComputeProgramAttribution {
-    compute_program_attribution_from_members(members.iter().map(|member| {
-        let color = match &member.outcome {
-            StagedOutcome::DeferredGuestWritesOnly(_, color)
-            | StagedOutcome::DeferredMixedColorAndTmem { color, .. } => color,
-            _ => unreachable!("a compute-eligible segment contains only deferred outcomes"),
-        };
-        color.program_attribution
-    }))
-}
-
-pub(super) fn compute_program_attribution_from_members(
-    programs: impl IntoIterator<Item = ComputeProgramAttribution>,
-) -> ComputeProgramAttribution {
-    let mut program = None;
-    for attribution in programs {
-        let id = match attribution {
-            ComputeProgramAttribution::Program(id) => id,
-            ComputeProgramAttribution::MixedPrograms => {
-                return ComputeProgramAttribution::MixedPrograms;
-            }
-        };
-        match program {
-            None => program = Some(id),
-            Some(first) if first == id => {}
-            Some(_) => return ComputeProgramAttribution::MixedPrograms,
-        }
-    }
-    ComputeProgramAttribution::Program(
-        program.expect("an admitted compute segment contains at least one member"),
-    )
-}
-
-pub(super) fn compute_program_attribution_from_ids(
-    ids: impl IntoIterator<Item = u32>,
-) -> ComputeProgramAttribution {
-    let mut program = None;
-    for id in ids {
-        match program {
-            None => program = Some(id),
-            Some(first) if first == id => {}
-            Some(_) => return ComputeProgramAttribution::MixedPrograms,
-        }
-    }
-    ComputeProgramAttribution::Program(
-        program.expect("an admitted deferred compute plan contains at least one draw"),
-    )
-}
-
-pub(super) struct StagedRawDpcFailure {
-    pub(super) bound: BoundSubmittedRawDpc,
-    pub(super) error: WgpuRawDpcExecutionError,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum TaskComputeCpuReason {
-    Planned(PlannedTaskCpuReason),
-    ComputeDisabled,
-    ExactAdmissionRejected(TaskComputeAdmissionRefusal),
-    CompletionShapeNotDeferred,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TaskMemberDispatch {
-    Planned(PlannedTaskExecution),
-    Cpu(TaskComputeCpuReason),
-}
-
-/// Only a successfully staged deferred completion is the capability to enter
-/// a device segment. A planning candidate that either fails exact admission or
-/// stages an ordinary completion retains its bound submission for the ordered
-/// CPU path. No generic executor error can construct the CPU variant.
-pub(super) struct ComputeEligibleTaskMember(pub(super) StagedRawDpcMember);
-
-pub(super) enum TaskComputeDisposition {
-    Compute(ComputeEligibleTaskMember),
-    Cpu {
-        bound: BoundSubmittedRawDpc,
-        reason: TaskComputeCpuReason,
-    },
 }
 
 pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     coordinator: &C,
-    physical_override: Option<&PhysicalTmemState>,
     bound: BoundSubmittedRawDpc,
     carry_in: RawDpcCarryIn,
     color_targets: &mut Option<ColorTargetRegistry>,
     configured_target_extent: Option<TriangleTargetExtent>,
     project_gpu_tmem: bool,
-    collect_compute_probe: bool,
-    compute_replacement_enabled: bool,
-    compute_replacement_pipeline: Option<&mut TrianglePipelineRenderer>,
-    color_execution_batch: Option<&mut ColorTargetExecutionBatch>,
     ordered_cpu_color_batch: Option<&mut OrderedCpuColorBatch>,
     task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
-    defer_compute_replacement: bool,
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
     rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
     dpc_readback_mode: crate::DpcReadbackMode,
     task_gpu_coherence: Option<&mut TaskBatchGpuCoherence>,
     earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
     prefix_inputs: Option<&mut state::prefix::Inputs>,
-) -> Result<StagedRawDpcMember, StagedRawDpcFailure> {
+) -> Result<StagedRawDpcMember, WgpuRawDpcExecutionError> {
     let observe_task_envelope = task_cpu_phase_census.is_some();
     let mut plan_visitor = PlanCollector::seeded(carry_in);
     let mut view = ExecutionCollector {
-        physical: physical_override.unwrap_or_else(|| coordinator.physical()),
+        physical: coordinator.physical(),
         queue: bound.queue(),
         ordinal: bound.ordinal(),
         submission: bound.submission(),
@@ -1446,16 +1218,8 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem,
-        collect_compute_probe,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled,
-        compute_replacement_pipeline,
-        compute_replacement_receipt: None,
-        color_execution_batch,
         ordered_cpu_color_batch,
         task_cpu_phase_census,
-        defer_compute_replacement,
-        deferred_compute: None,
         rdp_raster_session,
         dpc_readback_mode,
         task_gpu_coherence,
@@ -1474,99 +1238,30 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     let outcome = view
         .outcome
         .expect("execution_view always calls submitted_packet exactly once");
-    match outcome {
-        Ok(outcome) => Ok(StagedRawDpcMember {
-            bound,
-            outcome,
-            triangles: view
-                .plan
-                .triangles
-                .into_iter()
-                .map(|planned| planned.draw)
-                .collect(),
-            draw_tmem: view.draw_tmem,
-            compute_probes: view.compute_probes,
-            compute_replacement_receipt: view.compute_replacement_receipt,
-            execution_view_gross_ns,
-        }),
-        Err(error) => Err(StagedRawDpcFailure { bound, error }),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
-    coordinator: &C,
-    physical_override: Option<&PhysicalTmemState>,
-    bound: BoundSubmittedRawDpc,
-    carry_in: RawDpcCarryIn,
-    color_targets: &mut Option<ColorTargetRegistry>,
-    configured_target_extent: Option<TriangleTargetExtent>,
-    project_gpu_tmem: bool,
-    color_execution_batch: &mut ColorTargetExecutionBatch,
-    task_guest_read_pool: &mut TaskGuestReadCapturePool,
-    earlier_task_writes: &VecDeque<PendingFillPublication>,
-) -> Result<TaskComputeDisposition, WgpuRawDpcExecutionError> {
-    match stage_raw_dpc_member(
-        coordinator,
-        physical_override,
+    Ok(StagedRawDpcMember {
         bound,
-        carry_in,
-        color_targets,
-        configured_target_extent,
-        project_gpu_tmem,
-        false,
-        false,
-        None,
-        Some(color_execution_batch),
-        None,
-        None,
-        true,
-        Some(task_guest_read_pool),
-        None,
-        crate::DpcReadbackMode::MaterializeHostDigest,
-        None,
-        Some(earlier_task_writes),
-        None,
-    ) {
-        Ok(staged)
-            if matches!(
-                staged.outcome,
-                StagedOutcome::DeferredGuestWritesOnly(..)
-                    | StagedOutcome::DeferredMixedColorAndTmem { .. }
-            ) =>
-        {
-            Ok(TaskComputeDisposition::Compute(ComputeEligibleTaskMember(
-                staged,
-            )))
-        }
-        Ok(staged) => Ok(TaskComputeDisposition::Cpu {
-            bound: staged.bound,
-            reason: TaskComputeCpuReason::CompletionShapeNotDeferred,
-        }),
-        Err(StagedRawDpcFailure {
-            bound,
-            error: WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted { reason, .. },
-        }) => Ok(TaskComputeDisposition::Cpu {
-            bound,
-            reason: TaskComputeCpuReason::ExactAdmissionRejected(reason),
-        }),
-        Err(failure) => Err(failure.error),
-    }
+        outcome: outcome?,
+        triangles: view
+            .plan
+            .triangles
+            .into_iter()
+            .map(|planned| planned.draw)
+            .collect(),
+        draw_tmem: view.draw_tmem,
+        execution_view_gross_ns,
+    })
 }
 
 pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     coordinator: &mut C,
     staged_member: StagedRawDpcMember,
     observe_task_envelope: bool,
-    exact_physical_coverage: bool,
 ) -> Result<
     (
         BackendPreparedRawDpc,
         Vec<RetrievedTriangleDraw>,
         Option<PendingFillPublication>,
         Option<Vec<TmemGpuProjection>>,
-        Vec<ComputeRasterProbe>,
-        Option<ComputeRasterProbeReceipt>,
         Option<u64>,
         Option<u64>,
     ),
@@ -1577,8 +1272,6 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         outcome,
         triangles,
         draw_tmem,
-        compute_probes,
-        compute_replacement_receipt,
         execution_view_gross_ns,
     } = staged_member;
     let submission = bound.submission();
@@ -1591,18 +1284,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                 StagedOutcome::TmemLoads(effects, next_physical) => coordinator
                     .complete(bound, ExecutionOutcome::Plain(effects, next_physical))
                     .map_err(WgpuRawDpcExecutionError::Coordinator)?,
-                // Mechanical, not inferred: `StagedOutcome::NoPhysicalSuccessor` is only
-                // ever produced when `stage_and_report` observed zero completed
-                // TMEM loads AND at least one admitted triangle (§1c) -- a mixed
-                // plan (loads + triangles) always takes the `TmemLoads` arm above,
-                // never this one. `complete_execution_preserving_physical` itself
-                // additionally, structurally rejects any packet whose journal
-                // declares write accesses (its own internal
-                // `BackendEffectReport::try_new(packet, Vec::new())` call fails
-                // `validate_effects`'s access-count check if the journal expects
-                // any writes) -- this branch selection and that internal
-                // validation are two independent enforcements of the same
-                // invariant, not one relying on the other.
+                // The coordinator verifies the empty write list against the packet journal.
                 StagedOutcome::NoPhysicalSuccessor => coordinator
                     .complete(bound, ExecutionOutcome::PreservePhysical)
                     .map_err(WgpuRawDpcExecutionError::Coordinator)?,
@@ -1634,7 +1316,6 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
-                        exact_physical_coverage,
                         execution_backend: staged.execution_backend,
                     });
                     prepared
@@ -1668,15 +1349,10 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
-                        exact_physical_coverage,
                         execution_backend: staged.execution_backend,
                     });
                     prepared
                 }
-                StagedOutcome::DeferredGuestWritesOnly(..)
-                | StagedOutcome::DeferredMixedColorAndTmem { .. } => unreachable!(
-                    "ordinary raw-DPC execution cannot produce a deferred task-batch outcome"
-                ),
             };
             Ok((prepared, pending))
         },
@@ -1688,8 +1364,6 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         triangles,
         pending,
         draw_tmem,
-        compute_probes,
-        compute_replacement_receipt,
         execution_view_gross_ns,
         finalize_coordinator_ns,
     ))
@@ -1702,9 +1376,6 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
     color_targets: &mut Option<ColorTargetRegistry>,
     configured_target_extent: Option<TriangleTargetExtent>,
     project_gpu_tmem: bool,
-    collect_compute_probe: bool,
-    compute_replacement_enabled: bool,
-    compute_replacement_pipeline: Option<&mut TrianglePipelineRenderer>,
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
     ordered_cpu_color_batch: Option<&mut OrderedCpuColorBatch>,
     mut task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
@@ -1718,95 +1389,34 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         Vec<RetrievedTriangleDraw>,
         Option<PendingFillPublication>,
         Option<Vec<TmemGpuProjection>>,
-        Vec<ComputeRasterProbe>,
-        Option<ComputeRasterProbeReceipt>,
     ),
     WgpuRawDpcExecutionError,
 > {
     let staged = stage_raw_dpc_member(
         coordinator,
-        None,
         bound,
         carry_in,
         color_targets,
         configured_target_extent,
         project_gpu_tmem,
-        collect_compute_probe,
-        compute_replacement_enabled,
-        compute_replacement_pipeline,
-        None,
         ordered_cpu_color_batch,
         task_cpu_phase_census.as_deref_mut(),
-        false,
         task_guest_read_pool,
         rdp_raster_session,
         dpc_readback_mode,
         task_gpu_coherence,
         earlier_task_writes,
         None,
-    )
-    .map_err(|failure| failure.error)?;
-    let exact_physical_coverage = staged.compute_replacement_receipt.is_none();
-    let (prepared, triangles, pending, draw_tmem, probes, receipt, view_ns, complete_ns) =
-        complete_staged_raw_dpc_member(
-            coordinator,
-            staged,
-            task_cpu_phase_census.is_some(),
-            exact_physical_coverage,
-        )?;
+    )?;
+    let (prepared, triangles, pending, draw_tmem, view_ns, complete_ns) =
+        complete_staged_raw_dpc_member(coordinator, staged, task_cpu_phase_census.is_some())?;
     let attributed = pending
         .as_ref()
         .is_some_and(|pending| pending.cpu_phase_attributed);
     if let Some(task) = task_cpu_phase_census {
         task.record_member_envelope(attributed, view_ns, complete_ns);
     }
-    Ok((prepared, triangles, pending, draw_tmem, probes, receipt))
-}
-
-pub(super) struct CompletedDeferredSegmentMember {
-    pub(super) prepared: BackendPreparedRawDpc,
-    pub(super) pending: PendingFillPublication,
-    pub(super) presentation_draws: Option<(Vec<RetrievedTriangleDraw>, Vec<TmemGpuProjection>)>,
-}
-
-/// Move-only redemption of exactly one device image per requested packet
-/// checkpoint. Construction closes cardinality before any candidate or guest
-/// effect is mutated; callers can then consume images in order without a
-/// truncating `zip` side channel.
-#[must_use]
-pub(super) struct ExactCheckpointImages {
-    pub(super) images: std::vec::IntoIter<Vec<u8>>,
-}
-
-impl ExactCheckpointImages {
-    pub(super) fn try_new(
-        images: Vec<Vec<u8>>,
-        expected: usize,
-    ) -> Result<Self, WgpuRawDpcExecutionError> {
-        if images.len() != expected {
-            return Err(WgpuRawDpcExecutionError::ComputeRasterCheckpointCount {
-                expected,
-                actual: images.len(),
-            });
-        }
-        Ok(Self {
-            images: images.into_iter(),
-        })
-    }
-
-    pub(super) fn take_next(&mut self) -> Vec<u8> {
-        self.images
-            .next()
-            .expect("validated checkpoint cardinality has an image for every redemption")
-    }
-
-    pub(super) fn finish(self) {
-        assert_eq!(
-            self.images.len(),
-            0,
-            "validated checkpoint cardinality is redeemed exactly once"
-        );
-    }
+    Ok((prepared, triangles, pending, draw_tmem))
 }
 
 const MAX_CACHED_PACKET_ENTRIES: usize = 4096;
@@ -1819,41 +1429,6 @@ struct JournalScratch {
 
 thread_local! {
     static JOURNAL_SCRATCH: std::cell::Cell<JournalScratch> = Default::default();
-    static COMPUTE_SCRATCH: std::cell::Cell<ComputeScratch<'static>> = const {
-        std::cell::Cell::new(ComputeScratch {
-            dispatches: Vec::new(),
-            checkpoint_limits: Vec::new(),
-            accesses: Vec::new(),
-        })
-    };
-}
-
-#[derive(Default)]
-struct ComputeScratch<'a> {
-    dispatches: Vec<ComputeHotColorDispatch<'a>>,
-    checkpoint_limits: Vec<usize>,
-    accesses: Vec<ResourceAccess>,
-}
-
-impl ComputeScratch<'_> {
-    fn recycle(mut self) {
-        if self.dispatches.capacity() > MAX_CACHED_PACKET_ENTRIES
-            || self.checkpoint_limits.capacity() > MAX_CACHED_PACKET_ENTRIES
-            || self.accesses.capacity() > MAX_CACHED_PACKET_ENTRIES
-        {
-            return;
-        }
-        self.dispatches.clear();
-        self.checkpoint_limits.clear();
-        self.accesses.clear();
-        // Dispatches borrow this segment's triangles and TMEM. Only the
-        // empty allocation crosses lifetimes via Vec's in-place collect.
-        COMPUTE_SCRATCH.set(ComputeScratch {
-            dispatches: self.dispatches.into_iter().filter_map(|_| None).collect(),
-            checkpoint_limits: self.checkpoint_limits,
-            accesses: self.accesses,
-        });
-    }
 }
 
 fn merge_staged_writes_in_journal_order(
@@ -1930,212 +1505,6 @@ fn merge_staged_writes_in_journal_order(
         JOURNAL_SCRATCH.set(scratch);
     }
     Ok(merged)
-}
-
-pub(super) fn merge_deferred_packet_writes(
-    expected: &[ResourceAccess],
-    color_writes: &[CompletedWrite],
-    tmem_writes: &[CompletedWrite],
-) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
-    merge_staged_writes_in_journal_order(expected, color_writes, tmem_writes)
-}
-
-pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>(
-    coordinator: &mut C,
-    pipeline: &mut TrianglePipelineRenderer,
-    staged_members: Vec<StagedRawDpcMember>,
-) -> Result<Vec<CompletedDeferredSegmentMember>, WgpuRawDpcExecutionError> {
-    let first_member = staged_members
-        .first()
-        .expect("a deferred compute segment is non-empty");
-    let first_color = match &first_member.outcome {
-        StagedOutcome::DeferredGuestWritesOnly(_, color)
-        | StagedOutcome::DeferredMixedColorAndTmem { color, .. } => color,
-        _ => unreachable!("a deferred compute segment contains only deferred outcomes"),
-    };
-    let extent = first_color.plan.dispatches[0].extent;
-    let key = first_color.candidate.key();
-    let initial_bytes = first_color
-        .initial_bytes
-        .as_deref()
-        .expect("a deferred compute segment head owns the durable target seed");
-    let mut scratch = COMPUTE_SCRATCH.take();
-    scratch.checkpoint_limits.reserve(staged_members.len());
-    let mut prior_generation = first_color.candidate.predecessor();
-    for (member_index, member) in staged_members.iter().enumerate() {
-        let color = match &member.outcome {
-            StagedOutcome::DeferredGuestWritesOnly(_, color)
-            | StagedOutcome::DeferredMixedColorAndTmem { color, .. } => color,
-            _ => unreachable!("a deferred compute segment contains only deferred outcomes"),
-        };
-        if member_index != 0 && color.initial_bytes.is_some() {
-            return Err(
-                WgpuRawDpcExecutionError::ComputeRasterProbeChainIncompatible {
-                    ordinal: member.bound.ordinal(),
-                    batch: member_index,
-                },
-            );
-        }
-        if color.candidate.key() != key
-            || color
-                .plan
-                .dispatches
-                .iter()
-                .any(|dispatch| dispatch.extent != extent)
-            || color.candidate.predecessor() != prior_generation
-        {
-            return Err(
-                WgpuRawDpcExecutionError::ComputeRasterProbeChainIncompatible {
-                    ordinal: member.bound.ordinal(),
-                    batch: member_index,
-                },
-            );
-        }
-        prior_generation = Some(color.candidate.generation());
-        for dispatch in &color.plan.dispatches {
-            scratch.accesses.clear();
-            scratch.accesses.extend(
-                dispatch
-                    .batch
-                    .draws()
-                    .iter()
-                    .flat_map(ComputeRasterDrawAdmission::accesses)
-                    .copied(),
-            );
-            let first_triangle_index = dispatch
-                .batch
-                .draws()
-                .first()
-                .expect("a sealed compute dispatch has an admitted draw")
-                .triangle_index();
-            let claimed =
-                claimed_rectangle_from_accesses(key, &scratch.accesses, first_triangle_index)?;
-            let target_width = key.extent().width();
-            let (first_column, column_count) = if compute_column_bounds_enabled() {
-                let first = claimed.x() & !1;
-                let limit = claimed
-                    .x()
-                    .checked_add(claimed.width())
-                    .expect("claimed rectangle was checked when constructed")
-                    .checked_add(1)
-                    .map(|limit| limit & !1)
-                    .unwrap_or(target_width)
-                    .min(target_width);
-                (first, limit - first)
-            } else {
-                (0, target_width)
-            };
-            scratch.dispatches.push(ComputeHotColorDispatch {
-                triangles: &dispatch.triangles,
-                tmem: &dispatch.tmem,
-                tile: dispatch.tile,
-                first_row: claimed.y(),
-                row_count: claimed.height(),
-                first_column,
-                column_count,
-            });
-        }
-        scratch.checkpoint_limits.push(scratch.dispatches.len());
-    }
-    let outputs = pipeline
-        .compute_triangle_hot_color_chain_checkpoints(
-            extent,
-            initial_bytes,
-            &scratch.dispatches,
-            &scratch.checkpoint_limits,
-        )
-        .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-    scratch.recycle();
-    let mut outputs = ExactCheckpointImages::try_new(outputs, staged_members.len())?;
-
-    let mut completed_members = Vec::with_capacity(staged_members.len());
-    for mut member in staged_members {
-        let output = outputs.take_next();
-        let submission = member.bound.submission();
-        let outcome = core::mem::replace(&mut member.outcome, StagedOutcome::NoPhysicalSuccessor);
-        let (deferred_effects, deferred_tmem, color) = match outcome {
-            StagedOutcome::DeferredGuestWritesOnly(effects, color) => (effects, None, color),
-            StagedOutcome::DeferredMixedColorAndTmem {
-                effects,
-                tmem,
-                color,
-            } => (effects, Some(tmem), color),
-            _ => unreachable!("a deferred compute segment contains only deferred outcomes"),
-        };
-        let device_bytes = crate::DeviceColorBytes::new_for_fill(
-            key,
-            color.candidate.generation(),
-            key.format(),
-            output,
-        )?;
-        let completed = CompletedColorTargetWrite::new_for_fill(
-            key,
-            color.candidate.generation(),
-            key.range(),
-            color.plan.claimed,
-            device_bytes,
-            None,
-        );
-        let guest_writes =
-            fill_completed_writes(key, completed.device_bytes(), &color.plan.declared)?;
-        let initialized = color.candidate.admit_completed_initialization(completed)?;
-        let writes = if let Some(tmem) = deferred_tmem.as_ref() {
-            merge_deferred_packet_writes(
-                deferred_effects.expected_writes(),
-                &guest_writes,
-                tmem.proposed_effects(),
-            )?
-        } else {
-            guest_writes.clone()
-        };
-        let effects = deferred_effects
-            .complete(writes)
-            .map_err(WgpuRawDpcExecutionError::Effect)?;
-        member.outcome = if let Some(tmem) = deferred_tmem {
-            let next_physical = tmem
-                .complete(&effects)
-                .map_err(WgpuRawDpcExecutionError::Physical)?;
-            StagedOutcome::MixedFillAndTmemLoads(
-                effects,
-                next_physical,
-                StagedFill {
-                    prior_targets: Vec::new(),
-                    prior_target_write_counts: Vec::new(),
-                    staged_depths: Vec::new(),
-                    color: PendingColorPublication::Full(initialized),
-                    guest_writes,
-                    prepared_sparse_checkpoint: None,
-                    cpu_phase_attributed: false,
-                    execution_backend: ColorExecutionBackend::Cpu,
-                },
-            )
-        } else {
-            StagedOutcome::GuestWritesOnly(
-                effects,
-                StagedFill {
-                    prior_targets: Vec::new(),
-                    prior_target_write_counts: Vec::new(),
-                    staged_depths: Vec::new(),
-                    color: PendingColorPublication::Full(initialized),
-                    guest_writes,
-                    prepared_sparse_checkpoint: None,
-                    cpu_phase_attributed: false,
-                    execution_backend: ColorExecutionBackend::Cpu,
-                },
-            )
-        };
-        let (prepared, triangles, pending, draw_tmem, _, _, _, _) =
-            complete_staged_raw_dpc_member(coordinator, member, false, false)?;
-        let pending = pending.expect("a deferred color completion produces a publication token");
-        assert_eq!(pending.submission, submission);
-        completed_members.push(CompletedDeferredSegmentMember {
-            prepared,
-            pending,
-            presentation_draws: draw_tmem.map(|tmem| (triangles, tmem)),
-        });
-    }
-    outputs.finish();
-    Ok(completed_members)
 }
 
 /// The pipeline `submitted_packet` runs once `&WorkloadPacket` is in scope:
@@ -2749,17 +2118,6 @@ pub(super) fn stage_and_report(
     })?;
 
     let Some(staged_fill) = staged_fill else {
-        if let Some(color) = collector.deferred_compute.take() {
-            let effects = BackendEffectReport::defer(packet);
-            let tmem = pending
-                .defer_physical_successor(collector.physical, effects.expected_writes())
-                .map_err(WgpuRawDpcExecutionError::Physical)?;
-            return Ok(StagedOutcome::DeferredMixedColorAndTmem {
-                effects,
-                tmem,
-                color,
-            });
-        }
         let effects = BackendEffectReport::try_new(packet, pending.proposed_effects().to_vec())
             .map_err(WgpuRawDpcExecutionError::Effect)?;
         let next_physical = pending
@@ -2871,22 +2229,7 @@ pub(super) fn stage_fills_and_report(
         )
     })?;
     let Some(staged) = staged else {
-        let color = collector
-            .deferred_compute
-            .take()
-            .expect("planning-only color staging retains its compute plan");
-        // A load-free member sees its segment predecessor's physical TMEM.
-        // Capture it before later members can advance the task batch.
-        if collector.project_gpu_tmem {
-            collector.draw_tmem = Some(vec![
-                project_committed_tmem(collector.physical);
-                collector.plan.triangles.len()
-            ]);
-        }
-        return Ok(StagedOutcome::DeferredGuestWritesOnly(
-            BackendEffectReport::defer(packet),
-            color,
-        ));
+        return Ok(StagedOutcome::NoPhysicalSuccessor);
     };
     let effects = BackendEffectReport::try_new(packet, staged.guest_writes.clone())
         .map_err(WgpuRawDpcExecutionError::Effect)?;
@@ -3095,51 +2438,5 @@ mod packet_storage_tests {
             merge_staged_writes_in_journal_order(&expected, &[b, a], &[c]).unwrap(),
             [c, a, b]
         );
-    }
-
-    #[test]
-    fn steady_state_dispatch_storage_retains_no_segment_borrows() {
-        let access = write(0, 1).access();
-        let mut previous = None;
-        for segment in 0..=128 {
-            let projection = TmemGpuProjection {
-                bytes: [segment; fn64_render_ir::TMEM_BYTES as usize],
-                validity_words: [0; crate::TMEM_VALIDITY_WORDS],
-            };
-            let mut scratch = COMPUTE_SCRATCH.take();
-            assert!(scratch.dispatches.is_empty());
-            assert!(scratch.checkpoint_limits.is_empty());
-            assert!(scratch.accesses.is_empty());
-            for row in 0..8 {
-                scratch.accesses.clear();
-                scratch.accesses.extend([access; 32]);
-                scratch.dispatches.push(ComputeHotColorDispatch {
-                    triangles: &[],
-                    tmem: &projection,
-                    tile: TileBindingParams::unbound(),
-                    first_row: row,
-                    row_count: 1,
-                    first_column: 0,
-                    column_count: 8,
-                });
-                scratch.checkpoint_limits.push(scratch.dispatches.len());
-            }
-            let buffers = (
-                scratch.dispatches.as_ptr().cast::<()>(),
-                scratch.dispatches.capacity(),
-                scratch.checkpoint_limits.as_ptr(),
-                scratch.checkpoint_limits.capacity(),
-                scratch.accesses.as_ptr(),
-                scratch.accesses.capacity(),
-            );
-            if let Some(warm) = previous.replace(buffers) {
-                assert_eq!(buffers, warm);
-            }
-            scratch.recycle();
-        }
-        let mut large = COMPUTE_SCRATCH.take();
-        large.accesses.reserve(MAX_CACHED_PACKET_ENTRIES + 1);
-        large.recycle();
-        assert_eq!(COMPUTE_SCRATCH.take().accesses.capacity(), 0);
     }
 }

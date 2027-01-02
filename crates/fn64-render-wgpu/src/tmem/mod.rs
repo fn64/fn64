@@ -72,10 +72,7 @@ pub use gpu_projection::{
     TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
 };
 pub(crate) use physical::SavedPhysicalTmem;
-pub(crate) use physical::{
-    DeferredPhysicalTmemSuccessor, HlePhysicalTmemShadow, PendingTmemPrefixImage,
-    TmemPrefixSnapshot,
-};
+pub(crate) use physical::{HlePhysicalTmemShadow, PendingTmemPrefixImage, TmemPrefixSnapshot};
 pub use physical::{
     PendingTmemTransaction, PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState,
     PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity,

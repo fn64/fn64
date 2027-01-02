@@ -185,7 +185,6 @@ pub struct PumpSample {
     pub task_cpu_members: u64,
     pub task_cpu_member_ns: u64,
     pub task_cpu_all_cpu_member_ns: u64,
-    pub task_cpu_compute_segment_ns: u64,
     pub task_cpu_renderer_work_ns: u64,
     pub task_cpu_member_accounted_ns: u64,
     pub task_cpu_execution_view_plan_residual_ns: u64,
@@ -737,9 +736,6 @@ impl Totals {
             all_cpu_member_ns: task_after
                 .all_cpu_member_ns
                 .saturating_sub(task_before.all_cpu_member_ns),
-            compute_segment_ns: task_after
-                .compute_segment_ns
-                .saturating_sub(task_before.compute_segment_ns),
             source_binding_load_ns: task_after
                 .source_binding_load_ns
                 .saturating_sub(task_before.source_binding_load_ns),
@@ -853,7 +849,6 @@ impl Totals {
             task_cpu_members: task_delta.attributed_members,
             task_cpu_member_ns: task_delta.cpu_member_ns,
             task_cpu_all_cpu_member_ns: task_delta.all_cpu_member_ns,
-            task_cpu_compute_segment_ns: task_delta.compute_segment_ns,
             task_cpu_renderer_work_ns: task_delta.renderer_work_ns(),
             task_cpu_member_accounted_ns: task_delta.member_accounted_ns(),
             task_cpu_execution_view_plan_residual_ns: task_delta
@@ -2140,7 +2135,6 @@ struct TaskCpuFrameSpan {
     envelope_ns: u64,
     member_ns: u64,
     all_cpu_member_ns: u64,
-    compute_segment_ns: u64,
     renderer_work_ns: u64,
     member_accounted_ns: u64,
     execution_view_plan_residual_ns: u64,
@@ -2174,9 +2168,6 @@ impl TaskCpuFrameSpan {
         self.all_cpu_member_ns = self
             .all_cpu_member_ns
             .saturating_add(sample.task_cpu_all_cpu_member_ns);
-        self.compute_segment_ns = self
-            .compute_segment_ns
-            .saturating_add(sample.task_cpu_compute_segment_ns);
         self.renderer_work_ns = self
             .renderer_work_ns
             .saturating_add(sample.task_cpu_renderer_work_ns);
@@ -2360,9 +2351,6 @@ fn render_task_cpu_frame_report(samples: &[PumpSample], sequence: usize) -> Stri
                 total.all_cpu_member_ns = total
                     .all_cpu_member_ns
                     .saturating_add(frame.all_cpu_member_ns);
-                total.compute_segment_ns = total
-                    .compute_segment_ns
-                    .saturating_add(frame.compute_segment_ns);
                 total.renderer_work_ns = total
                     .renderer_work_ns
                     .saturating_add(frame.renderer_work_ns);
@@ -2426,14 +2414,13 @@ fn render_task_cpu_frame_report(samples: &[PumpSample], sequence: usize) -> Stri
     let _ = writeln!(
         out,
         "[task-cpu-frames] complete means: envelope_ms={:.3} hot_member_ms={:.3} \
-         all_cpu_member_ms={:.3} compute_segment_ms={:.3} renderer_work_ms={:.3} \
+         all_cpu_member_ms={:.3} renderer_work_ms={:.3} \
          member_accounted_ms={:.3} view_plan_residual_ms={:.3} \
          finalize_coordinator_ms={:.3} post_view_wrapper_residual_ms={:.3} \
          outer_residual_ms={:.3} rdp_front_half_ms={:.3}",
         ms(complete_total.envelope_ns / denominator),
         ms(complete_total.member_ns / denominator),
         ms(complete_total.all_cpu_member_ns / denominator),
-        ms(complete_total.compute_segment_ns / denominator),
         ms(complete_total.renderer_work_ns / denominator),
         ms(complete_total.member_accounted_ns / denominator),
         ms(complete_total.execution_view_plan_residual_ns / denominator),
@@ -2484,7 +2471,7 @@ fn render_task_cpu_frame_report(samples: &[PumpSample], sequence: usize) -> Stri
         let _ = writeln!(
             out,
             "[task-cpu-frame] {index} pumps={} completion_ordinals=({},{}] envelope_ms={:.3} \
-             hot_member_ms={:.3} all_cpu_member_ms={:.3} compute_segment_ms={:.3} \
+             hot_member_ms={:.3} all_cpu_member_ms={:.3} \
              renderer_work_ms={:.3} member_accounted_ms={:.3} view_plan_residual_ms={:.3} \
              finalize_coordinator_ms={:.3} post_view_wrapper_residual_ms={:.3} \
             outer_residual_ms={:.3} rdp_front_half_ms={:.3}",
@@ -2494,7 +2481,6 @@ fn render_task_cpu_frame_report(samples: &[PumpSample], sequence: usize) -> Stri
             ms(frame.envelope_ns),
             ms(frame.member_ns),
             ms(frame.all_cpu_member_ns),
-            ms(frame.compute_segment_ns),
             ms(frame.renderer_work_ns),
             ms(frame.member_accounted_ns),
             ms(frame.execution_view_plan_residual_ns),
@@ -2870,7 +2856,7 @@ pub fn render_report(samples: &[PumpSample], renderer: &str, sequence: usize) ->
                 ms(s.task_cpu_envelope_ns),
                 ms(s.task_cpu_member_ns),
                 ms(s.task_cpu_all_cpu_member_ns),
-                ms(s.task_cpu_compute_segment_ns),
+                0.0, // Retain the retired segment column for existing pump trace readers.
                 ms(s.task_cpu_renderer_work_ns),
                 ms(s.task_cpu_member_accounted_ns),
                 ms(s.task_cpu_execution_view_plan_residual_ns),
@@ -3920,7 +3906,6 @@ mod tests {
                 task_envelope_ns: 100,
                 cpu_member_ns: 60,
                 all_cpu_member_ns: 80,
-                compute_segment_ns: 10,
                 execution_view_gross_ns: 45,
                 finalize_coordinator_ns: 10,
                 ..Default::default()
@@ -3952,7 +3937,6 @@ mod tests {
                 attributed_members: 2,
                 cpu_member_ns: 130,
                 all_cpu_member_ns: 170,
-                compute_segment_ns: 30,
                 source_binding_load_ns: 10,
                 prefix_capture_ns: 10,
                 schedule_decode_row_prep_raster_ns: 20,
@@ -3993,13 +3977,12 @@ mod tests {
         assert_eq!(sample.task_cpu_envelope_ns, 120);
         assert_eq!(sample.task_cpu_member_ns, 70);
         assert_eq!(sample.task_cpu_all_cpu_member_ns, 90);
-        assert_eq!(sample.task_cpu_compute_segment_ns, 20);
-        assert_eq!(sample.task_cpu_renderer_work_ns, 110);
+        assert_eq!(sample.task_cpu_renderer_work_ns, 90);
         assert_eq!(sample.task_cpu_member_accounted_ns, 50);
         assert_eq!(sample.task_cpu_execution_view_plan_residual_ns, 5);
         assert_eq!(sample.task_cpu_finalize_coordinator_ns, 15);
         assert_eq!(sample.task_cpu_post_view_wrapper_residual_ns, 0);
-        assert_eq!(sample.task_cpu_outer_residual_ns, 10);
+        assert_eq!(sample.task_cpu_outer_residual_ns, 30);
         assert_eq!(sample.task_cpu_rdp_front_half_ns, 150);
         assert!(sample.abi_phase_armed);
         assert_eq!(sample.session_execute_ns, 120);

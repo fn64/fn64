@@ -106,9 +106,6 @@ pub(super) fn prepare(
 ) -> Option<Box<dyn FnOnce() + Send>> {
     if backend.prefix_policy.skip != 0
         || !backend.probes.task_cpu_color_batch_enabled
-        || backend.probes.task_compute_raster_enabled
-        || backend.probes.compute_raster_replace_enabled
-        || backend.probes.compute_raster_probe_enabled
         || backend.probes.dpc_readback_mode != crate::DpcReadbackMode::MaterializeHostDigest
         || backend.coordinator.has_unpublished_completion()
         || backend.pending_raw_dpc_task_batch.is_some()
@@ -243,19 +240,13 @@ impl Scratch {
         }
         let member = execute::stage_raw_dpc_member(
             &coordinator,
-            None,
             bound,
             carry,
             &mut registry,
             Some(extent),
             false,
-            false,
-            false,
             None,
             None,
-            None,
-            None,
-            false,
             None,
             None,
             crate::DpcReadbackMode::MaterializeHostDigest,
@@ -506,12 +497,7 @@ impl Raster {
                 return None;
             }
             let (own, rest) = writes.split_at(count);
-            shadow
-                .commit_task_shadow_segment(
-                    CompletedTaskColorSegment::new(prior),
-                    own.iter().copied(),
-                )
-                .ok()?;
+            shadow.commit_task_shadow(prior, own.iter().copied()).ok()?;
             writes = rest;
         }
         let (candidate, _) = generations.begin_candidate(registry, key).ok()?;
@@ -523,10 +509,7 @@ impl Raster {
             return Some(self.fill);
         }
         shadow
-            .commit_task_shadow_segment(
-                CompletedTaskColorSegment::new(original),
-                writes.iter().copied(),
-            )
+            .commit_task_shadow(original, writes.iter().copied())
             .ok()?;
         for depth in &self.fill.staged_depths {
             shadow.publish_depth_surface(depth);
@@ -971,11 +954,6 @@ mod tests {
         backend
             .set_dpc_readback_mode(crate::DpcReadbackMode::MaterializeHostDigest)
             .unwrap();
-        backend.set_task_compute_raster_enabled(true);
-        assert!(backend
-            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
-            .is_none());
-        backend.set_task_compute_raster_enabled(false);
         let job = backend
             .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
             .unwrap();

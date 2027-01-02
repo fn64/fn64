@@ -25,20 +25,6 @@ where
         .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))
 }
 
-#[cfg(all(test, feature = "host-gpu-tests"))]
-pub(super) fn wait_for_submission(
-    device: &wgpu::Device,
-    submission: wgpu::SubmissionIndex,
-    timeout: Duration,
-) -> Result<(), TrianglePipelineError> {
-    wait_for_submission_with(timeout, |budget| {
-        device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(budget),
-        })
-    })
-}
-
 pub(super) struct ReadbackResourcePool {
     extent: TriangleTargetExtent,
     status_texture: wgpu::Texture,

@@ -1,20 +1,5 @@
 //! WGSL sources and assembly for the renderer pipelines.
 
-/// Exact packed-RGBA16 storage-buffer transport used to qualify the dynamic
-/// target and bounded-readback substrate before compute-raster arithmetic is
-/// admitted. This is repository-owned transport code, not an emulation
-/// behavior claim or an RT64-derived shader component.
-#[cfg(test)]
-pub const COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL: &str =
-    include_str!("shaders/compute_raster_rgba16_round_trip.wgsl");
-#[cfg(all(test, feature = "host-gpu-tests"))]
-pub const COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT: &str = "round_trip_rgba16";
-pub const COMPUTE_TRIANGLE_COVERAGE_WGSL: &str =
-    include_str!("shaders/compute_triangle_coverage.wgsl");
-#[cfg(all(test, feature = "host-gpu-tests"))]
-pub const COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT: &str = "compute_triangle_coverage";
-pub const COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT: &str = "compute_triangle_hot_color";
-
 /// Repository-owned host-presentation compute, not an emulation behavior
 /// claim: the integer port of `production/presentation_geometry/detail.rs`'s
 /// CPU compose, byte-checked against it by `gpu_compose`'s host-GPU tests.
@@ -68,32 +53,13 @@ pub const VI_SCANOUT_WGSL: &str = include_str!("shaders/vi_scanout.wgsl");
 /// operating on device-resident `u32`-packed color+coverage storage buffers.
 pub const RDP_TILE_RASTER_WGSL: &str = include_str!("shaders/rdp_tile_raster.wgsl");
 
-/// Assembled GPU-resident RDP tile rasterizer module sharing `COLOR_COMBINER_WGSL`
-/// and `compute_tmem_sample_wgsl()` with the exact compute-triangle pipeline.
+/// Assemble the tile shader with the color combiner and per-dispatch TMEM sampler.
 pub fn rdp_tile_raster_wgsl() -> String {
     format!(
         "{}\n{}\n{}",
         crate::combiner::COLOR_COMBINER_WGSL,
         compute_tmem_sample_wgsl(),
         RDP_TILE_RASTER_WGSL,
-    )
-}
-
-/// Exact compute-raster module assembly. Compute-owned resources live in
-/// bind group 1. The compute-only TMEM variant retains the proven sampler
-/// arithmetic while widening group 0 into immutable per-dispatch state
-/// tables. Each invocation selects its current state before calling the
-/// unchanged addressing and decoding functions.
-pub fn compute_triangle_color_wgsl() -> String {
-    let compute_tmem = compute_tmem_sample_wgsl();
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        crate::combiner::COLOR_COMBINER_WGSL,
-        compute_tmem,
-        crate::alpha_compare::ALPHA_COMPARE_FRAGMENT_FN_WGSL,
-        crate::coverage::COVERAGE_FRAGMENT_FN_WGSL,
-        crate::blend::BLEND_FRAGMENT_FN_WGSL,
-        COMPUTE_TRIANGLE_COVERAGE_WGSL,
     )
 }
 

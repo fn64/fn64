@@ -1,7 +1,7 @@
 # fn64-render-wgpu
 
 `fn64-render-wgpu` implements the Rust raw-DPC renderer, with CPU raster
-execution and admitted task-scoped compute batches. The diagnostic GPU
+execution and GPU tile rasterization for supported schedules. The diagnostic GPU
 triangle pipeline lives in [`targets/triangle_pipeline/`](src/targets/triangle_pipeline/mod.rs).
 Production VI scanout lives in [`vi_scanout.rs`](src/vi_scanout.rs). These paths
 superseded the retired M3 synthetic device, native fill, and VI fixtures.
@@ -10,16 +10,6 @@ Host-GPU tests run under `--features host-gpu-tests` (for example via
 where `NoAdapter` is unsupported-host evidence rather than a skipped or passing
 GPU claim.
 
-`compute_triangle_hot_color` (along with the compute probe, presentation
-triangle, and `GpuComposer` pipelines) compiles lazily on first use via
-`OnceLock` rather than at device creation, and host-replay batches compile
-their deduplicated missing pipelines in parallel on non-Metal backends (while
-Metal retains per-module batch prewarming on the calling thread). Its event
-loop visits triangles and checkpoints in order for both pixels of a packed
-word. Each triangle calls the pixel helper once per valid halfword. Vector
-operations keep dynamic channel writes out of this loop (#285). The Naga test
-checks the generated HLSL for shader models 5.0 and 5.1. Only a Windows run
-with FXC can qualify that compiler.
 
 ## Crate interface
 
@@ -152,9 +142,7 @@ GPU writes before publication because guest reads precede the whole batch.
 Raw-DPC triangles use the scissor latched at each draw for both the
 declared guest writes and CPU coverage. The CPU clips individual samples
 and respects field parity, including on short targets. The tile compute
-path defers fractional and field scissors to the CPU. The separate
-compute replacement requires an unclipped target
-([D34](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d34--raw-triangle-scissoring--cpu-converged-391)).
+path defers fractional and field scissors to the CPU.
 
 With triangle AA disabled, only a mask containing sample zero admits a
 fragment. With AA enabled any covered sample admits it. In both cases the
@@ -419,9 +407,6 @@ D30, D31).
   still binds one texture sample to both inputs.
 
 The rs + wgpu launcher uses transactional raw-DPC task batching by default.
-The task-scoped compute raster remains an explicit diagnostic selected with
-`FN64_RAW_DPC_TASK_COMPUTE=1`: its continuous attribute evaluator does not yet
-implement the RDP's masked scanline latch or exact hidden-coverage publication.
 `FN64_RAW_DPC_TASK_BATCH=0` is the task-batch diagnostic opt-out. Exact-range guest-read
 payload sharing and one-transaction guest copyback are also default-on;
 `FN64_TASK_GUEST_READ_ARENA=0` and `FN64_RENDER_COPYBACK_BATCH=0` retain their
@@ -429,8 +414,6 @@ same-binary controls. Sparse checkpoint payload sharing is default-on;
 `FN64_RENDER_COPYBACK_PAYLOAD_SHARE=0` rematerializes the sealed fragments for
 a same-binary control. `FN64_TASK_BATCH_PHASE_CENSUS=1` splits ABI task setup,
 planning/binding, guest capture, staged writes, copyback, and publication.
-`FN64_TASK_COMPUTE_CENSUS=1` reports compute/CPU membership and the explicit
-color-registry/checkpoint clone clocks.
 
 The production boundary keeps physical addresses and byte lengths in typed
 guest units. Conversion to `usize` is owned by the RDRAM allocation/slice

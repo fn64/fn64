@@ -1867,16 +1867,8 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,
@@ -2043,11 +2035,6 @@ fn flat_triangle_packet_words() -> Vec<u32> {
     words
 }
 
-/// A ROM-independent instance of the exact program admitted by the first
-/// task-scoped compute kernel. The state words are the census-selected
-/// program key; the shaded+textured wire triangle and published fixture
-/// TMEM force this test through the same typed texture dependency path as
-/// the live WM2000 packets without embedding any game bytes.
 fn textured_triangle_packet_words(
     combine_low: u32,
     combine_high: u32,
@@ -2096,16 +2083,7 @@ fn textured_triangle_packet_words(
 }
 
 fn full_coverage_triangle_packet_words() -> Vec<u32> {
-    use crate::targets::{
-        FULL_COVERAGE_COMBINE_HIGH, FULL_COVERAGE_COMBINE_LOW, FULL_COVERAGE_OTHER_MODE_HIGH,
-        FULL_COVERAGE_OTHER_MODE_LOW,
-    };
-    textured_triangle_packet_words(
-        FULL_COVERAGE_COMBINE_LOW,
-        FULL_COVERAGE_COMBINE_HIGH,
-        FULL_COVERAGE_OTHER_MODE_HIGH,
-        FULL_COVERAGE_OTHER_MODE_LOW,
-    )
+    textured_triangle_packet_words(0xfc30_9661, 0x552e_ff7f, 0x0008_ecef, 0x0050_4240)
 }
 
 /// The `SET_FILL_COLOR` word `whole_target_fill_words` stages.
@@ -2461,16 +2439,8 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,
@@ -2738,16 +2708,8 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,
@@ -2813,16 +2775,8 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,

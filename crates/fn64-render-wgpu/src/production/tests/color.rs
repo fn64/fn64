@@ -238,16 +238,8 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,
@@ -894,7 +886,7 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
     let capture = guest_read_capture_per_read(&planned, &per_read_bytes);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+    let (_prepared, _triangles, _pending, draw_tmem) = execute_raw_dpc_inner(
         &mut backend.coordinator,
         bound,
         backend
@@ -903,9 +895,6 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
         &mut backend.color_targets,
         backend.configured_target_extent,
         true,
-        false,
-        false,
-        None,
         None,
         None,
         None,
@@ -980,7 +969,7 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
     let capture = guest_read_capture_per_read(&planned, &per_read_bytes);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+    let (_prepared, triangles, _pending, draw_tmem) = execute_raw_dpc_inner(
         &mut backend.coordinator,
         bound,
         backend
@@ -989,9 +978,6 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
         &mut backend.color_targets,
         backend.configured_target_extent,
         false,
-        false,
-        false,
-        None,
         None,
         None,
         None,
@@ -1208,7 +1194,7 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
     let capture = guest_read_capture_per_read(&planned, &distinct);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+    let (_prepared, _triangles, _pending, draw_tmem) = execute_raw_dpc_inner(
         &mut backend.coordinator,
         bound,
         backend
@@ -1217,9 +1203,6 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
         &mut backend.color_targets,
         backend.configured_target_extent,
         true,
-        false,
-        false,
-        None,
         None,
         None,
         None,
@@ -3107,16 +3090,8 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         configured_target_extent: backend.configured_target_extent,
         draw_tmem: None,
         project_gpu_tmem: true,
-        collect_compute_probe: false,
-        compute_probes: Vec::new(),
-        compute_replacement_enabled: false,
-        compute_replacement_pipeline: None,
-        compute_replacement_receipt: None,
-        color_execution_batch: None,
         ordered_cpu_color_batch: None,
         task_cpu_phase_census: None,
-        defer_compute_replacement: false,
-        deferred_compute: None,
         rdp_raster_session: None,
         dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
         task_gpu_coherence: None,

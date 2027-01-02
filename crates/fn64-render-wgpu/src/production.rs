@@ -49,7 +49,7 @@ use fn64_render::{
 use fn64_render_ir::{DecodedTicket, SubmittedTicket, TicketAuthoritySet};
 use fn64_render_ir::{
     AccessMode, AccessPurpose, BackendEffectReport, CapturedGuestRead, CompletedWrite,
-    DeferredBackendEffectReport, DeferredGuestRead, FastContentDigest, PhysicalRange,
+    DeferredGuestRead, FastContentDigest, PhysicalRange,
     ResourceAccess, ResourceJournal, ResourceJournalLimits, ResourceRegion, ValidationError,
     WorkloadAdmission, WorkloadPacket,
 };
@@ -63,16 +63,11 @@ use crate::raw_dpc::push_planning_decoded_raw_dpc;
 use crate::targets::{
     admitted_triangle_fixture, execute_combined_fill_rectangle_with_depth,
     execute_fill_rectangle_owned, CandidateColorTarget, ColorCoverageState,
-    ColorTargetExecutionBatch, CompletedColorTargetWrite, CompletedTaskColorSegment,
-    ComputeCoverageTriangle, ComputeHotColorBatch, ComputeHotColorDispatch,
-    ComputeRasterAdmissionRefusal, ComputeRasterBatch, ComputeRasterBatchBuilder,
-    ComputeRasterDrawAdmission, ComputeRasterProgramKey, OrderedCpuCandidateReservation,
+    ColorTargetExecutionBatch, CompletedColorTargetWrite, OrderedCpuCandidateReservation,
     OrderedCpuColorContinuity, RectangleDepth, ResolvedFragmentBlendParams,
     SparseInitializedColorCheckpoint, TargetRectangle, TaskColorInput,
 };
-use crate::tmem::{
-    project_committed_tmem, DeferredPhysicalTmemSuccessor, TileBindingParams, TmemGpuProjection,
-};
+use crate::tmem::{project_committed_tmem, TileBindingParams, TmemGpuProjection};
 #[cfg(test)]
 use crate::RawDpcDecodeError;
 use crate::{
@@ -104,9 +99,7 @@ pub use presentation_geometry::{
 };
 pub(crate) use presentation_geometry::PresentationFidelity;
 
-use census::{
-    raw_dpc_execute_census, raw_dpc_plan_census, task_compute_census, task_cpu_phase_census,
-};
+use census::{raw_dpc_execute_census, raw_dpc_plan_census, task_cpu_phase_census};
 pub use census::{task_cpu_phase_running_totals, TaskCpuPhaseRunningTotals};
 #[cfg(test)]
 use plan::single_source_probe_journal;
@@ -127,16 +120,13 @@ use state::PublishedVisualTargetMarker;
 #[cfg(any(test, feature = "conformance-runner"))]
 pub(crate) use state::WgpuCreateError;
 use state::{
-    flush_compute_probe, push_finished_compute_probe, retain_compute_probe_draw,
-    ComputeProgramAttribution, ComputeRasterDispatch, ComputeRasterProbe,
-    ComputeRasterProbeBuilder, ComputeRasterProbePush, OrderedCpuColorBatch, OrderedMemberInput,
-    PendingColorPublication, PendingFillPublication, PlannedNoRawTriangleReason,
-    PlannedTaskCpuReason, PlannedTaskExecution, RawDpcCarryIn, RdpDrawState,
+    OrderedCpuColorBatch, OrderedMemberInput, PendingColorPublication, PendingFillPublication,
+    PlannedNoRawTriangleReason, PlannedTaskCpuReason, RawDpcCarryIn, RdpDrawState,
     COLOR_TARGET_REGISTRY_CAPACITY,
 };
 #[doc(hidden)]
 pub use state::renderer_state_shape;
-pub use state::{ComputeRasterProbeReceipt, WgpuBackend, WgpuBackendConstructionError};
+pub use state::{WgpuBackend, WgpuBackendConstructionError};
 
 use convert::{
     decode_scheduled_raw_triangle, execute_scheduled_fill, execute_scheduled_raw_triangle,
@@ -150,29 +140,20 @@ use convert::{
 };
 pub use execute::WgpuRawDpcExecutionError;
 use execute::{
-    admit_task_compute_member, complete_deferred_compute_segment,
-    compute_program_attribution_from_ids, compute_segment_program_attribution,
-    execute_raw_dpc_inner, ColorExecutionBackend, ComputeEligibleTaskMember, DeferredComputeColor,
-    ExactCheckpointImages, ExecutionCollector, StagedFill, StagedOutcome, StagedRawDpcMember,
-    TaskBatchGpuCoherence, TaskComputeCpuReason, TaskComputeDisposition, TaskMemberDispatch,
+    execute_raw_dpc_inner, ColorExecutionBackend, ExecutionCollector, StagedFill, StagedOutcome,
+    TaskBatchGpuCoherence,
 };
 #[cfg(test)]
-use execute::{
-    compute_program_attribution_from_members, merged_fill_and_tmem_writes, word_source_bytes,
-    word_source_bytes_buf,
-};
+use execute::{merged_fill_and_tmem_writes, word_source_bytes, word_source_bytes_buf};
 
-pub use color::TaskComputeAdmissionRefusal;
-use color::{
-    claimed_rectangle_from_accesses, compute_column_bounds_enabled,
-    logical_bytes_from_captured_rdram, ordered_depth_free_acff_triangle_member,
-    shared_copyback_payloads_enabled, stage_color_commands, ComputeRasterReplacementPlan,
-    TexrectTmemSource,
-};
 #[cfg(test)]
 use color::{
-    color_command_input_for_candidate, compute_raster_replacement_admitted, prefix_before,
-    task_cpu_phase_hot_program, task_cpu_phase_shape,
+    color_command_input_for_candidate, prefix_before, task_cpu_phase_hot_program,
+    task_cpu_phase_shape,
+};
+use color::{
+    logical_bytes_from_captured_rdram, ordered_depth_free_acff_triangle_member,
+    shared_copyback_payloads_enabled, stage_color_commands, TexrectTmemSource,
 };
 use convert::{durable_neutral_tiles, image_format, pixel_size, project_pending_tmem_per_triangle};
 

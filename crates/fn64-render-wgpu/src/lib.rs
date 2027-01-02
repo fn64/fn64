@@ -1,139 +1,21 @@
-//! Pure-Rust wgpu renderer ownership for fn64.
+//! Production wgpu renderer for fn64.
 //!
-//! The production raw-DPC executor binds captured guest reads to checked
-//! LoadBlock, LoadTile, and LoadTLUT transfer words. Tile and block loads
-//! exchange the halves of linear odd-row words and map RGBA32 channels to
-//! separate 2 KiB banks. TLUT loads replicate each two-byte entry into four
-//! 16-bit lanes. Undefined word padding remains invalid.
-//! Physical TMEM retains per-byte validity and last-touch generations. The
-//! packet transaction preserves intermediate post-images for draws and
-//! publishes the final generation after the matching guest commit.
+//! [`WgpuBackend`] implements the render and raw DPC backend contracts from
+//! `fn64-render`. The production modules plan commands, capture guest reads,
+//! stage color, depth and TMEM effects, then publish committed writes in order.
+//! Graphics tasks can use the HLE decoder or defer to low-level execution.
 //!
-//! M4.3.3a adds `RawTexel`, a format-neutral raw-value carrier reusable by
-//! later CI/TLUT and YUV layers, and `decode_direct_texel`, a pure,
-//! allocation-free RGBA8888 decoder for the standard direct texel pairs
-//! (RGBA16, RGBA32, IA4, IA8, IA16, I4, I8) and the RGBA4/8 and I16 aliases.
-//! M4.3.3b adds pure CI4/CI8 index normalization and typed TLUT-mode
-//! resolution. With the TLUT disabled, CI4/8 use the normalized index as
-//! I8 and CI16 repeats the byte pair as I16 does. Enabled
-//! RGBA16/IA16 modes return a lookup value consumed with one caller-supplied
-//! big-endian 16-bit entry. It performs no physical TMEM read, validity,
-//! generation, sampling, cache, shader, or production-dispatch work.
-//! M4.3.3c adds `read_committed_texel`, a CPU-only reader over durable
-//! `PhysicalTmemState`. It preflights through the pure decoders, takes
-//! explicit first-row parity, requires every direct/index/TLUT footprint byte
-//! to be valid, accepts valid bytes touched by earlier generations, and binds
-//! the result to one captured state identity/generation. Enabled CI accepts
-//! only canonical low-half sources and a conservative all-eight-valid/equal
-//! quadricated TLUT subset; partial/unequal sample-lane behavior remains a
-//! hardware-measurement frontier. It adds no coordinate normalization,
-//! sampling, filtering, LOD, cache, WGSL/GPU, or production path.
-//! M4.3.3d composes that reader with an integer-only CPU point-addressing
-//! layer. It accepts already-quantized signed S10.5 coordinates, applies the
-//! public tile shift and S10.2 origin, then clamp-before-mirror/mask addressing.
-//! First-row parity remains explicit caller input. Float/perspective
-//! quantization, copy addressing, filter selection and lanes, unequal TLUT
-//! banks, cache, GPU, raster integration, parity, and performance remain out
-//! of scope.
-//! M4.3.3e extends the same integer path to the containing texture cell. It
-//! exposes exact post-shift/post-origin five-bit fractions, addresses all four
-//! semantic corners independently, and can gather four committed decoded
-//! texels with corner-located failures and unchanged snapshot identity. It
-//! does not select three-nearest corners or their exact validity footprint,
-//! settle diagonal/tie behavior, trigger or round an average, interpolate
-//! colors, fix filter accumulator width or reciprocal quantization, decode
-//! filter state, implement copy mode, convert float/perspective coordinates,
-//! infer first-row parity, relax unequal TLUT lanes, or add LOD, YUV, cache,
-//! WGSL, or GPU work. It adds no production-DPC integration; primitive,
-//! rectangle, or triangle decode; combiner, coverage, depth, blend, target,
-//! or VI behavior; derivatives, detail/sharpen, or two-cycle selection;
-//! full-ROM qualification; RT64 pixel parity; visual/silicon parity; or
-//! performance claim.
-//! The standalone M2.5.3a direct-texel and three-nearest candidate WGSL
-//! manifests and device-profile receipt machinery were retired once live
-//! production triangle/compute WGSL assembly superseded them; `shader_manifest`
-//! now retains only the live WGSL assembly functions and their frozen digests.
-//! The RT64 color combiner port (characterization-first, source: MIT RT64
-//! pinned commit `5473732a822a4423b5696e7cb18fecc425a59875`,
-//! `docs/rt64/RT64-PORT-AUTHORITY.md`'s Rust-port source pin) adds typed
-//! `ColorInput`/`AlphaInput`/`CombineParams` selector decode, exact and
-//! complete for every wire-legal index (matching RT64 bit-for-bit); full
-//! one-cycle `(A-B)*C+D` arithmetic evaluating every selector either enum
-//! can hold — including KEY_CENTER/KEY_SCALE/K4/K5, NOISE,
-//! LOD_FRACTION/PRIM_LOD_FRAC, and the `*_ALPHA`/COMBINED_ALPHA cross-reads
-//! — as caller-supplied typed `CombinerInputs` fields, not a PRNG or
-//! derivative computed here; and full two-cycle mode
-//! (`run_combiner`/`run_two_cycle`) with cycle-0-then-cycle-1 ordering,
-//! `COMBINED`/`COMBINED_ALPHA` cross-cycle reads, the `TEXEL0`/`TEXEL1`
-//! cycle-1 swap, the `twoCycle`-conditioned pre-arithmetic
-//! `wrapInputC`/`wrapInputABD` cross-cycle-carry wrap (range chosen
-//! independently per channel by that channel's own slot-C selector), and
-//! `alphaCompareValue`'s cycle-0 capture timing. An independently-derived
-//! Rust oracle (`run_one_cycle`, `run_combiner`) with a matching owned
-//! WGSL transcription (`shaders/color_combiner.wgsl`, Naga-validated). It
-//! adds no copy mode, shader-keying, `RdpState`/`SetCombine` wiring,
-//! draw-path integration, real NOISE/LOD generation, or native/GPU-verified
-//! behavior.
-//! Hardware fields and transfer rules come from the public SGI *Nintendo 64
-//! RDP Command Summary*, Tables 1, 3, and 6–10, public Programming Manual
-//! section 13.9, and the public libultra `gbi.h` `gDPLoadTLUTCmd` macro. RT64
-//! is not hardware authority for this slice. M4.2a does not execute guest
-//! reads, assemble backend reports, issue lifecycle receipts, migrate
-//! production dispatch, or establish parity or performance.
-//! T3 Phase A adds `PendingTmemTransaction::into_physical_successor`, the
-//! inactive-slot `next_physical` shape `fn64_render::RawDpcCoordinator::
-//! complete_execution` needs. T3 Phase B (`production` module) adds the
-//! concrete `WgpuBackend`: it owns that coordinator, plans through T1's real
-//! decoder/push loop (`raw_dpc::production_adapter`), executes a sealed
-//! `BoundSubmittedRawDpc` using only its authority-scoped `execution_view`
-//! (never the private decoder's own `SubmittedTicket`/`BoundTmemTransfer`),
-//! and publishes as exactly `self.coordinator.prepare_publication(
-//! publication).commit()`. Scope is TMEM-only, no-FullSync, no-guest-write,
-//! headless; `process_task`/`present` are honest named rejections, not
-//! general gfx-task/presentation support. See `docs/DESIGN.md`'s "T3 Phase
-//! A/B" section for the full account.
+//! Guest rendering uses CPU rasterization, including ordered color batches
+//! and parallel strips, and a GPU tile rasterizer for supported schedules.
+//! [`DpcReadbackMode`] controls whether GPU results are materialized for
+//! host digests or kept resident until a consumer needs them.
 //!
-//! `raw_dpc::triangle` decodes all eight raw RDP triangle opcodes
-//! (`0x08..=0x0f`) into `RawTriangle`: tile/level/flip, signed YL/YM/YH,
-//! signed Q16.16 XL/XH/XM and their three edge slopes, and every present raw
-//! shade/texture/depth coefficient word (opaque `RawWord` pairs, no float
-//! conversion). `RawDpcCommandKind::RawTriangle` wires it into
-//! `decode_raw_dpc`; the T1 production adapter rejects it exactly like every
-//! other command kind outside its TMEM/state subset -- loudly, never
-//! silently. It adds no edge walk, rasterization, RDP state-machine
-//! transition, clipping/scissor, texture sampling, combiner/blender/depth/
-//! target write, GPU pipeline, production dispatch, or parity/performance
-//! claim. See the crate README's "Raw RDP triangle command decode" section.
+//! VI presentation samples guest output. Host geometry replay, texture
+//! replacements, interpolation and post-processing enhance the presented
+//! image without changing the guest's render targets.
 //!
-//! Crate privacy and move-only (non-`Clone`) ownership carry the internal TMEM
-//! and raw-DPC invariants: `StagedTmemTransaction`, `DefinedPhysicalTmemWordBytes`,
-//! `PendingTmemTransaction`, `RdpState`, and `CompletedColorTargetWrite` are
-//! crate-private rather than exported at the crate root, and `decode_raw_dpc` /
-//! `decode_raw_dpc_after` / `DecodedRawDpc` are test-only. Downstream callers
-//! cannot construct, clone, relabel, or reuse transaction-local state.
-//!
-//! Blender (port card §1, characterization-first port of
-//! `/private/tmp/rt64-blender-depth-port-card.md`) adds full one-cycle/
-//! two-cycle selector and cycle semantics: [`blend::BlendColorInput`]/
-//! [`blend::BlendAlphaInput`]/[`blend::BlendBInput`] selector resolution over
-//! the already-landed `state::BlenderCycle` wire decode, sequential cycle
-//! handoff, the no-`FORCE_BL` last-cycle bypass, the zero-factor divisor
-//! collapse, and a lazy destination read: the memory sample is requested only
-//! when a framebuffer-dependent term reaches the output, and with `IM_RD`
-//! clear it is still the destination color with full memory coverage
-//! (paraLLEl-RDP `decode_memory_color`). [`blend::DualSourceBlendOutput`]/
-//! [`blend::manual_blend_composite`] reuse the exact native-dual-source and
-//! manual-fallback contract the accepted M2.2 Metal-execution evidence
-//! proved executable (M2.2 headless Metal probe), rather than
-//! inventing a third blend model. It adds no combiner, coverage, alpha
-//! compare, depth, framebuffer resource binding/readback, raster primitive
-//! execution, target storage, presentation, native adapter qualification,
-//! full-ROM/pixel parity, or performance claim.
-//!
-//! The characterization-only RT64 shader-port leaves (`math_hlsli`,
-//! `endian_swap`, `texture_gen`, `formats_dither`, `random`, `raster_vs`, and
-//! the RGBA16 quantizer half of `rgb_dither`) live in the inert sibling crate
-//! `fn64-rt64-characterization` rather than in this backend crate.
+//! [`WgpuKnobs`] supplies launch policy. The `conformance-runner` feature
+//! exposes adapterless checks. Device tests require `host-gpu-tests`.
 // Denied rather than forbidden for exactly one exception: the raster band
 // pool's Darwin QoS call (`targets/raw_triangle/band_pool.rs`).
 #![deny(unsafe_code)]
@@ -300,7 +182,7 @@ pub use hle::{
     classify_column_vector_projection, classify_row_vector_projection, PresentationWidescreenMode,
     WidescreenCanvasLayout, WidescreenProjectionClass,
 };
-pub use knobs::{DpcReadbackMode, WgpuKnobs};
+pub use knobs::{DpcReadbackMode, WgpuKnobs, RETIRED_RASTER_ENV};
 pub use post_process::{
     presentation_viewport, presentation_viewport_for_config, select_surface_config,
     PostOutputEncoding, PostPassKind, PostProcessChain, PostProcessConfig, PostProcessPlan,
@@ -365,7 +247,7 @@ pub(crate) use targets::{
 #[cfg(test)]
 pub(crate) use targets::ColorTargetExtent;
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) use targets::{ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_NO_TILE_BINDING};
+pub(crate) use targets::TMEM_SAMPLE_STATUS_NO_TILE_BINDING;
 #[cfg(test)]
 pub(crate) use targets::{TexrectDraw, TexrectTileBinding};
 pub use texture_pack::{
@@ -390,5 +272,5 @@ pub(crate) use tmem::{
     TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferWord,
 };
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) use tmem::{PreparedTextureSampler, TextureCellCorner, TileBindingParams};
+pub(crate) use tmem::{PreparedTextureSampler, TextureCellCorner};
 pub use vi_scanout::PresentedField;

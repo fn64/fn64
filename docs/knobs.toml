@@ -974,32 +974,52 @@ class = "diagnostic"
 note = "Census of color-combiner program usage."
 
 [FN64_COMPUTE_CHAIN_TIMING]
-class = "diagnostic"
-note = "Timing instrumentation for the compute-shader chain."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_GPU_TIMING]
-class = "diagnostic"
-note = "GPU-side timing instrumentation for compute dispatch."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_RASTER_CHAIN_PROBE]
-class = "diagnostic"
-note = "Probe for the compute-raster chain path. Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
+
+[FN64_COMPUTE_RASTER_CHECKPOINT_FIRST]
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
+
+[FN64_COMPUTE_RASTER_CHECKPOINT_LIMIT]
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
+
+[FN64_COMPUTE_RASTER_CHECKPOINT_PROBE]
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_RASTER_COLUMN_BOUNDS]
-class = "diagnostic"
-note = "Diagnostic override/measurement of compute-raster column bounds."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_RASTER_MIN_TARGET_PIXELS]
-class = "diagnostic"
-note = "Diagnostic threshold: minimum target pixels before compute-raster engages."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_RASTER_PROBE]
-class = "diagnostic"
-note = "Probe for the compute-raster path. Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_COMPUTE_RASTER_REPLACE]
-class = "diagnostic"
-note = "A/B control that replaces the CPU raster path with compute-raster for measurement. Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
+
+[FN64_COMPUTE_RASTER_REPLACE_AB]
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
+
+[FN64_COMPUTE_RASTER_REPLACE_AB_COMPUTE_FIRST]
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_DIAGNOSTIC_TMEM_PROJECTION]
 class = "diagnostic"
@@ -1062,8 +1082,8 @@ class = "diagnostic"
 note = "Census of raw-DPC planning events."
 
 [FN64_RAW_DPC_TASK_COMPUTE]
-class = "diagnostic"
-note = "A/B control routing raw-DPC tasks through the compute-raster path; explicit diagnostic per its own comment (compute shader cannot yet reproduce the RDP's masked scanline latch exactly). Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_RAW_DPC_TASK_CPU_COLOR_BATCH]
 class = "diagnostic"
@@ -1082,12 +1102,12 @@ class = "diagnostic"
 note = "A/B control re-validating sealed TMEM state after a write."
 
 [FN64_TASK_COMPUTE_CENSUS]
-class = "diagnostic"
-note = "Census of task-compute dispatch."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_TASK_COMPUTE_TAIL_CENSUS]
-class = "diagnostic"
-note = "Census of task-compute tail/completion events."
+class = "retired"
+note = "The compute rasterizer was retired. Unset this variable before launching or replaying."
 
 [FN64_TASK_CPU_MEMBER_TRACE_MS]
 class = "diagnostic"

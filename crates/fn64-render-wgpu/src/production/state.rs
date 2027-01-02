@@ -269,15 +269,11 @@ impl RawDpcCarryIn {
     }
 }
 
-/// Planning can cheaply rule out members whose command shape can never form
-/// a compute segment. `ComputeCandidate` is deliberately not an execution
-/// capability: exact program/TMEM/tile admission happens against captured
-/// execution state and yields a separate move-only `ComputeEligibleTaskMember`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PlannedTaskCpuReason {
     NoRawTriangle(PlannedNoRawTriangleReason),
     MixedFillOrTexrect,
-    DefinitelyCpu(TaskComputeAdmissionRefusal),
+    RawTriangle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -293,21 +289,9 @@ pub(super) enum PlannedNoRawTriangleReason {
     NoOpOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ComputeProgramAttribution {
-    Program(u32),
-    MixedPrograms,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlannedTaskExecution {
-    Cpu(PlannedTaskCpuReason),
-    ComputeCandidate,
-}
-
 pub(super) struct PlannedRawDpcTaskMember {
     pub(super) carry_in: RawDpcCarryIn,
-    pub(super) execution: PlannedTaskExecution,
+    pub(super) execution: PlannedTaskCpuReason,
     geometry: Option<super::presentation_geometry::MemberPlan>,
 }
 
@@ -399,25 +383,8 @@ pub struct WgpuBackend {
     pub(super) triangle_draw_output: Option<TriangleDrawOutput>,
     #[cfg(feature = "host-gpu-tests")]
     collected_geometry_span: Option<Vec<crate::targets::TriangleFixture>>,
-    /// Every launch-time probe/diagnostic boolean this backend holds,
-    /// resolved ONCE at construction from the host's [`crate::WgpuKnobs`].
-    ///
-    /// Before task 2.2b these were seven loose `bool` fields, each read
-    /// straight from the environment inside `try_new`. Collecting them lets
-    /// a caller (a test, or `fn64-shell`) state the policy as a value
-    /// instead of mutating the process environment, and puts every default
-    /// in one documented place.
+    /// Resolved once at construction from the host's [`crate::WgpuKnobs`].
     pub(super) probes: ProbePolicy,
-    /// Active only around an explicitly bounded offline replay window. The
-    /// window retains each packet's typed compute fixtures until one final
-    /// submit can prove exact intermediate target checkpoints.
-    pub(super) compute_raster_checkpoint_probe: Option<ComputeRasterCheckpointProbe>,
-    /// Most recent successful probe execution, consumed by the offline
-    /// replay's phase accounting. An ineligible packet leaves this `None`.
-    pub(super) compute_raster_probe_receipt: Option<ComputeRasterProbeReceipt>,
-    /// Most recent packet whose guest-visible target was produced by the
-    /// replacement chain rather than the CPU rasterizer.
-    pub(super) compute_raster_replace_receipt: Option<ComputeRasterProbeReceipt>,
     pub(super) task_cpu_phase_census: Option<task_cpu_phase_census::Task>,
     pub(super) last_task_batch_execution_mechanism:
         Option<fn64_render::RawDpcTaskBatchExecutionMechanism>,
@@ -486,352 +453,6 @@ pub struct WgpuBackend {
     committed_vi: CommittedVi,
 }
 
-/// One completed game-derived hottest-state compute differential. The time
-/// includes the prototype's uploads, dispatch, waits, and two readbacks; it
-/// intentionally does not pretend those costs are shader-only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ComputeRasterProbeReceipt {
-    pub(super) submission_count: u32,
-    pub(super) batch_count: u32,
-    pub(super) draw_count: u32,
-    pub(super) target_pixels: u32,
-    pub(super) admission_elapsed: Duration,
-    pub(super) elapsed: Duration,
-    pub(super) effects_elapsed: Duration,
-}
-
-impl ComputeRasterProbeReceipt {
-    pub const fn submission_count(self) -> u32 {
-        self.submission_count
-    }
-
-    pub const fn batch_count(self) -> u32 {
-        self.batch_count
-    }
-
-    pub const fn draw_count(self) -> u32 {
-        self.draw_count
-    }
-
-    pub const fn target_pixels(self) -> u32 {
-        self.target_pixels
-    }
-
-    pub const fn elapsed(self) -> Duration {
-        self.elapsed
-    }
-
-    pub const fn admission_elapsed(self) -> Duration {
-        self.admission_elapsed
-    }
-
-    pub const fn effects_elapsed(self) -> Duration {
-        self.effects_elapsed
-    }
-}
-
-pub(super) struct ComputeRasterProbe {
-    pub(super) ordinal: u64,
-    pub(super) batch: ComputeRasterBatch,
-    pub(super) extent: TriangleTargetExtent,
-    pub(super) resident_bytes: Vec<u8>,
-    pub(super) triangles: Box<[ComputeCoverageTriangle]>,
-    pub(super) tmem: TmemGpuProjection,
-    pub(super) tile: TileBindingParams,
-    pub(super) expected_bytes: Vec<u8>,
-}
-
-/// Replay-only proof vehicle for the task transport: every packet must add
-/// at least one complete probe, and every probe must begin with the exact
-/// bytes produced by its predecessor. Those constraints make the retained
-/// checkpoint limits real packet boundaries rather than a synthetic stream.
-pub(super) struct ComputeRasterCheckpointProbe {
-    pub(super) probes: Vec<ComputeRasterProbe>,
-    pub(super) checkpoint_limits: Vec<usize>,
-    pub(super) packet_count: usize,
-    pub(super) restore_probe_enabled: bool,
-}
-
-impl ComputeRasterCheckpointProbe {
-    pub(super) fn new(restore_probe_enabled: bool) -> Self {
-        Self {
-            probes: Vec::new(),
-            checkpoint_limits: Vec::new(),
-            packet_count: 0,
-            restore_probe_enabled,
-        }
-    }
-
-    pub(super) fn push_packet(
-        &mut self,
-        packet: Vec<ComputeRasterProbe>,
-        has_target_write: bool,
-    ) -> Result<(), WgpuRawDpcExecutionError> {
-        if packet.is_empty() {
-            if has_target_write {
-                return Err(
-                    WgpuRawDpcExecutionError::ComputeRasterCheckpointPacketIneligible {
-                        packet: self.packet_count,
-                    },
-                );
-            }
-            self.packet_count += 1;
-            return Ok(());
-        }
-        for (index, probe) in packet.iter().enumerate() {
-            let previous = if index == 0 {
-                self.probes.last()
-            } else {
-                Some(&packet[index - 1])
-            };
-            if let Some(previous) = previous {
-                if probe.extent != previous.extent
-                    || probe.batch.target() != previous.batch.target()
-                    || probe.resident_bytes != previous.expected_bytes
-                {
-                    return Err(
-                        WgpuRawDpcExecutionError::ComputeRasterCheckpointDiscontinuity {
-                            previous_ordinal: previous.ordinal,
-                            ordinal: probe.ordinal,
-                        },
-                    );
-                }
-            }
-        }
-        self.probes.extend(packet);
-        self.checkpoint_limits.push(self.probes.len());
-        self.packet_count += 1;
-        Ok(())
-    }
-}
-
-pub(super) struct ComputeRasterDispatch {
-    pub(super) batch: ComputeRasterBatch,
-    pub(super) extent: TriangleTargetExtent,
-    pub(super) triangles: Box<[ComputeCoverageTriangle]>,
-    pub(super) tmem: TmemGpuProjection,
-    pub(super) tile: TileBindingParams,
-}
-
-pub(super) struct ComputeRasterProbeBuilder {
-    pub(super) batch: ComputeRasterBatchBuilder,
-    pub(super) extent: TriangleTargetExtent,
-    pub(super) resident_bytes: Vec<u8>,
-    pub(super) triangles: Vec<ComputeCoverageTriangle>,
-    pub(super) shared_tmem_identity: Option<crate::TmemSnapshotIdentity>,
-    pub(super) shared_tmem: Option<TmemGpuProjection>,
-    pub(super) shared_tile: Option<TileBindingParams>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ComputeRasterProbePush {
-    Admitted,
-    SplitDispatch,
-    Refused(ComputeRasterAdmissionRefusal),
-}
-
-impl ComputeRasterProbeBuilder {
-    pub(super) fn new(candidate: &CandidateColorTarget, resident_bytes: Vec<u8>) -> Self {
-        let key = candidate.key();
-        Self {
-            batch: ComputeRasterBatchBuilder::new(key, candidate.generation()),
-            extent: TriangleTargetExtent {
-                width: key.extent().width(),
-                height: key.extent().height(),
-            },
-            resident_bytes,
-            triangles: Vec::new(),
-            shared_tmem_identity: None,
-            shared_tmem: None,
-            shared_tile: None,
-        }
-    }
-
-    pub(super) fn push<S: crate::TmemByteSource + ?Sized>(
-        &mut self,
-        collector: &ExecutionCollector<'_>,
-        candidate: &CandidateColorTarget,
-        index: CommandIndex,
-        tmem: &S,
-    ) -> Result<ComputeRasterProbePush, WgpuRawDpcExecutionError> {
-        let scheduled = &collector.plan.raw_triangle_commands[index];
-        let draw = &collector.plan.triangles[scheduled.triangle_index].draw;
-        let triangle = decode_scheduled_raw_triangle(collector, index)?;
-        let program = match ComputeRasterProgramKey::try_admit(
-            candidate.key(),
-            draw.combine_params,
-            draw.other_mode,
-            triangle.flags().textured(),
-        ) {
-            Ok(program) => program,
-            Err(reason) => return Ok(ComputeRasterProbePush::Refused(reason)),
-        };
-        let accesses = scheduled_raw_triangle_accesses(collector, candidate, index)?;
-        let identity = crate::TmemByteSource::snapshot(tmem);
-        let projection = crate::project_tmem(tmem);
-        let tile = draw
-            .tile_binding
-            .with_lut_mode(draw.other_mode.texture_lut_mode());
-        if self
-            .shared_tmem_identity
-            .is_some_and(|shared| shared != identity)
-            || self.shared_tmem.is_some_and(|shared| shared != projection)
-            || self.shared_tile.is_some_and(|shared| shared != tile)
-        {
-            return Ok(ComputeRasterProbePush::SplitDispatch);
-        }
-        let admission = match ComputeRasterDrawAdmission::try_new(
-            candidate.key(),
-            draw.scissor,
-            scheduled.command_index,
-            scheduled.triangle_index.get(),
-            program,
-            identity,
-            accesses,
-        ) {
-            Ok(admission) => admission,
-            Err(reason) => return Ok(ComputeRasterProbePush::Refused(reason)),
-        };
-        if let Err(reason) = self.batch.push(admission) {
-            return Ok(ComputeRasterProbePush::Refused(reason));
-        }
-        self.shared_tmem_identity = Some(identity);
-        self.shared_tmem = Some(projection);
-        self.shared_tile = Some(tile);
-        self.triangles.push(
-            ComputeCoverageTriangle::from_raw(triangle)
-                .with_material(draw.env_color, draw.prim_color)
-                .with_program(program.shader_id()),
-        );
-        Ok(ComputeRasterProbePush::Admitted)
-    }
-
-    pub(super) fn finish_dispatch(self) -> Option<(ComputeRasterDispatch, Vec<u8>)> {
-        Some((
-            ComputeRasterDispatch {
-                batch: self.batch.finish().ok()?,
-                extent: self.extent,
-                triangles: self.triangles.into_boxed_slice(),
-                tmem: self.shared_tmem?,
-                tile: self.shared_tile?,
-            },
-            self.resident_bytes,
-        ))
-    }
-
-    pub(super) fn finish(
-        self,
-        ordinal: u64,
-        expected_bytes: Vec<u8>,
-    ) -> Option<ComputeRasterProbe> {
-        let (dispatch, resident_bytes) = self.finish_dispatch()?;
-        Some(ComputeRasterProbe {
-            ordinal,
-            batch: dispatch.batch,
-            extent: dispatch.extent,
-            resident_bytes,
-            triangles: dispatch.triangles,
-            tmem: dispatch.tmem,
-            tile: dispatch.tile,
-            expected_bytes,
-        })
-    }
-}
-
-pub(super) fn retain_compute_probe_draw<S: crate::TmemByteSource + ?Sized>(
-    builder: &mut Option<ComputeRasterProbeBuilder>,
-    collector: &ExecutionCollector<'_>,
-    candidate: &CandidateColorTarget,
-    index: CommandIndex,
-    tmem: &S,
-    resident_before: &[u8],
-) -> Result<Option<ComputeRasterProbeBuilder>, WgpuRawDpcExecutionError> {
-    if let Some(active) = builder.as_mut() {
-        if active.push(collector, candidate, index, tmem)? == ComputeRasterProbePush::Admitted {
-            return Ok(None);
-        }
-    }
-    let previous = builder.take();
-    let mut next = ComputeRasterProbeBuilder::new(candidate, resident_before.to_vec());
-    if next.push(collector, candidate, index, tmem)? == ComputeRasterProbePush::Admitted {
-        *builder = Some(next);
-    }
-    Ok(previous)
-}
-
-pub(super) fn flush_compute_probe(
-    builder: &mut Option<ComputeRasterProbeBuilder>,
-    ordinal: u64,
-    expected_bytes: &[u8],
-    probes: &mut Vec<ComputeRasterProbe>,
-) {
-    let Some(builder) = builder.take() else {
-        return;
-    };
-    push_finished_compute_probe(builder, ordinal, expected_bytes, probes);
-}
-
-pub(super) fn push_finished_compute_probe(
-    builder: ComputeRasterProbeBuilder,
-    ordinal: u64,
-    expected_bytes: &[u8],
-    probes: &mut Vec<ComputeRasterProbe>,
-) {
-    if let Some(probe) = builder.finish(ordinal, expected_bytes.to_vec()) {
-        probes.push(probe);
-    }
-}
-
-pub(super) fn validate_compute_probe_output(
-    first_probe: &ComputeRasterProbe,
-    last_probe: &ComputeRasterProbe,
-    actual_bytes: &[u8],
-) -> Result<(), WgpuRawDpcExecutionError> {
-    if actual_bytes.len() != last_probe.expected_bytes.len() {
-        return Err(WgpuRawDpcExecutionError::ComputeRasterProbeLength {
-            expected: last_probe.expected_bytes.len(),
-            actual: actual_bytes.len(),
-        });
-    }
-    let Some(byte) = actual_bytes
-        .iter()
-        .zip(&last_probe.expected_bytes)
-        .position(|(actual, expected)| actual != expected)
-    else {
-        return Ok(());
-    };
-    let pixel = byte / 2;
-    let pair = pixel * 2;
-    let expected = u16::from_be_bytes([
-        last_probe.expected_bytes[pair],
-        last_probe.expected_bytes[pair + 1],
-    ]);
-    let actual = u16::from_be_bytes([actual_bytes[pair], actual_bytes[pair + 1]]);
-    let first_draw = first_probe
-        .batch
-        .draws()
-        .first()
-        .expect("a sealed compute batch contains at least one draw");
-    let last_draw = last_probe
-        .batch
-        .draws()
-        .last()
-        .expect("a sealed compute batch contains at least one draw");
-    Err(WgpuRawDpcExecutionError::ComputeRasterProbeMismatch {
-        ordinal: first_probe.ordinal,
-        first_program: first_draw.program().words(),
-        last_program: last_draw.program().words(),
-        first_command_index: first_draw.command_index(),
-        last_command_index: last_draw.command_index(),
-        first_triangle_index: first_draw.triangle_index(),
-        last_triangle_index: last_draw.triangle_index(),
-        x: pixel as u32 % last_probe.extent.width,
-        y: pixel as u32 / last_probe.extent.width,
-        expected,
-        actual,
-    })
-}
-
 /// Threshold for evicting committed color targets. The registry can stay
 /// above it after a large transaction. A new disjoint key evicts
 /// the least recently installed resident that is committed to RDRAM and not
@@ -887,7 +508,6 @@ pub(super) struct PendingFillPublication {
     /// submission's `BackendEffectReport`, in journal order.
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) cpu_phase_attributed: bool,
-    pub(super) exact_physical_coverage: bool,
     pub(super) execution_backend: ColorExecutionBackend,
 }
 
@@ -895,7 +515,6 @@ pub(super) struct PendingFillPublication {
 pub(super) enum PublishedVisualTargetMarker {
     Exact(ColorTargetKey),
     NoColorTarget,
-    ComputeCoverageUnavailable,
 }
 
 pub(super) enum PendingColorPublication {
@@ -916,7 +535,7 @@ impl PendingColorPublication {
     pub(super) fn full(&self) -> &InitializedCandidateColorTarget {
         match self {
             Self::Full(initialized) => initialized,
-            Self::Sparse(_) => panic!("a sparse CPU checkpoint cannot enter a compute segment"),
+            Self::Sparse(_) => panic!("a sparse CPU checkpoint has no full target"),
             Self::DeferredGpuResident(_) => {
                 panic!("a deferred GPU-resident color target has no materialized host buffer")
             }
@@ -1151,15 +770,7 @@ impl WgpuBackend {
         Ok((backend, session))
     }
 
-    /// Construct a backend whose probe/diagnostic policy is the host's,
-    /// rather than the documented defaults `try_new` uses.
-    ///
-    /// This is the seam `fn64-shell` uses: it resolves one process-wide
-    /// `Knobs` (flag > `fn64.toml` > `FN64_*` compat > default) and hands the
-    /// wgpu slice of it here. Before task 2.2b this crate read those seven
-    /// variables itself, at construction, with no way for a caller to state
-    /// the policy except by mutating the process environment -- which no test
-    /// could do safely in a shared-process test binary.
+    /// Construct a backend with host-supplied diagnostics and readback policy.
     ///
     /// Post-VI fields are what a display shows: the VI's horizontal guard
     /// bands are black
@@ -1198,9 +809,6 @@ impl WgpuBackend {
                 #[cfg(feature = "host-gpu-tests")]
                 collected_geometry_span: None,
                 probes,
-                compute_raster_checkpoint_probe: None,
-                compute_raster_probe_receipt: None,
-                compute_raster_replace_receipt: None,
                 task_cpu_phase_census: None,
                 last_task_batch_execution_mechanism: None,
                 last_published_visual_target: None,
@@ -1474,124 +1082,6 @@ impl WgpuBackend {
         self.presented_source_field = None;
         self.presented_post_vi_field = None;
         self.presented_field = None;
-    }
-
-    /// Consume the most recent game-derived compute-raster probe timing.
-    /// `None` means either probing is disabled or the last packet was not
-    /// one closed hottest-state batch.
-    pub fn take_compute_raster_probe_receipt(&mut self) -> Option<ComputeRasterProbeReceipt> {
-        self.compute_raster_probe_receipt.take()
-    }
-
-    /// Diagnostic replay control. It changes only whether an additional
-    /// CPU/compute differential is collected; production pixels and the CPU
-    /// execution path are unchanged.
-    pub fn set_compute_raster_probe_enabled(&mut self, enabled: bool) {
-        self.probes.compute_raster_probe_enabled = enabled;
-        self.compute_raster_probe_receipt = None;
-    }
-
-    /// Selects ordered on-device chaining for the diagnostic compute probe.
-    /// Enabling this does not enable probing by itself.
-    pub fn set_compute_raster_chain_probe_enabled(&mut self, enabled: bool) {
-        self.probes.compute_raster_chain_probe_enabled = enabled;
-        self.compute_raster_probe_receipt = None;
-    }
-
-    /// Begin an offline task-window checkpoint differential. Normal CPU
-    /// execution, guest commits, and publication remain packet-local; only
-    /// the additional compute fixtures are retained until `finish`.
-    pub fn begin_compute_raster_checkpoint_probe(&mut self) {
-        assert!(
-            self.compute_raster_checkpoint_probe.is_none(),
-            "compute-raster checkpoint probe already active"
-        );
-        let restore_probe_enabled = self.probes.compute_raster_probe_enabled;
-        self.probes.compute_raster_probe_enabled = true;
-        self.compute_raster_probe_receipt = None;
-        self.compute_raster_checkpoint_probe =
-            Some(ComputeRasterCheckpointProbe::new(restore_probe_enabled));
-    }
-
-    /// Submit the retained task window once and compare the GPU target at
-    /// every original packet boundary with that packet's CPU-produced bytes.
-    pub fn finish_compute_raster_checkpoint_probe(
-        &mut self,
-    ) -> Result<ComputeRasterProbeReceipt, RenderError> {
-        let retained = self
-            .compute_raster_checkpoint_probe
-            .take()
-            .expect("compute-raster checkpoint probe is not active");
-        self.probes.compute_raster_probe_enabled = retained.restore_probe_enabled;
-        let first = retained
-            .probes
-            .first()
-            .expect("an active checkpoint probe accepted at least one packet");
-        let dispatches: Vec<_> = retained
-            .probes
-            .iter()
-            .map(|probe| ComputeHotColorDispatch {
-                triangles: &probe.triangles,
-                tmem: &probe.tmem,
-                tile: probe.tile,
-                first_row: 0,
-                row_count: probe.extent.height,
-                first_column: 0,
-                column_count: probe.extent.width,
-            })
-            .collect();
-        let pipeline = self
-            .triangle_pipeline
-            .as_mut()
-            .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)
-            .map_err(RenderError::from)?;
-        let started = Instant::now();
-        let outputs = pipeline
-            .compute_triangle_hot_color_chain_checkpoints(
-                first.extent,
-                &first.resident_bytes,
-                &dispatches,
-                &retained.checkpoint_limits,
-            )
-            .map_err(WgpuRawDpcExecutionError::TriangleDraw)
-            .map_err(RenderError::from)?;
-        let mut outputs = ExactCheckpointImages::try_new(outputs, retained.checkpoint_limits.len())
-            .map_err(RenderError::from)?;
-        for &limit in &retained.checkpoint_limits {
-            let actual = outputs.take_next();
-            let last = &retained.probes[limit - 1];
-            validate_compute_probe_output(first, last, &actual).map_err(RenderError::from)?;
-        }
-        outputs.finish();
-        let elapsed = started.elapsed();
-        let draw_count = retained.probes.iter().try_fold(0u32, |count, probe| {
-            count.checked_add(u32::try_from(probe.batch.draws().len()).ok()?)
-        });
-        Ok(ComputeRasterProbeReceipt {
-            submission_count: 1,
-            batch_count: u32::try_from(retained.probes.len())
-                .expect("bounded checkpoint batch count fits u32"),
-            draw_count: draw_count.expect("bounded checkpoint draw count fits u32"),
-            target_pixels: first.extent.width * first.extent.height,
-            admission_elapsed: Duration::ZERO,
-            elapsed,
-            effects_elapsed: Duration::ZERO,
-        })
-    }
-
-    /// Selects the transaction-integrated compute replacement for eligible
-    /// packets. It remains an explicit A/B control until live certification.
-    pub fn set_compute_raster_replace_enabled(&mut self, enabled: bool) {
-        self.probes.compute_raster_replace_enabled = enabled;
-        self.compute_raster_replace_receipt = None;
-    }
-
-    pub fn take_compute_raster_replace_receipt(&mut self) -> Option<ComputeRasterProbeReceipt> {
-        self.compute_raster_replace_receipt.take()
-    }
-
-    pub fn set_task_compute_raster_enabled(&mut self, enabled: bool) {
-        self.probes.task_compute_raster_enabled = enabled;
     }
 
     pub fn set_task_cpu_color_batch_enabled(&mut self, enabled: bool) {
@@ -3571,44 +3061,33 @@ impl RawDpcBackend for WgpuBackend {
         }
         let project_geometry = geometry.as_ref().is_some_and(|plan| plan.draws());
         let dump_native_textures = self.geometry.control().texture_dump_enabled();
-        let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
-            && !self.probes.compute_raster_replace_enabled
-            && !self.probes.compute_raster_probe_enabled;
+        let use_gpu_rdp_raster = self.triangle_pipeline.is_some();
         if use_gpu_rdp_raster {
             self.ensure_rdp_raster_session()
                 .expect("triangle_pipeline.is_some() guarantees GPU RDP session creation");
         }
-        let replacement_pipeline = if self.probes.compute_raster_replace_enabled {
-            self.triangle_pipeline.as_deref_mut()
-        } else {
-            None
-        };
         let rdp_raster_session = if use_gpu_rdp_raster {
             self.rdp_raster_session.as_mut()
         } else {
             None
         };
-        let (prepared, triangles, pending, draw_tmem, mut compute_probes, replacement_receipt) =
-            execute_raw_dpc_inner(
-                &mut self.coordinator,
-                bound,
-                self.raw_dpc_carry_in_before_last_plan
-                    .unwrap_or_else(|| RawDpcCarryIn::capture(&self.rdp_state)),
-                &mut self.color_targets,
-                self.configured_target_extent,
-                self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
-                self.probes.compute_raster_probe_enabled,
-                self.probes.compute_raster_replace_enabled,
-                replacement_pipeline,
-                None,
-                None,
-                None,
-                rdp_raster_session,
-                self.probes.dpc_readback_mode,
-                None,
-                None,
-            )
-            .map_err(RenderError::from)?;
+        let (prepared, triangles, pending, draw_tmem) = execute_raw_dpc_inner(
+            &mut self.coordinator,
+            bound,
+            self.raw_dpc_carry_in_before_last_plan
+                .unwrap_or_else(|| RawDpcCarryIn::capture(&self.rdp_state)),
+            &mut self.color_targets,
+            self.configured_target_extent,
+            self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
+            None,
+            None,
+            None,
+            rdp_raster_session,
+            self.probes.dpc_readback_mode,
+            None,
+            None,
+        )
+        .map_err(RenderError::from)?;
 
         if dump_native_textures {
             Self::enqueue_native_draws_for_texture_dump(
@@ -3641,107 +3120,6 @@ impl RawDpcBackend for WgpuBackend {
                 geometry_trace::NONE,
             );
         }
-        self.compute_raster_probe_receipt = None;
-        self.compute_raster_replace_receipt = replacement_receipt;
-        if let Some(checkpoint) = self.compute_raster_checkpoint_probe.as_mut() {
-            checkpoint
-                .push_packet(core::mem::take(&mut compute_probes), pending.is_some())
-                .map_err(RenderError::from)?;
-        }
-        let mut probe_elapsed = Duration::ZERO;
-        let mut probe_draws = 0u32;
-        let mut probe_pixels = 0u32;
-        let mut probe_batches = 0u32;
-        for probe in &compute_probes {
-            probe_batches += 1;
-            probe_draws += u32::try_from(probe.batch.draws().len())
-                .expect("bounded raw-DPC draw count fits u32");
-            probe_pixels += probe.extent.width * probe.extent.height;
-        }
-        if !compute_probes.is_empty() {
-            let pipeline = self
-                .triangle_pipeline
-                .as_mut()
-                .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)
-                .map_err(RenderError::from)?;
-            let started = Instant::now();
-            if self.probes.compute_raster_chain_probe_enabled {
-                let first = &compute_probes[0];
-                for (batch, probe) in compute_probes.iter().enumerate().skip(1) {
-                    if probe.ordinal != first.ordinal
-                        || probe.extent.width != first.extent.width
-                        || probe.extent.height != first.extent.height
-                        || probe.batch.target() != first.batch.target()
-                        || probe.batch.generation() != first.batch.generation()
-                    {
-                        return Err(RenderError::from(
-                            WgpuRawDpcExecutionError::ComputeRasterProbeChainIncompatible {
-                                ordinal: first.ordinal,
-                                batch,
-                            },
-                        ));
-                    }
-                }
-                let dispatches: Vec<_> = compute_probes
-                    .iter()
-                    .map(|probe| ComputeHotColorDispatch {
-                        triangles: &probe.triangles,
-                        tmem: &probe.tmem,
-                        tile: probe.tile,
-                        first_row: 0,
-                        row_count: probe.extent.height,
-                        first_column: 0,
-                        column_count: probe.extent.width,
-                    })
-                    .collect();
-                let actual = pipeline
-                    .compute_triangle_hot_color_chain(
-                        first.extent,
-                        &first.resident_bytes,
-                        &dispatches,
-                    )
-                    .map_err(WgpuRawDpcExecutionError::TriangleDraw)
-                    .map_err(RenderError::from)?;
-                validate_compute_probe_output(
-                    first,
-                    compute_probes.last().expect("non-empty probe chain"),
-                    &actual,
-                )
-                .map_err(RenderError::from)?;
-            } else {
-                let inputs: Vec<_> = compute_probes
-                    .iter()
-                    .map(|probe| ComputeHotColorBatch {
-                        extent: probe.extent,
-                        resident_bytes: &probe.resident_bytes,
-                        triangles: &probe.triangles,
-                        tmem: &probe.tmem,
-                        tile: probe.tile,
-                    })
-                    .collect();
-                let outputs = pipeline
-                    .compute_triangle_hot_color_batches(&inputs)
-                    .map_err(WgpuRawDpcExecutionError::TriangleDraw)
-                    .map_err(RenderError::from)?;
-                for (probe, actual) in compute_probes.iter().zip(outputs) {
-                    validate_compute_probe_output(probe, probe, &actual)
-                        .map_err(RenderError::from)?;
-                }
-            }
-            probe_elapsed = started.elapsed();
-        }
-        if probe_batches != 0 {
-            self.compute_raster_probe_receipt = Some(ComputeRasterProbeReceipt {
-                submission_count: 1,
-                batch_count: probe_batches,
-                draw_count: probe_draws,
-                target_pixels: probe_pixels,
-                admission_elapsed: Duration::ZERO,
-                elapsed: probe_elapsed,
-                effects_elapsed: Duration::ZERO,
-            });
-        }
-
         // **The GPU triangle draw is diagnostic, and it is 65% of this
         // backend's frame time.**
         //
@@ -3848,11 +3226,7 @@ impl RawDpcBackend for WgpuBackend {
         // Resident bytes and coverage are `Arc`-backed copy-on-write, so
         // cloning the registry for task-private execution copies 0 framebuffer
         // payload bytes.
-        let registry_clone_bytes = 0;
-        let mut private_color_targets =
-            task_compute_census::timed_registry_clone(registry_clone_bytes, || {
-                self.color_targets.clone()
-            });
+        let mut private_color_targets = self.color_targets.clone();
         let mut pending_publications = VecDeque::new();
         let mut deferred_draws = Vec::with_capacity(bounds.len());
         let mut prepared_geometry = Vec::new();
@@ -3895,12 +3269,8 @@ impl RawDpcBackend for WgpuBackend {
                 .collect()
         });
         let geometry_for = |submission| geometry_plans.as_ref()?.get(&submission).cloned();
-        let mut compute_members = 0usize;
-        let mut cpu_members = 0usize;
         {
             let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
-                && !self.probes.compute_raster_replace_enabled
-                && !self.probes.compute_raster_probe_enabled
                 && (self.probes.dpc_readback_mode == crate::DpcReadbackMode::DeferredGpuResident
                     || !self.probes.task_cpu_color_batch_enabled);
             if use_gpu_rdp_raster {
@@ -3909,367 +3279,169 @@ impl RawDpcBackend for WgpuBackend {
             }
             let mut task_gpu_coherence = TaskBatchGpuCoherence::default();
             let mut batch = self.coordinator.begin_execution_batch();
-            let mut members = bounds
-                .into_iter()
-                .zip(planned_batch.members)
-                .map(|(bound, member)| {
-                    (
-                        bound,
-                        member.carry_in,
-                        TaskMemberDispatch::Planned(member.execution),
-                    )
-                })
-                .peekable();
-            let mut retry_as_cpu = None;
-            while let Some((bound, carry_in, dispatch)) =
-                retry_as_cpu.take().or_else(|| members.next())
-            {
-                if dispatch == TaskMemberDispatch::Planned(PlannedTaskExecution::ComputeCandidate)
-                    && self.probes.task_compute_raster_enabled
-                {
-                    if ordered_cpu_color_batch.tail.is_some() {
-                        ordered_cpu_color_batch
-                            .flush(private_color_targets.as_mut().expect(
-                                "an ordered CPU color accumulator implies a private registry",
-                            ))
-                            .map_err(WgpuRawDpcExecutionError::Target)
-                            .map_err(RenderError::from)?;
-                    }
-                    let segment_started = task_compute_census::segment_started();
-                    let mut color_batch = ColorTargetExecutionBatch::new();
-                    let mut staged_segment = Vec::new();
-                    let mut next = Some((bound, carry_in));
-                    loop {
-                        let (bound, carry_in) = next.take().expect("compute segment member exists");
-                        let physical = staged_segment
-                            .iter()
-                            .rev()
-                            .find_map(|member: &StagedRawDpcMember| match &member.outcome {
-                                StagedOutcome::DeferredMixedColorAndTmem { tmem, .. } => {
-                                    Some(tmem.physical())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| batch.physical());
-                        let geometry_plan = geometry_for(bound.submission());
-                        let project_geometry =
-                            geometry_plan.as_ref().is_some_and(|plan| plan.draws());
-                        let dump_native_textures = self.geometry.control().texture_dump_enabled();
-                        let disposition = admit_task_compute_member(
-                            &batch,
-                            Some(physical),
-                            bound,
-                            carry_in,
-                            &mut private_color_targets,
-                            self.configured_target_extent,
-                            project_geometry || dump_native_textures,
-                            &mut color_batch,
-                            &mut guest_read_pool,
-                            &pending_publications,
-                        )
-                        .map_err(RenderError::from)?;
-                        let staged = match disposition {
-                            TaskComputeDisposition::Compute(ComputeEligibleTaskMember(staged)) => {
-                                staged
-                            }
-                            TaskComputeDisposition::Cpu { bound, reason } => {
-                                retry_as_cpu =
-                                    Some((bound, carry_in, TaskMemberDispatch::Cpu(reason)));
-                                break;
-                            }
-                        };
-                        staged_segment.push(staged);
-                        next = match members.peek() {
-                            Some((
-                                _,
-                                _,
-                                TaskMemberDispatch::Planned(PlannedTaskExecution::ComputeCandidate),
-                            )) => {
-                                let (bound, carry_in, _) =
-                                    members.next().expect("peeked compute member disappeared");
-                                Some((bound, carry_in))
-                            }
-                            _ => None,
-                        };
-                        if next.is_none() {
-                            break;
-                        }
-                    }
-                    if staged_segment.is_empty() {
-                        continue;
-                    }
-                    let pipeline = self
-                        .triangle_pipeline
-                        .as_deref_mut()
-                        .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)
-                        .map_err(RenderError::from)?;
-                    let segment_members = staged_segment.len();
-                    let program_attribution = task_compute_census::wants_program_attribution()
-                        .then(|| compute_segment_program_attribution(&staged_segment));
-                    let completed_segment =
-                        complete_deferred_compute_segment(&mut batch, pipeline, staged_segment)
-                            .map_err(RenderError::from)?;
-                    let compute_elapsed = task_compute_census::record_segment(
-                        segment_members,
-                        program_attribution,
-                        segment_started,
-                    );
-                    if let Some(task) = task_cpu_phase_census.as_mut() {
-                        task.record_compute_segment(compute_elapsed);
-                    }
-                    compute_members += segment_members;
-                    let mut completed = completed_segment.iter();
-                    let first = completed
-                        .next()
-                        .expect("a staged compute segment completes at least one member");
-                    let mut shadow_segment =
-                        CompletedTaskColorSegment::new(first.pending.color.full());
-                    for member in completed {
-                        shadow_segment
-                            .append(member.pending.color.full())
-                            .map_err(WgpuRawDpcExecutionError::Target)
-                            .map_err(RenderError::from)?;
-                    }
-                    // `shadow_segment` has already validated every generation
-                    // edge. Its full tail bytes are copied into the private
-                    // registry only when another task member can consume
-                    // them. A terminal segment's pending publications own all
-                    // checkpoint images through `ExactCheckpointImages`; the
-                    // private shadow has no remaining reader.
-                    if retry_as_cpu.is_some() || members.peek().is_some() {
-                        task_compute_census::timed_shadow_clone(0, || {
-                            private_color_targets
-                                .as_mut()
-                                .expect("a staged color completion built the private registry")
-                                .commit_task_shadow_segment(
-                                    shadow_segment,
-                                    completed_segment.iter().flat_map(|member| {
-                                        member.pending.guest_writes.iter().copied()
-                                    }),
-                                )
-                        })
-                        .map_err(WgpuRawDpcExecutionError::Target)
-                        .map_err(RenderError::from)?;
-                    }
-                    for completed in completed_segment {
-                        let submission = completed.prepared.submission();
-                        let geometry_plan = geometry_for(submission);
-                        if let Some((triangles, tmem)) = completed.presentation_draws {
-                            let project_geometry =
-                                geometry_plan.as_ref().is_some_and(|plan| plan.draws());
-                            if self.geometry.control().texture_dump_enabled() {
-                                Self::enqueue_native_draws_for_texture_dump(
-                                    &self.geometry.control().texture_pack(),
-                                    &triangles,
-                                    Some(&tmem),
-                                    batch.physical(),
-                                );
-                            }
-                            if geometry_plan.is_some() {
-                                prepared_geometry.extend(self.geometry.prepare(
-                                    geometry_plan,
-                                    submission,
-                                    Cow::Owned(triangles),
-                                    project_geometry.then_some(Cow::Owned(tmem)),
-                                ));
-                            }
-                        } else if geometry_plan.as_ref().is_some_and(|plan| !plan.draws()) {
-                            // Fill/clear-only compute packets still advance
-                            // presentation geometry histories and depth clears.
-                            prepared_geometry.extend(self.geometry.prepare(
-                                geometry_plan,
-                                submission,
-                                Cow::Borrowed(&[]),
-                                None,
-                            ));
-                        } else if let Some(plan) = geometry_plan {
-                            geometry_trace::producer(
-                                &submission,
-                                GeometryEvent::MissingInput,
-                                None,
-                                plan.triangles() as u64,
-                                geometry_trace::NONE,
-                            );
-                        }
-                        pending_publications.push_back(completed.pending);
-                        // The compute checkpoint already rasterized this member.
-                        deferred_draws.push(None);
-                        prepared.push(completed.prepared);
-                    }
+            let member_count = bounds.len();
+            for (bound, member) in bounds.into_iter().zip(planned_batch.members) {
+                let carry_in = member.carry_in;
+                let reason = member.execution;
+                let ordinal = bound.ordinal();
+                let cpu_started = (slow_task.is_some()
+                    || task_cpu_phase_census::wants_member_clock())
+                .then(Instant::now);
+                let ordered_cpu_batch = (self.probes.task_cpu_color_batch_enabled
+                    && !use_gpu_rdp_raster)
+                    .then_some(&mut ordered_cpu_color_batch);
+                let geometry = geometry_for(bound.submission());
+                let project_geometry = geometry.as_ref().is_some_and(|plan| plan.draws());
+                let dump_native_textures = self.geometry.control().texture_dump_enabled();
+                let rdp_raster_session = if use_gpu_rdp_raster && ordered_cpu_batch.is_none() {
+                    self.rdp_raster_session.as_mut()
                 } else {
-                    cpu_members += 1;
-                    let reason = match dispatch {
-                        TaskMemberDispatch::Planned(PlannedTaskExecution::Cpu(reason)) => {
-                            TaskComputeCpuReason::Planned(reason)
-                        }
-                        TaskMemberDispatch::Planned(PlannedTaskExecution::ComputeCandidate) => {
-                            TaskComputeCpuReason::ComputeDisabled
-                        }
-                        TaskMemberDispatch::Cpu(reason) => reason,
-                    };
-                    let ordinal = bound.ordinal();
-                    let cpu_started = task_compute_census::cpu_started(slow_task.is_some());
-                    let ordered_cpu_batch = (self.probes.task_cpu_color_batch_enabled
-                        && !use_gpu_rdp_raster)
-                        .then_some(&mut ordered_cpu_color_batch);
-                    let geometry = geometry_for(bound.submission());
-                    let project_geometry = geometry.as_ref().is_some_and(|plan| plan.draws());
-                    let dump_native_textures = self.geometry.control().texture_dump_enabled();
-                    let rdp_raster_session = if use_gpu_rdp_raster && ordered_cpu_batch.is_none() {
-                        self.rdp_raster_session.as_mut()
+                    None
+                };
+                let (member, triangles, pending, mut draw_tmem) = execute_raw_dpc_inner(
+                    &mut batch,
+                    bound,
+                    carry_in,
+                    &mut private_color_targets,
+                    self.configured_target_extent,
+                    self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
+                    Some(&mut guest_read_pool),
+                    ordered_cpu_batch,
+                    task_cpu_phase_census.as_mut(),
+                    rdp_raster_session,
+                    planned_batch.readback_mode,
+                    use_gpu_rdp_raster.then_some(&mut task_gpu_coherence),
+                    Some(&pending_publications),
+                )
+                .map_err(RenderError::from)?;
+                if attempted {
+                    self.prefix_policy
+                        .record(ordered_cpu_color_batch.prefix_reused);
+                    attempted = false;
+                }
+                ordered_cpu_color_batch.prefix = None;
+                if dump_native_textures {
+                    Self::enqueue_native_draws_for_texture_dump(
+                        &self.geometry.control().texture_pack(),
+                        &triangles,
+                        draw_tmem.as_deref(),
+                        batch.physical(),
+                    );
+                }
+                if geometry.is_some() {
+                    let tmem = if self.probes.project_gpu_tmem {
+                        draw_tmem.as_deref().map(Cow::Borrowed)
                     } else {
-                        None
+                        draw_tmem.take().map(Cow::Owned)
                     };
-                    let (member, triangles, pending, mut draw_tmem, _, _) = execute_raw_dpc_inner(
-                        &mut batch,
-                        bound,
-                        carry_in,
-                        &mut private_color_targets,
-                        self.configured_target_extent,
-                        self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
-                        false,
-                        false,
-                        None,
-                        Some(&mut guest_read_pool),
-                        ordered_cpu_batch,
+                    let tmem = tmem.or_else(|| {
+                        project_geometry.then(|| {
+                            Cow::Owned(vec![
+                                project_committed_tmem(batch.physical());
+                                triangles.len()
+                            ])
+                        })
+                    });
+                    prepared_geometry.extend(self.geometry.prepare(
+                        geometry,
+                        member.submission(),
+                        Cow::Borrowed(&triangles),
+                        tmem,
+                    ));
+                }
+                let cpu_phase_attributed = pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.cpu_phase_attributed);
+                let cpu_elapsed = cpu_started
+                    .map(|start| u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                if let Some(trace) = &mut slow_task {
+                    trace.record(
+                        prepared.len(),
+                        ordinal,
+                        reason,
+                        &carry_in,
+                        cpu_elapsed.expect("slow-member trace enables the member clock"),
+                    );
+                }
+                if let Some(task) = task_cpu_phase_census.as_mut() {
+                    task.record_member_total(cpu_phase_attributed, cpu_elapsed);
+                }
+                if let Some(pending) = pending {
+                    let mut pending = task_cpu_phase_census::timed(
                         task_cpu_phase_census.as_mut(),
-                        rdp_raster_session,
-                        planned_batch.readback_mode,
-                        use_gpu_rdp_raster.then_some(&mut task_gpu_coherence),
-                        Some(&pending_publications),
+                        pending.cpu_phase_attributed,
+                        task_cpu_phase_census::Phase::SparseCheckpoint,
+                        || ordered_cpu_color_batch.finish_member(pending),
                     )
+                    .map_err(WgpuRawDpcExecutionError::Target)
                     .map_err(RenderError::from)?;
-                    if attempted {
-                        self.prefix_policy.record(ordered_cpu_color_batch.prefix_reused);
-                        attempted = false;
-                    }
-                    ordered_cpu_color_batch.prefix = None;
-                    if dump_native_textures {
-                        Self::enqueue_native_draws_for_texture_dump(
-                            &self.geometry.control().texture_pack(),
-                            &triangles,
-                            draw_tmem.as_deref(),
-                            batch.physical(),
-                        );
-                    }
-                    if geometry.is_some() {
-                        let tmem = if self.probes.project_gpu_tmem {
-                            draw_tmem.as_deref().map(Cow::Borrowed)
-                        } else {
-                            draw_tmem.take().map(Cow::Owned)
-                        };
-                        let tmem = tmem.or_else(|| {
-                            project_geometry.then(|| {
-                                Cow::Owned(vec![
-                                    project_committed_tmem(batch.physical());
-                                    triangles.len()
-                                ])
-                            })
-                        });
-                        prepared_geometry.extend(self.geometry.prepare(
-                            geometry,
-                            member.submission(),
-                            Cow::Borrowed(&triangles),
-                            tmem,
-                        ));
-                    }
-                    let cpu_phase_attributed = pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.cpu_phase_attributed);
-                    let cpu_elapsed = task_compute_census::record_cpu(reason, cpu_started);
-                    if let Some(trace) = &mut slow_task {
-                        trace.record(
-                            prepared.len(),
-                            ordinal,
-                            reason,
-                            &carry_in,
-                            cpu_elapsed.expect("slow-member trace enables the member clock"),
-                        );
-                    }
-                    if let Some(task) = task_cpu_phase_census.as_mut() {
-                        task.record_member_total(cpu_phase_attributed, cpu_elapsed);
-                    }
-                    if let Some(pending) = pending {
-                        let mut pending = task_cpu_phase_census::timed(
-                            task_cpu_phase_census.as_mut(),
-                            pending.cpu_phase_attributed,
-                            task_cpu_phase_census::Phase::SparseCheckpoint,
-                            || ordered_cpu_color_batch.finish_member(pending),
-                        )
-                        .map_err(WgpuRawDpcExecutionError::Target)
-                        .map_err(RenderError::from)?;
-                        pending.readbacks = std::mem::take(&mut task_gpu_coherence.readbacks);
-                        if members.peek().is_some() && !matches!(pending.color, PendingColorPublication::Sparse(_)) {
-                            let shadow_registry = private_color_targets
-                                .as_mut()
-                                .expect("a staged color completion built the private registry");
-                            let mut writes = pending.guest_writes.as_slice();
-                            for (index, prior) in pending.prior_targets.iter().enumerate() {
-                                let (own, rest) = writes.split_at(pending.prior_target_write_counts[index]);
-                                writes = rest;
-                                task_compute_census::timed_shadow_clone(0, || {
-                                    shadow_registry.commit_task_shadow_segment(
-                                        CompletedTaskColorSegment::new(prior),
-                                        own.iter().copied(),
-                                    )
-                                })
+                    pending.readbacks = std::mem::take(&mut task_gpu_coherence.readbacks);
+                    if prepared.len() + 1 < member_count
+                        && !matches!(pending.color, PendingColorPublication::Sparse(_))
+                    {
+                        let shadow_registry = private_color_targets
+                            .as_mut()
+                            .expect("a staged color completion built the private registry");
+                        let mut writes = pending.guest_writes.as_slice();
+                        for (index, prior) in pending.prior_targets.iter().enumerate() {
+                            let (own, rest) =
+                                writes.split_at(pending.prior_target_write_counts[index]);
+                            writes = rest;
+                            shadow_registry
+                                .commit_task_shadow(prior, own.iter().copied())
                                 .map_err(WgpuRawDpcExecutionError::Target)
                                 .map_err(RenderError::from)?;
-                                if matches!(pending.color, PendingColorPublication::Full(_)) {
-                                    task_gpu_coherence.invalidate_overlapping(prior.key().range());
-                                }
-                            }
-                            match &pending.color {
-                                PendingColorPublication::Full(full) => {
-                                    task_compute_census::timed_shadow_clone(0, || {
-                                        shadow_registry.commit_task_shadow_segment(
-                                            CompletedTaskColorSegment::new(full),
-                                            writes.iter().copied(),
-                                        )
-                                    })
-                                    .map_err(WgpuRawDpcExecutionError::Target)
-                                    .map_err(RenderError::from)?;
-                                    if !matches!(pending.execution_backend, ColorExecutionBackend::GpuRdpRaster(_)) {
-                                        task_gpu_coherence.invalidate_overlapping(full.key().range());
-                                    }
-                                }
-                                PendingColorPublication::DeferredGpuResident(deferred) => {
-                                    shadow_registry
-                                        .commit_task_shadow_deferred(deferred, writes)
-                                        .map_err(WgpuRawDpcExecutionError::Target)
-                                        .map_err(RenderError::from)?;
-                                }
-                                PendingColorPublication::Sparse(_) => unreachable!("ordered CPU shadows flush separately"),
-                            }
-                            for depth in &pending.staged_depths {
-                                shadow_registry.publish_depth_surface(depth);
+                            if matches!(pending.color, PendingColorPublication::Full(_)) {
+                                task_gpu_coherence.invalidate_overlapping(prior.key().range());
                             }
                         }
-                        pending_publications.push_back(pending);
-                    } else {
-                        assert!(
-                            ordered_cpu_color_batch.active.is_none(),
-                            "an ordered CPU color member must produce publication authority"
-                        );
+                        match &pending.color {
+                            PendingColorPublication::Full(full) => {
+                                shadow_registry
+                                    .commit_task_shadow(full, writes.iter().copied())
+                                    .map_err(WgpuRawDpcExecutionError::Target)
+                                    .map_err(RenderError::from)?;
+                                if !matches!(
+                                    pending.execution_backend,
+                                    ColorExecutionBackend::GpuRdpRaster(_)
+                                ) {
+                                    task_gpu_coherence.invalidate_overlapping(full.key().range());
+                                }
+                            }
+                            PendingColorPublication::DeferredGpuResident(deferred) => {
+                                shadow_registry
+                                    .commit_task_shadow_deferred(deferred, writes)
+                                    .map_err(WgpuRawDpcExecutionError::Target)
+                                    .map_err(RenderError::from)?;
+                            }
+                            PendingColorPublication::Sparse(_) => {
+                                unreachable!("ordered CPU shadows flush separately")
+                            }
+                        }
+                        for depth in &pending.staged_depths {
+                            shadow_registry.publish_depth_surface(depth);
+                        }
                     }
-                    deferred_draws.push(Some((triangles, draw_tmem)));
-                    prepared.push(member);
+                    pending_publications.push_back(pending);
+                } else {
+                    assert!(
+                        ordered_cpu_color_batch.active.is_none(),
+                        "an ordered CPU color member must produce publication authority"
+                    );
                 }
+                deferred_draws.push((triangles, draw_tmem));
+                prepared.push(member);
             }
             batch.finish();
         }
-        debug_assert_eq!(compute_members + cpu_members, prepared.len());
         if let Some(trace) = slow_task {
-            trace.report(prepared.len(), cpu_members, |index| {
+            trace.report(prepared.len(), |index| {
                 (
                     prepared[index].submission(),
-                    deferred_draws[index]
-                        .as_ref()
-                        .map_or(&[], |(draws, _)| draws.as_slice()),
+                    deferred_draws[index].0.as_slice(),
                 )
             });
         }
-        task_compute_census::record_task(prepared.len(), cpu_members);
 
         if self.color_targets.is_none() {
             if let Some(private) = private_color_targets.as_ref() {
@@ -4280,7 +3452,7 @@ impl RawDpcBackend for WgpuBackend {
                 );
             }
         }
-        for (triangles, draw_tmem) in deferred_draws.into_iter().flatten() {
+        for (triangles, draw_tmem) in deferred_draws {
             if !triangles.is_empty() {
                 self.draw_admitted_triangles(triangles, draw_tmem, self.probes.project_gpu_tmem)
                     .map_err(RenderError::from)?;
@@ -4290,7 +3462,7 @@ impl RawDpcBackend for WgpuBackend {
         self.task_batch_pending_fill_publications = pending_publications;
         self.task_cpu_phase_census = task_cpu_phase_census;
         self.last_task_batch_execution_mechanism = Some(
-            fn64_render::RawDpcTaskBatchExecutionMechanism::try_new(cpu_members, compute_members)
+            fn64_render::RawDpcTaskBatchExecutionMechanism::try_new(prepared.len(), 0)
                 .expect("a successful raw-DPC task batch executes at least one member"),
         );
         Ok(prepared)
@@ -4494,11 +3666,6 @@ impl RawDpcBackend for WgpuBackend {
             PublishedVisualTargetMarker::Exact(key) => key,
             PublishedVisualTargetMarker::NoColorTarget => {
                 return Err(fn64_render::RawDpcVisualTargetSnapshotRefusal::NoPublishedColorTarget)
-            }
-            PublishedVisualTargetMarker::ComputeCoverageUnavailable => {
-                return Err(
-                    fn64_render::RawDpcVisualTargetSnapshotRefusal::ComputeCoverageUnavailable,
-                )
             }
         };
         // If the published target stayed GPU-resident under `DeferredGpuResident`,
@@ -4832,7 +3999,6 @@ impl RawDpcBackend for WgpuBackend {
                 pending.color,
                 PendingColorPublication::DeferredGpuResident(_)
             );
-            let exact_physical_coverage = pending.exact_physical_coverage;
             let execution_backend = pending.execution_backend;
             let prior_keys: Vec<ColorTargetKey> =
                 pending.prior_targets.iter().map(|p| p.key()).collect();
@@ -5231,11 +4397,7 @@ impl RawDpcBackend for WgpuBackend {
                         .record_scene_pipeline(shadow.pipeline_obs);
                 }
             }
-            if exact_physical_coverage {
-                PublishedVisualTargetMarker::Exact(target_key)
-            } else {
-                PublishedVisualTargetMarker::ComputeCoverageUnavailable
-            }
+            PublishedVisualTargetMarker::Exact(target_key)
         } else {
             self.committed_vi
                 .lock()

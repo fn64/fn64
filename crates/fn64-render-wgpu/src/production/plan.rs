@@ -566,7 +566,7 @@ pub(super) fn plan_raw_dpc_inner(
     (
         PlannedRawDpcSubmission,
         crate::RdpStateDelta,
-        PlannedTaskExecution,
+        PlannedTaskCpuReason,
         Option<super::presentation_geometry::MemberPlan>,
         Vec<ColorTargetKey>,
     ),
@@ -607,7 +607,7 @@ pub(super) fn plan_raw_dpc_inner(
         accesses,
     )
     .map_err(|error| format!("raw-DPC plan journal failed: {error}"))?;
-    let execution = classify_task_execution(decoded.commands(), durable_state);
+    let execution = classify_task_execution(decoded.commands());
 
     let (planned, delta) =
         raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::AdmitAndSeal, || {
@@ -793,15 +793,12 @@ pub(super) fn validate_geometry_after_clear(
 
 pub(super) fn classify_task_execution(
     commands: &[crate::DecodedRawDpcCommand],
-    durable_state: &RdpState,
-) -> PlannedTaskExecution {
+) -> PlannedTaskCpuReason {
     let has_raw_triangle = commands
         .iter()
         .any(|command| matches!(command.kind(), crate::RawDpcCommandKind::RawTriangle(_)));
     if !has_raw_triangle {
-        return PlannedTaskExecution::Cpu(PlannedTaskCpuReason::NoRawTriangle(
-            classify_no_raw_triangle(commands),
-        ));
+        return PlannedTaskCpuReason::NoRawTriangle(classify_no_raw_triangle(commands));
     }
     if commands.iter().any(|command| {
         matches!(
@@ -810,32 +807,10 @@ pub(super) fn classify_task_execution(
                 | crate::RawDpcCommandKind::TextureRectangle(_)
         )
     }) {
-        return PlannedTaskExecution::Cpu(PlannedTaskCpuReason::MixedFillOrTexrect);
+        return PlannedTaskCpuReason::MixedFillOrTexrect;
     }
 
-    let mut other_mode = durable_state.other_mode();
-    let mut combine = durable_state.combine();
-    for command in commands {
-        match command.kind() {
-            crate::RawDpcCommandKind::SetOtherMode(value) => other_mode = value,
-            crate::RawDpcCommandKind::SetCombine(value) => combine = value,
-            crate::RawDpcCommandKind::RawTriangle(triangle) => {
-                if let Err(reason) = ComputeRasterProgramKey::try_admit_program(
-                    combine,
-                    other_mode,
-                    triangle.flags().textured(),
-                )
-                .and_then(ComputeRasterProgramKey::require_color_only_replacement)
-                {
-                    return PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
-                        reason.into(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    PlannedTaskExecution::ComputeCandidate
+    PlannedTaskCpuReason::RawTriangle
 }
 
 pub(super) fn classify_no_raw_triangle(

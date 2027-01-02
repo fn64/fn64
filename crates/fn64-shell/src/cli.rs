@@ -1452,15 +1452,7 @@ pub struct FileDiagnostics {
     pub frame_capture_dir: Option<PathBuf>,
 }
 
-/// The `[wgpu]` table: `fn64-render-wgpu`'s seven launch-time probe knobs.
-///
-/// All seven are `diagnostic`-class, so none has a CLI flag. They still get a
-/// file key and an environment rung, because before task 2.2b the backend read
-/// each of these variables itself at construction, and the plan's precedence
-/// keeps `FN64_*` working "for one release for scripts". Resolving them to a
-/// hardcoded default here would have made seven documented variables silently
-/// do nothing -- a silent fallback, which is the failure mode this whole task
-/// exists to remove.
+/// Readback mode configured under `[wgpu]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FileDpcReadbackMode {
@@ -1484,14 +1476,6 @@ pub struct FileWgpu {
     pub gpu_triangle_draw: Option<bool>,
     #[serde(default)]
     pub diagnostic_tmem_projection: Option<bool>,
-    #[serde(default)]
-    pub compute_raster_probe: Option<bool>,
-    #[serde(default)]
-    pub compute_raster_chain_probe: Option<bool>,
-    #[serde(default)]
-    pub compute_raster_replace: Option<bool>,
-    #[serde(default)]
-    pub raw_dpc_task_compute: Option<bool>,
     #[serde(default)]
     pub raw_dpc_task_cpu_color_batch: Option<bool>,
     #[serde(default)]
@@ -1956,11 +1940,7 @@ pub struct RenderKnobs {
     /// The wgpu backend's launch-time probe policy, passed to
     /// `WgpuBackend::try_new_with_knobs`.
     ///
-    /// All seven knobs are `diagnostic`-class, so none has a CLI flag; each
-    /// resolves `fn64.toml`'s `[wgpu]` table, then its historic `FN64_*`
-    /// variable, then the default. Before task 2.2b the backend read those
-    /// seven variables itself at construction, so dropping the environment
-    /// rung here would have made seven documented names silently do nothing.
+    /// Diagnostic flags resolve from `[wgpu]`, then the environment, then defaults.
     pub wgpu: fn64_render_wgpu::WgpuKnobs,
 }
 
@@ -2735,16 +2715,6 @@ impl Knobs {
             audio_underrun_seq: env("FN64_AUDIO_UNDERRUN_SEQ"),
         };
 
-        // `fn64-render-wgpu`'s seven probe knobs. No flags -- they are all
-        // `diagnostic`-class -- but a `[wgpu]` file key and an environment
-        // rung each, because the backend used to read these exact names
-        // itself and the plan keeps `FN64_*` working for one release.
-        //
-        // The parsing is the deleted helpers' parsing, verbatim. `env_exact_one`
-        // accepted ONLY "0" or "1" and panicked on anything else; loosening it
-        // here would silently accept a typo that used to be caught, and a
-        // diagnostic knob that quietly reads as "off" is worse than one that
-        // refuses to start, because the run still produces plausible output.
         let wgpu_exact_one = |name: &'static str| -> Option<bool> {
             env_str(name).map(|value| match value.as_str() {
                 "0" => false,
@@ -2768,26 +2738,6 @@ impl Knobs {
                 .diagnostic_tmem_projection
                 .or_else(|| wgpu_exact_one("FN64_DIAGNOSTIC_TMEM_PROJECTION"))
                 .unwrap_or(wgpu_default.diagnostic_tmem_projection),
-            compute_raster_probe: file
-                .wgpu
-                .compute_raster_probe
-                .or_else(|| wgpu_exact_one("FN64_COMPUTE_RASTER_PROBE"))
-                .unwrap_or(wgpu_default.compute_raster_probe),
-            compute_raster_chain_probe: file
-                .wgpu
-                .compute_raster_chain_probe
-                .or_else(|| wgpu_exact_one("FN64_COMPUTE_RASTER_CHAIN_PROBE"))
-                .unwrap_or(wgpu_default.compute_raster_chain_probe),
-            compute_raster_replace: file
-                .wgpu
-                .compute_raster_replace
-                .or_else(|| wgpu_exact_one("FN64_COMPUTE_RASTER_REPLACE"))
-                .unwrap_or(wgpu_default.compute_raster_replace),
-            raw_dpc_task_compute: file
-                .wgpu
-                .raw_dpc_task_compute
-                .or_else(|| wgpu_exact_one("FN64_RAW_DPC_TASK_COMPUTE"))
-                .unwrap_or(wgpu_default.raw_dpc_task_compute),
             // The one `env_default_one` knob: same "0"/"1"-or-panic parsing,
             // but ABSENT means true. The default it falls through to is
             // `WgpuKnobs::default()`'s `true`, so the two agree by
@@ -3388,13 +3338,15 @@ impl Knobs {
     pub fn from_process() -> Self {
         let argv = play_args(normalize_deep_link_argv(std::env::args_os()));
         let json = argv.iter().any(|arg| arg == "--json");
-        let mut cli = Cli::try_parse_from(argv).unwrap_or_else(|error| {
-            if json && error.use_stderr() {
-                println!("{}", serde_json::json!({"error": error.to_string()}));
-                std::process::exit(2);
-            }
-            error.exit()
-        });
+        let mut cli = Cli::try_parse_from(argv)
+            .map_err(explain_retired_flag)
+            .unwrap_or_else(|error| {
+                if json && error.use_stderr() {
+                    println!("{}", serde_json::json!({"error": error.to_string()}));
+                    std::process::exit(2);
+                }
+                error.exit()
+            });
         if let Some(command) = cli.command.take() {
             tools::run(command, cli.profile_dir.as_deref(), cli.json);
         }
@@ -3508,6 +3460,10 @@ impl Knobs {
                     );
                 }
             }
+        }
+        if let Err(error) = check_raster_env(process_env_os) {
+            eprintln!("{error}");
+            std::process::exit(2);
         }
         let (file, source_path) = try_load_file_config_with_profile_and_path(
             cli.config.as_deref(),
@@ -4145,6 +4101,53 @@ pub fn config_search_paths(shard_root: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+fn retired_raster_key(key: &str) -> bool {
+    let key = key.replace('-', "_");
+    key.starts_with("compute_raster_") || key == "raw_dpc_task_compute"
+}
+
+fn check_config_keys(path: &Path, ignored: &[String]) -> Result<(), String> {
+    for key in ignored {
+        if retired_raster_key(key.strip_prefix("wgpu.").unwrap_or(key)) {
+            return Err(format!(
+                "fn64: the compute rasterizer was retired. Please remove {key} from {}.",
+                path.display()
+            ));
+        }
+    }
+    if !ignored.is_empty() {
+        eprintln!("{}", format_ignored_keys_warning(path, ignored));
+    }
+    Ok(())
+}
+
+fn check_raster_env(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(), String> {
+    for name in fn64_render_wgpu::RETIRED_RASTER_ENV {
+        if lookup(name).is_some() {
+            return Err(format!(
+                "fn64: the compute rasterizer was retired. Please unset {name}."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn explain_retired_flag(error: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if let Some(ContextValue::String(flag)) = error.get(ContextKind::InvalidArg) {
+        if let Some(key) = flag.strip_prefix("--") {
+            let key = key.split('=').next().unwrap_or(key);
+            if retired_raster_key(key.strip_prefix("wgpu-").unwrap_or(key)) {
+                return clap::Error::raw(
+                    ErrorKind::UnknownArgument,
+                    format!("the compute rasterizer was retired. Please remove --{key}.\n"),
+                );
+            }
+        }
+    }
+    error
+}
+
 /// Read the first `fn64.toml` that exists, or the one `--config` named.
 pub fn load_file_config(
     explicit: Option<&Path>,
@@ -4175,9 +4178,7 @@ fn try_load_file_config_with_profile_and_path(
             .map_err(|error| format!("fn64: --config {} could not be read: {error}", path.display()))?;
         let parsed = parse_file_config(&text)
             .map_err(|error| format!("fn64: --config {} is malformed: {error}", path.display()))?;
-        if !parsed.ignored_keys.is_empty() {
-            eprintln!("{}", format_ignored_keys_warning(path, &parsed.ignored_keys));
-        }
+        check_config_keys(path, &parsed.ignored_keys)?;
         return Ok((Some(parsed.config), Some(path.to_path_buf())));
     }
     for path in config_search_paths_with_profile(profile_dir, shard_root) {
@@ -4186,12 +4187,7 @@ fn try_load_file_config_with_profile_and_path(
         };
         match parse_file_config(&text) {
             Ok(parsed) => {
-                if !parsed.ignored_keys.is_empty() {
-                    eprintln!(
-                        "{}",
-                        format_ignored_keys_warning(&path, &parsed.ignored_keys)
-                    );
-                }
+                check_config_keys(&path, &parsed.ignored_keys)?;
                 return Ok((Some(parsed.config), Some(path)));
             }
             Err(error) => {
@@ -5257,6 +5253,55 @@ mod tests {
         assert!(std::fs::read_to_string(candidate).is_err());
     }
 
+    #[test]
+    fn retired_raster_settings_name_the_key_and_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fn64.toml");
+        for key in [
+            "compute-raster-probe",
+            "compute-raster-chain-probe",
+            "compute-raster-replace",
+            "raw-dpc-task-compute",
+            "compute_raster_replace",
+            "raw_dpc_task_compute",
+        ] {
+            let text = format!("[wgpu]\n{key} = false\n");
+            std::fs::write(&path, &text).unwrap();
+            for explicit in [Some(path.as_path()), None] {
+                let error =
+                    try_load_file_config_with_profile_and_path(explicit, None, Some(dir.path()))
+                        .unwrap_err();
+                assert!(
+                    error.contains("fn64.toml") && error.contains(key),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("retired") && error.contains("remove"),
+                    "{error}"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn retired_raster_options_explain_how_to_fix_the_launch() {
+        for name in fn64_render_wgpu::RETIRED_RASTER_ENV {
+            let error = check_raster_env(|key| (key == *name).then(|| "0".into())).unwrap_err();
+            assert!(error.contains(name) && error.contains("unset"), "{error}");
+        }
+        for flag in ["--compute-raster-replace", "--raw-dpc-task-compute=1"] {
+            let error = Cli::try_parse_from(["fn64", flag])
+                .map_err(explain_retired_flag)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("retired") && error.contains("remove"),
+                "{error}"
+            );
+        }
+    }
+
     /// Resolve with exactly one `FN64_*` variable visible.
     fn wgpu_knobs_with(name: &'static str, value: &'static str) -> fn64_render_wgpu::WgpuKnobs {
         Knobs::resolve(Cli::parse_from(["fn64"]), None, move |queried| {
@@ -5266,37 +5311,16 @@ mod tests {
         .wgpu
     }
 
-    /// Every one of the seven wgpu knobs must still be reachable from its
-    /// historic `FN64_*` name.
-    ///
-    /// This is the regression the first cut of task 2.2b shipped: `resolve`
-    /// hardcoded `WgpuKnobs::default()`, so all seven variables silently did
-    /// nothing. Nothing failed -- the run just quietly ignored the setting,
-    /// which for a diagnostic knob means the operator reads a report from an
-    /// instrument that was never armed. One assertion per field, so a knob
-    /// dropped from the chain cannot hide behind its six neighbours.
     #[test]
     fn every_wgpu_knob_is_still_reachable_from_its_historic_env_name() {
         let d = fn64_render_wgpu::WgpuKnobs::default();
 
-        // The six `env_exact_one` knobs: absent is false, so "1" flips them.
+        // The `env_exact_one` knobs: absent is false, so "1" flips them.
         assert!(!d.gpu_triangle_draw);
         assert!(wgpu_knobs_with("FN64_GPU_TRIANGLE_DRAW", "1").gpu_triangle_draw);
 
         assert!(!d.diagnostic_tmem_projection);
         assert!(wgpu_knobs_with("FN64_DIAGNOSTIC_TMEM_PROJECTION", "1").diagnostic_tmem_projection);
-
-        assert!(!d.compute_raster_probe);
-        assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_PROBE", "1").compute_raster_probe);
-
-        assert!(!d.compute_raster_chain_probe);
-        assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_CHAIN_PROBE", "1").compute_raster_chain_probe);
-
-        assert!(!d.compute_raster_replace);
-        assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_REPLACE", "1").compute_raster_replace);
-
-        assert!(!d.raw_dpc_task_compute);
-        assert!(wgpu_knobs_with("FN64_RAW_DPC_TASK_COMPUTE", "1").raw_dpc_task_compute);
 
         // The one `env_default_one` knob: absent is TRUE, so "0" is what
         // proves the arm is wired. Testing it with "1" would pass even if the
@@ -5330,7 +5354,7 @@ mod tests {
     fn a_wgpu_file_key_beats_the_environment() {
         let file = FileConfig {
             wgpu: FileWgpu {
-                compute_raster_replace: Some(false),
+                gpu_triangle_draw: Some(false),
                 raw_dpc_task_cpu_color_batch: Some(false),
                 ..FileWgpu::default()
             },
@@ -5339,12 +5363,12 @@ mod tests {
         let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |name| {
             matches!(
                 name,
-                "FN64_COMPUTE_RASTER_REPLACE" | "FN64_RAW_DPC_TASK_CPU_COLOR_BATCH"
+                "FN64_GPU_TRIANGLE_DRAW" | "FN64_RAW_DPC_TASK_CPU_COLOR_BATCH"
             )
             .then(|| "1".to_string())
         });
         assert!(
-            !knobs.render.wgpu.compute_raster_replace,
+            !knobs.render.wgpu.gpu_triangle_draw,
             "the file must beat the environment"
         );
         assert!(
@@ -5364,12 +5388,12 @@ mod tests {
         for bad in ["true", "yes", "on", "2", " 1", "01"] {
             let outcome = std::panic::catch_unwind(|| {
                 Knobs::resolve(Cli::parse_from(["fn64"]), None, move |name| {
-                    (name == "FN64_COMPUTE_RASTER_REPLACE").then(|| bad.to_string())
+                    (name == "FN64_GPU_TRIANGLE_DRAW").then(|| bad.to_string())
                 })
             });
             assert!(
                 outcome.is_err(),
-                "FN64_COMPUTE_RASTER_REPLACE={bad:?} must be rejected, not silently ignored"
+                "FN64_GPU_TRIANGLE_DRAW={bad:?} must be rejected, not silently ignored"
             );
         }
     }

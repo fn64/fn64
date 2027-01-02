@@ -56,7 +56,6 @@ pub enum RawDpcVisualTargetSnapshotRefusal {
     Unsupported,
     NoPublishedColorTarget,
     SubmissionMismatch,
-    ComputeCoverageUnavailable,
     TargetGeometryOverflow,
     TargetByteCount { expected: usize, actual: usize },
     CoverageByteCount { expected: usize, actual: usize },

@@ -648,15 +648,9 @@ fn depth_buffer_clear_survives_in_batch_ordered_cpu_triangle_outside_z_footprint
     );
 }
 
-/// B4 regression: a compute-eligible multi-target packet containing overlapping
-/// A -> B textured triangles must be explicitly refused by deferred compute
-/// admission (`ExactAdmissionRejected(SupersededTargetInSegment)`), then fall
-/// back to the ordered CPU path and match ReferenceBackend byte-for-byte.
 #[test]
-fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writes() {
+fn multi_target_aliased_packet_preserves_prior_writes_and_matches_reference() {
     let mut differential = Differential::new();
-    // Seed durable BASE and SHIFTED targets and load TMEM so textured triangles
-    // are compute-eligible.
     differential.packet(fill_words(2, BASE, 0x0001_0001, (0, 0, W - 1, H - 1)));
     differential.packet(fill_words(2, SHIFTED, 0x003f_003f, (0, 0, W - 1, H - 1)));
 
@@ -682,12 +676,12 @@ fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writ
     tmem_words.extend(set_tile_size_words(0, 15 << 2, 15 << 2));
     differential.packet(tmem_words);
 
-    // Build a single compute-eligible multi-target packet: textured triangle
+    // Build a single multi-target packet: textured triangle
     // into BASE followed by textured triangle into overlapping SHIFTED.
     let tri_base = full_coverage_triangle_packet_words();
     let mut multi_target = tri_base.clone();
     multi_target.extend(set_color_image(2, SHIFTED));
-    // Re-emit the same compute-eligible textured triangle onto SHIFTED.
+    // Re-emit the same textured triangle onto SHIFTED.
     let tri_tail: Vec<u32> = tri_base
         .iter()
         .copied()
@@ -699,74 +693,17 @@ fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writ
     );
     multi_target.extend(tri_tail);
 
-    // Enable task compute and verify both the planning candidate disposition
-    // AND the exact `SupersededTargetInSegment` refusal on deferred admission.
-    differential.backend.set_task_compute_raster_enabled(true);
     let planned = differential
         .backend
-        .plan_raw_dpc_task_batch(vec![
-            differential
-                .session
-                .plan_request(capture(multi_target.clone())),
-        ])
+        .plan_raw_dpc_task_batch(vec![differential
+            .session
+            .plan_request(capture(multi_target.clone()))])
         .unwrap();
-    assert_eq!(
-        differential
-            .backend
-            .pending_raw_dpc_task_batch
-            .as_ref()
-            .unwrap()
-            .members[0]
-            .execution,
-        PlannedTaskExecution::ComputeCandidate,
-        "multi-target textured triangle packet must reach ComputeCandidate planning"
-    );
     let read_capture = differential.capture_reads(&planned[0]);
     let bound = differential
         .session
         .finalize_and_submit(planned.into_iter().next().unwrap(), read_capture)
         .unwrap();
-    let carry_in = differential
-        .backend
-        .pending_raw_dpc_task_batch
-        .as_ref()
-        .unwrap()
-        .members[0]
-        .carry_in;
-    let mut batch = crate::targets::ColorTargetExecutionBatch::new();
-    let mut pool = TaskGuestReadCapturePool::default();
-    let earlier = VecDeque::new();
-    let disposition = super::super::execute::admit_task_compute_member(
-        &differential.backend.coordinator,
-        None,
-        bound,
-        carry_in,
-        &mut differential.backend.color_targets,
-        differential.backend.configured_target_extent,
-        differential.backend.probes.project_gpu_tmem,
-        &mut batch,
-        &mut pool,
-        &earlier,
-    )
-    .unwrap();
-    let bound = match disposition {
-        super::super::execute::TaskComputeDisposition::Cpu {
-            bound,
-            reason:
-                super::super::execute::TaskComputeCpuReason::ExactAdmissionRejected(
-                    TaskComputeAdmissionRefusal::SupersededTargetInSegment,
-                ),
-        } => bound,
-        super::super::execute::TaskComputeDisposition::Cpu { reason, .. } => {
-            panic!("expected ExactAdmissionRejected(SupersededTargetInSegment), got Cpu({reason:?})")
-        }
-        super::super::execute::TaskComputeDisposition::Compute(_) => {
-            panic!("multi-target aliased packet must not be admitted for deferred compute")
-        }
-    };
-
-    // Execute the full task batch with task compute enabled and confirm the
-    // CPU fallback preserves BASE's prior writes and matches ReferenceBackend.
     differential.reference_packet(&multi_target);
     let submission = bound.submission();
     let prepared = differential
@@ -797,10 +734,13 @@ fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writ
     let mut fabric = admitted_fabric();
     let token = fabric.pending_dpc_submission().unwrap().token;
     let ready = fabric.prepare_dpc_commit(token).unwrap();
-    differential
-        .backend
-        .publish_raw_dpc(differential.session.seal_publication(committed, ready).unwrap());
-    differential.assert_rdram_matches_reference("after compute-refused multi-target aliased packet");
+    differential.backend.publish_raw_dpc(
+        differential
+            .session
+            .seal_publication(committed, ready)
+            .unwrap(),
+    );
+    differential.assert_rdram_matches_reference("after multi-target aliased packet");
     differential.assert_residents_match_reference();
 }
 

@@ -178,7 +178,6 @@ pub struct TaskCpuPhaseRunningTotals {
     pub attributed_members: u64,
     pub cpu_member_ns: u64,
     pub all_cpu_member_ns: u64,
-    pub compute_segment_ns: u64,
     pub source_binding_load_ns: u64,
     pub prefix_capture_ns: u64,
     pub schedule_decode_row_prep_raster_ns: u64,
@@ -213,7 +212,6 @@ impl TaskCpuPhaseRunningTotals {
 
     pub fn renderer_work_ns(self) -> u64 {
         self.all_cpu_member_ns
-            .saturating_add(self.compute_segment_ns)
     }
 }
 
@@ -251,7 +249,6 @@ pub(super) mod task_cpu_phase_census {
     static MEMBERS: AtomicU64 = AtomicU64::new(0);
     static CPU_MEMBER_NS: AtomicU64 = AtomicU64::new(0);
     static ALL_CPU_MEMBER_NS: AtomicU64 = AtomicU64::new(0);
-    static COMPUTE_SEGMENT_NS: AtomicU64 = AtomicU64::new(0);
     static PHASE_NS: [AtomicU64; PHASE_COUNT] = [const { AtomicU64::new(0) }; PHASE_COUNT];
     static SOURCE_SUBPHASE_NS: [AtomicU64; SOURCE_SUBPHASE_COUNT] =
         [const { AtomicU64::new(0) }; SOURCE_SUBPHASE_COUNT];
@@ -303,7 +300,6 @@ pub(super) mod task_cpu_phase_census {
         source_counters: SourceCounters,
         cpu_member_ns: u64,
         all_cpu_member_ns: u64,
-        compute_segment_ns: u64,
         members: u64,
         publications_remaining: usize,
         envelope_started: Option<std::time::Instant>,
@@ -328,7 +324,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 0,
                 all_cpu_member_ns: 0,
-                compute_segment_ns: 0,
                 members: 0,
                 publications_remaining: publications,
                 envelope_started,
@@ -349,12 +344,6 @@ pub(super) mod task_cpu_phase_census {
             }
             self.members = self.members.saturating_add(1);
             self.cpu_member_ns = self.cpu_member_ns.saturating_add(elapsed_ns.unwrap_or(0));
-        }
-
-        pub(in crate::production) fn record_compute_segment(&mut self, elapsed_ns: Option<u64>) {
-            self.compute_segment_ns = self
-                .compute_segment_ns
-                .saturating_add(elapsed_ns.unwrap_or(0));
         }
 
         pub(in crate::production) fn record_member_envelope(
@@ -458,7 +447,6 @@ pub(super) mod task_cpu_phase_census {
             attributed_members: MEMBERS.load(Relaxed),
             cpu_member_ns: CPU_MEMBER_NS.load(Relaxed),
             all_cpu_member_ns: ALL_CPU_MEMBER_NS.load(Relaxed),
-            compute_segment_ns: COMPUTE_SEGMENT_NS.load(Relaxed),
             source_binding_load_ns: PHASE_NS[Phase::SourceBindingLoad as usize].load(Relaxed),
             prefix_capture_ns: PHASE_NS[Phase::PrefixCapture as usize].load(Relaxed),
             schedule_decode_row_prep_raster_ns: PHASE_NS
@@ -606,7 +594,6 @@ pub(super) mod task_cpu_phase_census {
         MEMBERS.fetch_add(task.members, Relaxed);
         CPU_MEMBER_NS.fetch_add(task.cpu_member_ns, Relaxed);
         ALL_CPU_MEMBER_NS.fetch_add(task.all_cpu_member_ns, Relaxed);
-        COMPUTE_SEGMENT_NS.fetch_add(task.compute_segment_ns, Relaxed);
         for (total, elapsed) in PHASE_NS.iter().zip(task.phase_ns) {
             total.fetch_add(elapsed, Relaxed);
         }
@@ -647,7 +634,7 @@ pub(super) mod task_cpu_phase_census {
         let ms = |ns: u64| ns as f64 / 1_000_000.0;
         eprintln!(
             "[task-cpu-phase-census] tasks={tasks} task_envelope_ms={:.3} \
-             all_cpu_member_ms={:.3} compute_segment_ms={:.3} renderer_work_ms={:.3} \
+             all_cpu_member_ms={:.3} renderer_work_ms={:.3} \
              outer_task_residual_ms={:.3} members={} cpu_member_total_ms={:.3} \
              member_accounted_ms={:.3} residual_ms={:.3} source_binding_load_ms={:.3} \
              source_subphase_sum_ms={:.3} source_residual_ms={:.3} \
@@ -664,15 +651,10 @@ pub(super) mod task_cpu_phase_census {
              sparse_publication_ms={:.3}",
             ms(TASK_ENVELOPE_NS.load(Relaxed)),
             ms(ALL_CPU_MEMBER_NS.load(Relaxed)),
-            ms(COMPUTE_SEGMENT_NS.load(Relaxed)),
-            ms(ALL_CPU_MEMBER_NS
+            ms(ALL_CPU_MEMBER_NS.load(Relaxed)),
+            ms(TASK_ENVELOPE_NS
                 .load(Relaxed)
-                .saturating_add(COMPUTE_SEGMENT_NS.load(Relaxed))),
-            ms(TASK_ENVELOPE_NS.load(Relaxed).saturating_sub(
-                ALL_CPU_MEMBER_NS
-                    .load(Relaxed)
-                    .saturating_add(COMPUTE_SEGMENT_NS.load(Relaxed)),
-            )),
+                .saturating_sub(ALL_CPU_MEMBER_NS.load(Relaxed))),
             MEMBERS.load(Relaxed),
             ms(cpu_member_ns),
             ms(member_accounted_ns),
@@ -728,7 +710,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 100,
                 all_cpu_member_ns: 100,
-                compute_segment_ns: 0,
                 members: 1,
                 publications_remaining: 1,
                 envelope_started: None,
@@ -749,8 +730,7 @@ pub(super) mod task_cpu_phase_census {
             let totals = super::super::TaskCpuPhaseRunningTotals {
                 task_envelope_ns: 200,
                 cpu_member_ns: 100,
-                all_cpu_member_ns: 120,
-                compute_segment_ns: 30,
+                all_cpu_member_ns: 150,
                 source_binding_load_ns: 10,
                 prefix_capture_ns: 10,
                 schedule_decode_row_prep_raster_ns: 30,
@@ -767,8 +747,7 @@ pub(super) mod task_cpu_phase_census {
 
             let inverted = super::super::TaskCpuPhaseRunningTotals {
                 cpu_member_ns: 1,
-                all_cpu_member_ns: 3,
-                compute_segment_ns: 2,
+                all_cpu_member_ns: 5,
                 task_envelope_ns: 4,
                 source_binding_load_ns: 4,
                 execution_view_gross_ns: 3,
@@ -788,7 +767,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 0,
                 all_cpu_member_ns: 0,
-                compute_segment_ns: 0,
                 members: 0,
                 publications_remaining: 1,
                 envelope_started: None,
@@ -798,10 +776,8 @@ pub(super) mod task_cpu_phase_census {
             assert_eq!(task.phase_ns[Phase::ExecutionViewGross as usize], 0);
             assert_eq!(task.phase_ns[Phase::FinalizeCoordinator as usize], 0);
             task.record_member_total(false, Some(7));
-            task.record_compute_segment(Some(5));
             assert_eq!(task.cpu_member_ns, 0);
             assert_eq!(task.all_cpu_member_ns, 7);
-            assert_eq!(task.compute_segment_ns, 5);
             task.record_member_envelope(true, Some(75), Some(20));
             assert_eq!(task.phase_ns[Phase::ExecutionViewGross as usize], 75);
             assert_eq!(task.phase_ns[Phase::FinalizeCoordinator as usize], 20);
@@ -816,7 +792,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 0,
                 all_cpu_member_ns: 0,
-                compute_segment_ns: 0,
                 members: 0,
                 publications_remaining: 2,
                 envelope_started: None,
@@ -851,7 +826,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 0,
                 all_cpu_member_ns: 0,
-                compute_segment_ns: 0,
                 members: 0,
                 publications_remaining: 1,
                 envelope_started: None,
@@ -881,7 +855,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 29,
                 all_cpu_member_ns: 29,
-                compute_segment_ns: 0,
                 members: 1,
                 publications_remaining: 1,
                 envelope_started: None,
@@ -913,7 +886,6 @@ pub(super) mod task_cpu_phase_census {
                 source_counters: SourceCounters::default(),
                 cpu_member_ns: 0,
                 all_cpu_member_ns: 0,
-                compute_segment_ns: 0,
                 members: 1,
                 publications_remaining: 1,
                 envelope_started: None,
@@ -1005,20 +977,16 @@ pub(super) mod task_cpu_phase_census {
                 ));
             }
 
-            assert!(super::super::task_cpu_phase_shape(
-                true, true, 0, 0, 1, false, false
-            ));
+            assert!(super::super::task_cpu_phase_shape(true, true, 0, 0, 1));
             for shape in [
-                (false, true, 0, 0, 1, false, false),
-                (true, false, 0, 0, 1, false, false),
-                (true, true, 1, 0, 1, false, false),
-                (true, true, 0, 1, 1, false, false),
-                (true, true, 0, 0, 0, false, false),
-                (true, true, 0, 0, 1, true, false),
-                (true, true, 0, 0, 1, false, true),
+                (false, true, 0, 0, 1),
+                (true, false, 0, 0, 1),
+                (true, true, 1, 0, 1),
+                (true, true, 0, 1, 1),
+                (true, true, 0, 0, 0),
             ] {
                 assert!(!super::super::task_cpu_phase_shape(
-                    shape.0, shape.1, shape.2, shape.3, shape.4, shape.5, shape.6
+                    shape.0, shape.1, shape.2, shape.3, shape.4
                 ));
             }
         }
@@ -1030,450 +998,6 @@ pub(super) mod task_cpu_phase_census {
 /// of ABI `gfx_tasks`, which counts earlier `osSpTaskLoad` admissions.
 pub fn task_cpu_phase_running_totals() -> Option<TaskCpuPhaseRunningTotals> {
     task_cpu_phase_census::running_totals()
-}
-
-/// Task-transport census for the opt-in compute replacement. It records only
-/// task/segment boundaries and prints every 30 graphics tasks, making short
-/// live A/B runs answer whether the kernel was actually reached and how much
-/// of the task remained on the CPU path.
-pub(super) mod task_compute_census {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        OnceLock,
-    };
-
-    static TASKS: AtomicU64 = AtomicU64::new(0);
-    static MEMBERS: AtomicU64 = AtomicU64::new(0);
-    static SEGMENTS: AtomicU64 = AtomicU64::new(0);
-    static COMPUTE_MEMBERS: AtomicU64 = AtomicU64::new(0);
-    static CPU_MEMBERS: AtomicU64 = AtomicU64::new(0);
-    static COMPUTE_NS: AtomicU64 = AtomicU64::new(0);
-    static TIMED_CPU_MEMBERS: AtomicU64 = AtomicU64::new(0);
-    static TIMED_CPU_NS: AtomicU64 = AtomicU64::new(0);
-    static REGISTRY_CLONE_CALLS: AtomicU64 = AtomicU64::new(0);
-    static REGISTRY_CLONE_BYTES: AtomicU64 = AtomicU64::new(0);
-    static REGISTRY_CLONE_NS: AtomicU64 = AtomicU64::new(0);
-    static SHADOW_CLONE_CALLS: AtomicU64 = AtomicU64::new(0);
-    static SHADOW_CLONE_BYTES: AtomicU64 = AtomicU64::new(0);
-    static SHADOW_CLONE_NS: AtomicU64 = AtomicU64::new(0);
-
-    thread_local! {
-        static CPU_REASONS: RefCell<BTreeMap<super::TaskComputeCpuReason, (u64, u64)>> =
-            RefCell::new(BTreeMap::new());
-        static TASK_CPU_REASONS: RefCell<BTreeMap<super::TaskComputeCpuReason, (u64, u64)>> =
-            RefCell::new(BTreeMap::new());
-        static TASK_COMPUTE: RefCell<(u64, u64)> = const { RefCell::new((0, 0)) };
-        static COMPUTE_PROGRAMS: RefCell<BTreeMap<super::ComputeProgramAttribution, (u64, u64, u64)>> =
-            RefCell::new(BTreeMap::new());
-        static TASK_COMPUTE_PROGRAMS: RefCell<BTreeMap<super::ComputeProgramAttribution, (u64, u64, u64)>> =
-            RefCell::new(BTreeMap::new());
-        #[cfg(test)]
-        static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    fn enabled() -> bool {
-        #[cfg(test)]
-        if TEST_ENABLED.with(std::cell::Cell::get) {
-            return true;
-        }
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            crate::diag_env::diag_env("FN64_TASK_COMPUTE_CENSUS")
-                .is_some_and(|value| value.trim() == "1")
-                || tail_enabled()
-        })
-    }
-
-    fn tail_enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            crate::diag_env::diag_env("FN64_TASK_COMPUTE_TAIL_CENSUS")
-                .is_some_and(|value| value.trim() == "1")
-        })
-    }
-
-    pub(in crate::production) fn segment_started() -> Option<std::time::Instant> {
-        (enabled() || super::task_cpu_phase_census::wants_member_clock())
-            .then(std::time::Instant::now)
-    }
-
-    pub(in crate::production) fn wants_program_attribution() -> bool {
-        enabled()
-    }
-
-    pub(in crate::production) fn cpu_started(trace_slow_task: bool) -> Option<std::time::Instant> {
-        (trace_slow_task || enabled() || super::task_cpu_phase_census::wants_member_clock())
-            .then(std::time::Instant::now)
-    }
-
-    pub(in crate::production) fn timed_registry_clone<R>(
-        bytes: usize,
-        operation: impl FnOnce() -> R,
-    ) -> R {
-        if !enabled() {
-            return operation();
-        }
-        let started = std::time::Instant::now();
-        let value = operation();
-        REGISTRY_CLONE_CALLS.fetch_add(1, Relaxed);
-        REGISTRY_CLONE_BYTES.fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Relaxed);
-        REGISTRY_CLONE_NS.fetch_add(
-            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Relaxed,
-        );
-        value
-    }
-
-    pub(in crate::production) fn timed_shadow_clone<R>(
-        bytes: usize,
-        operation: impl FnOnce() -> R,
-    ) -> R {
-        if !enabled() {
-            return operation();
-        }
-        let started = std::time::Instant::now();
-        let value = operation();
-        SHADOW_CLONE_CALLS.fetch_add(1, Relaxed);
-        SHADOW_CLONE_BYTES.fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Relaxed);
-        SHADOW_CLONE_NS.fetch_add(
-            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Relaxed,
-        );
-        value
-    }
-
-    pub(in crate::production) fn record_segment(
-        members: usize,
-        program: Option<super::ComputeProgramAttribution>,
-        started: Option<std::time::Instant>,
-    ) -> Option<u64> {
-        let elapsed =
-            started.map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        if !enabled() {
-            return elapsed;
-        }
-        let program = program.expect("enabled segment census classifies its program mix");
-        SEGMENTS.fetch_add(1, Relaxed);
-        COMPUTE_MEMBERS.fetch_add(u64::try_from(members).unwrap_or(u64::MAX), Relaxed);
-        let elapsed = elapsed.unwrap_or(0);
-        COMPUTE_NS.fetch_add(elapsed, Relaxed);
-        COMPUTE_PROGRAMS.with(|programs| {
-            accumulate_program(&mut programs.borrow_mut(), program, members, elapsed);
-        });
-        if tail_enabled() {
-            TASK_COMPUTE.with(|task| {
-                let mut task = task.borrow_mut();
-                task.0 = task
-                    .0
-                    .saturating_add(u64::try_from(members).unwrap_or(u64::MAX));
-                task.1 = task.1.saturating_add(elapsed);
-            });
-            TASK_COMPUTE_PROGRAMS.with(|programs| {
-                accumulate_program(&mut programs.borrow_mut(), program, members, elapsed);
-            });
-        }
-        Some(elapsed)
-    }
-
-    fn accumulate_program(
-        programs: &mut BTreeMap<super::ComputeProgramAttribution, (u64, u64, u64)>,
-        program: super::ComputeProgramAttribution,
-        members: usize,
-        elapsed_ns: u64,
-    ) {
-        let entry = programs.entry(program).or_default();
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = entry
-            .1
-            .saturating_add(u64::try_from(members).unwrap_or(u64::MAX));
-        entry.2 = entry.2.saturating_add(elapsed_ns);
-    }
-
-    #[cfg(test)]
-    pub(in crate::production) fn begin_enabled_segment_test() {
-        TEST_ENABLED.with(|enabled| assert!(!enabled.replace(true)));
-        COMPUTE_PROGRAMS.with(|programs| programs.borrow_mut().clear());
-    }
-
-    #[cfg(test)]
-    pub(in crate::production) fn finish_enabled_segment_test(
-    ) -> BTreeMap<super::ComputeProgramAttribution, (u64, u64, u64)> {
-        TEST_ENABLED.with(|enabled| assert!(enabled.replace(false)));
-        COMPUTE_PROGRAMS.with(|programs| core::mem::take(&mut *programs.borrow_mut()))
-    }
-
-    pub(in crate::production) fn record_cpu(
-        reason: super::TaskComputeCpuReason,
-        started: Option<std::time::Instant>,
-    ) -> Option<u64> {
-        let Some(started) = started else {
-            return None;
-        };
-        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if !enabled() {
-            return Some(elapsed);
-        }
-        TIMED_CPU_MEMBERS.fetch_add(1, Relaxed);
-        TIMED_CPU_NS.fetch_add(elapsed, Relaxed);
-        CPU_REASONS.with(|reasons| {
-            let mut reasons = reasons.borrow_mut();
-            accumulate_reason(&mut reasons, reason, elapsed);
-        });
-        if tail_enabled() {
-            TASK_CPU_REASONS.with(|reasons| {
-                let mut reasons = reasons.borrow_mut();
-                accumulate_reason(&mut reasons, reason, elapsed);
-            });
-        }
-        Some(elapsed)
-    }
-
-    fn accumulate_reason(
-        reasons: &mut BTreeMap<super::TaskComputeCpuReason, (u64, u64)>,
-        reason: super::TaskComputeCpuReason,
-        elapsed_ns: u64,
-    ) {
-        let entry = reasons.entry(reason).or_default();
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = entry.1.saturating_add(elapsed_ns);
-    }
-
-    fn reason_name(reason: super::TaskComputeCpuReason) -> String {
-        match reason {
-            super::TaskComputeCpuReason::ExactAdmissionRejected(
-                super::TaskComputeAdmissionRefusal::ProgramBits(words),
-            )
-            | super::TaskComputeCpuReason::Planned(super::PlannedTaskCpuReason::DefinitelyCpu(
-                super::TaskComputeAdmissionRefusal::ProgramBits(words),
-            )) => {
-                let [lo, hi, omh, oml] = words;
-                format!("program_bits:{lo:08x}/{hi:08x}/{omh:08x}/{oml:08x}")
-            }
-            super::TaskComputeCpuReason::ExactAdmissionRejected(
-                super::TaskComputeAdmissionRefusal::CycleType(words),
-            )
-            | super::TaskComputeCpuReason::Planned(super::PlannedTaskCpuReason::DefinitelyCpu(
-                super::TaskComputeAdmissionRefusal::CycleType(words),
-            )) => {
-                let [lo, hi, omh, oml] = words;
-                format!("cycle_type:{lo:08x}/{hi:08x}/{omh:08x}/{oml:08x}")
-            }
-            _ => format!("{reason:?}"),
-        }
-    }
-
-    pub(in crate::production) fn record_task(members: usize, cpu_members: usize) {
-        if !enabled() {
-            return;
-        }
-        MEMBERS.fetch_add(u64::try_from(members).unwrap_or(u64::MAX), Relaxed);
-        CPU_MEMBERS.fetch_add(u64::try_from(cpu_members).unwrap_or(u64::MAX), Relaxed);
-        let tasks = TASKS.fetch_add(1, Relaxed) + 1;
-        if tail_enabled() {
-            let (compute_members, compute_ns) = TASK_COMPUTE.with(|task| {
-                let mut task = task.borrow_mut();
-                core::mem::take(&mut *task)
-            });
-            let reasons =
-                TASK_CPU_REASONS.with(|reasons| core::mem::take(&mut *reasons.borrow_mut()));
-            let programs =
-                TASK_COMPUTE_PROGRAMS.with(|programs| core::mem::take(&mut *programs.borrow_mut()));
-            let reason_fields = reasons
-                .iter()
-                .map(|(reason, (members, elapsed_ns))| {
-                    format!(
-                        "{}={members}:{:.3}",
-                        reason_name(*reason),
-                        *elapsed_ns as f64 / 1_000_000.0,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(";");
-            let program_fields = programs
-                .iter()
-                .map(|(program, (segments, members, elapsed_ns))| {
-                    format!(
-                        "{program:?}={segments}:{members}:{:.3}",
-                        *elapsed_ns as f64 / 1_000_000.0,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(";");
-            eprintln!(
-                "[task-compute-tail] task={tasks} members={members} cpu_members={cpu_members} \
-                 compute_members={compute_members} compute_ms={:.3} \
-                 programs={program_fields} cpu={reason_fields}",
-                compute_ns as f64 / 1_000_000.0,
-            );
-        }
-        if tasks % 30 == 0 {
-            let compute_members = COMPUTE_MEMBERS.load(Relaxed);
-            let compute_ns = COMPUTE_NS.load(Relaxed);
-            let timed_cpu_members = TIMED_CPU_MEMBERS.load(Relaxed);
-            let timed_cpu_ns = TIMED_CPU_NS.load(Relaxed);
-            let registry_clone_ns = REGISTRY_CLONE_NS.load(Relaxed);
-            let shadow_clone_ns = SHADOW_CLONE_NS.load(Relaxed);
-            eprintln!(
-                "[task-compute-census] tasks={tasks} members={} compute_segments={} \
-                 compute_members={} cpu_members={} compute_total_ms={:.3} \
-                 compute_ms/member={:.3} timed_cpu_members={} timed_cpu_total_ms={:.3} \
-                 timed_cpu_ms/member={:.3} registry_clone_calls={} registry_clone_bytes={} \
-                 registry_clone_total_ms={:.3} shadow_clone_calls={} shadow_clone_bytes={} \
-                 shadow_clone_total_ms={:.3}",
-                MEMBERS.load(Relaxed),
-                SEGMENTS.load(Relaxed),
-                compute_members,
-                CPU_MEMBERS.load(Relaxed),
-                compute_ns as f64 / 1_000_000.0,
-                compute_ns as f64 / 1_000_000.0 / compute_members.max(1) as f64,
-                timed_cpu_members,
-                timed_cpu_ns as f64 / 1_000_000.0,
-                timed_cpu_ns as f64 / 1_000_000.0 / timed_cpu_members.max(1) as f64,
-                REGISTRY_CLONE_CALLS.load(Relaxed),
-                REGISTRY_CLONE_BYTES.load(Relaxed),
-                registry_clone_ns as f64 / 1_000_000.0,
-                SHADOW_CLONE_CALLS.load(Relaxed),
-                SHADOW_CLONE_BYTES.load(Relaxed),
-                shadow_clone_ns as f64 / 1_000_000.0,
-            );
-            CPU_REASONS.with(|reasons| {
-                for (reason, (members, elapsed_ns)) in reasons.borrow().iter() {
-                    eprintln!(
-                        "[task-compute-reason] reason={} members={} total_ms={:.3} ms/member={:.3}",
-                        reason_name(*reason),
-                        members,
-                        *elapsed_ns as f64 / 1_000_000.0,
-                        *elapsed_ns as f64 / 1_000_000.0 / (*members).max(1) as f64,
-                    );
-                }
-            });
-            COMPUTE_PROGRAMS.with(|programs| {
-                for (program, (segments, members, elapsed_ns)) in programs.borrow().iter() {
-                    eprintln!(
-                        "[task-compute-program] program={program:?} segments={segments} \
-                         members={members} total_ms={:.3} ms/member={:.3}",
-                        *elapsed_ns as f64 / 1_000_000.0,
-                        *elapsed_ns as f64 / 1_000_000.0 / (*members).max(1) as f64,
-                    );
-                }
-            });
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn with_census_enabled<R>(operation: impl FnOnce() -> R) -> R {
-            begin_enabled_segment_test();
-            let value = operation();
-            finish_enabled_segment_test();
-            value
-        }
-
-        #[test]
-        fn reason_totals_keep_distinct_program_keys_and_close() {
-            let first = super::super::TaskComputeCpuReason::ExactAdmissionRejected(
-                super::super::TaskComputeAdmissionRefusal::ProgramBits([1, 2, 3, 4]),
-            );
-            let second = super::super::TaskComputeCpuReason::ExactAdmissionRejected(
-                super::super::TaskComputeAdmissionRefusal::ProgramBits([5, 6, 7, 8]),
-            );
-            let mut totals = BTreeMap::new();
-            accumulate_reason(&mut totals, first, 11);
-            accumulate_reason(&mut totals, first, 13);
-            accumulate_reason(&mut totals, second, 17);
-            assert_eq!(totals.get(&first), Some(&(2, 24)));
-            assert_eq!(totals.get(&second), Some(&(1, 17)));
-            assert_eq!(totals.values().map(|(members, _)| members).sum::<u64>(), 3);
-            assert_eq!(totals.values().map(|(_, ns)| ns).sum::<u64>(), 41);
-            assert_eq!(
-                reason_name(super::super::TaskComputeCpuReason::ExactAdmissionRejected(
-                    super::super::TaskComputeAdmissionRefusal::CycleType([1, 2, 3, 4]),
-                )),
-                "cycle_type:00000001/00000002/00000003/00000004"
-            );
-            assert_eq!(
-                reason_name(super::super::TaskComputeCpuReason::Planned(
-                    super::super::PlannedTaskCpuReason::DefinitelyCpu(
-                        super::super::TaskComputeAdmissionRefusal::CycleType([1, 2, 3, 4]),
-                    ),
-                )),
-                "cycle_type:00000001/00000002/00000003/00000004"
-            );
-
-            let mut programs = BTreeMap::new();
-            accumulate_program(
-                &mut programs,
-                super::super::ComputeProgramAttribution::Program(0),
-                2,
-                11,
-            );
-            accumulate_program(
-                &mut programs,
-                super::super::ComputeProgramAttribution::Program(0),
-                3,
-                13,
-            );
-            accumulate_program(
-                &mut programs,
-                super::super::ComputeProgramAttribution::MixedPrograms,
-                5,
-                17,
-            );
-            assert_eq!(
-                programs
-                    .values()
-                    .map(|(segments, _, _)| segments)
-                    .sum::<u64>(),
-                3,
-            );
-            assert_eq!(
-                programs
-                    .values()
-                    .map(|(_, members, _)| members)
-                    .sum::<u64>(),
-                10,
-            );
-            assert_eq!(programs.values().map(|(_, _, ns)| ns).sum::<u64>(), 41,);
-        }
-
-        #[test]
-        fn enabled_segment_path_records_nonempty_program_member_denominator() {
-            with_census_enabled(|| {
-                let started = segment_started();
-                let _ = record_segment(
-                    2,
-                    Some(super::super::ComputeProgramAttribution::Program(2)),
-                    started,
-                );
-                COMPUTE_PROGRAMS.with(|programs| {
-                    let programs = programs.borrow();
-                    let (segments, members, _) = programs
-                        .get(&super::super::ComputeProgramAttribution::Program(2))
-                        .copied()
-                        .expect("enabled census records the typed program bucket");
-                    assert_eq!((segments, members), (1, 2));
-                    assert_eq!(
-                        programs
-                            .values()
-                            .map(|(segments, _, _)| segments)
-                            .sum::<u64>(),
-                        1,
-                    );
-                    assert_eq!(
-                        programs
-                            .values()
-                            .map(|(_, members, _)| members)
-                            .sum::<u64>(),
-                        2,
-                    );
-                });
-            });
-        }
-    }
 }
 
 /// Low-overhead decomposition of the production raw-DPC planning phase.
@@ -1577,7 +1101,7 @@ pub(super) struct SlowCpuTaskTrace {
 struct SlowCpuMember {
     index: usize,
     ordinal: u64,
-    reason: TaskComputeCpuReason,
+    reason: PlannedTaskCpuReason,
     carry_combine: [u32; 2],
     carry_other: [u32; 2],
     ns: u64,
@@ -1610,7 +1134,7 @@ impl SlowCpuTaskTrace {
         &mut self,
         index: usize,
         ordinal: u64,
-        reason: TaskComputeCpuReason,
+        reason: PlannedTaskCpuReason,
         carry_in: &RawDpcCarryIn,
         ns: u64,
     ) {
@@ -1643,7 +1167,6 @@ impl SlowCpuTaskTrace {
     pub(super) fn report<'a>(
         self,
         members: usize,
-        cpu_members: usize,
         fetch: impl FnOnce(
             usize,
         ) -> (
@@ -1684,7 +1207,7 @@ impl SlowCpuTaskTrace {
         }
         let carry_combine = worst.carry_combine;
         let carry_other = worst.carry_other;
-        eprintln!("[slow-cpu-member] task={} first_ordinal={} members={members} cpu_members={cpu_members} cpu_total_ms={:.3} index={} ordinal={} member_ms={:.3} reason={:?} submission={} raw_draws={raw} texrect_draws={texrect} unresolved_draws={} first_draw_combine_other={first:08x?} mixed_draw_states={mixed} carry_combine={carry_combine:08x?} carry_other={carry_other:08x?}",
+        eprintln!("[slow-cpu-member] task={} first_ordinal={} members={members} cpu_members={members} cpu_total_ms={:.3} index={} ordinal={} member_ms={:.3} reason={:?} submission={} raw_draws={raw} texrect_draws={texrect} unresolved_draws={} first_draw_combine_other={first:08x?} mixed_draw_states={mixed} carry_combine={carry_combine:08x?} carry_other={carry_other:08x?}",
             self.task, self.first_ordinal, self.total_ns as f64 / 1e6, worst.index, worst.ordinal, worst.ns as f64 / 1e6, worst.reason, submission.digest(), draws.len()-raw-texrect);
     }
 }
@@ -1704,7 +1227,7 @@ fn slow_cpu_member_trace_selects_the_worst_in_a_qualifying_task_even_if_each_mem
         task.record(
             index,
             21 + index as u64,
-            TaskComputeCpuReason::ComputeDisabled,
+            PlannedTaskCpuReason::RawTriangle,
             &RawDpcCarryIn::default(),
             ns,
         )

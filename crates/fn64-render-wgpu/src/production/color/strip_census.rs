@@ -27,7 +27,6 @@ pub(super) enum StripEvent {
     CombinerCensus,
     DrawCensus,
     TexrectCensus,
-    ComputeProbe,
     BorrowedInput,
     ClonedAccumulator,
 }

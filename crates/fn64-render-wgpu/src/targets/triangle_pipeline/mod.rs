@@ -1,4 +1,4 @@
-//! Host GPU triangle rendering, exact compute rasterization, and readback.
+//! Host GPU triangle rendering and readback.
 //!
 //! The [`TrianglePipelineRenderer`] owns or shares the device and queue.
 //! Draw completion waits for the exact submission index and observes the
@@ -122,7 +122,6 @@
 //! per-submission attachment and its `LoadOp::Load` cross-draw chaining
 //! within one submission stay exactly as before this slice.
 
-mod compute;
 mod device;
 mod error;
 mod fixture_upload;
@@ -135,7 +134,6 @@ mod submit;
 #[cfg(test)]
 mod tests;
 
-use compute::{ChainStatusReadback, ComputeHotColorBuffers, ComputeHotColorPlanScratch};
 use device::GpuDevice;
 use fixture_upload::FixtureUpload;
 use presentation::{
@@ -143,10 +141,6 @@ use presentation::{
 };
 use readback::ReadbackResourcePool;
 
-pub use compute::ComputeCoverageTriangle;
-#[cfg(all(test, feature = "host-gpu-tests"))]
-pub use compute::ComputeRasterSample;
-pub(crate) use compute::{ComputeHotColorBatch, ComputeHotColorDispatch};
 pub(crate) use device::depth_pipeline_index;
 pub use device::{TrianglePipelineDeviceOutcome, UninitializedTrianglePipeline};
 pub use error::TrianglePipelineError;
@@ -216,41 +210,12 @@ pub struct TrianglePipelineRenderer {
     /// [`depth_pipeline_index`]; see module doc and [`device::DEPTH_STENCIL_VARIANTS`].
     pipelines: [wgpu::RenderPipeline; 4],
     bind_group_layout: wgpu::BindGroupLayout,
-    /// Precreated transport-only compute pipeline for qualifying a dynamic
-    /// packed-RGBA16 target before raster arithmetic is admitted.
-    #[cfg(all(test, feature = "host-gpu-tests"))]
-    compute_raster_round_trip_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
-    /// Exact integer coverage prototype. It writes one 0..=8 count per
-    /// target pixel and triangle; no color or production state reaches it.
-    #[cfg(all(test, feature = "host-gpu-tests"))]
-    compute_triangle_coverage_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
-    /// Complete color-producing prototype for the leading WM2000 census
-    /// state. It remains outside production dispatch until byte differential
-    /// and the >=3 ms live kill gate pass.
-    compute_triangle_color_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// Binding 9's shared dummy resource for every fixture in a submission
     /// whose `reads_framebuffer_color` is false -- one always-allocated
     /// buffer reused across every non-reading fixture and every submission,
     /// never a per-fixture or per-submission allocation.
     framebuffer_color_dummy_buffer: wgpu::Buffer,
     fixture_upload: FixtureUpload,
-    /// High-water resource set for the exact compute-color path. Recreated
-    /// only when a later batch exceeds a variable capacity; identical
-    /// steady-state draws rewrite and reuse every GPU allocation.
-    compute_hot_color_buffers: Vec<ComputeHotColorBuffers>,
-    /// One high-water readback for every status range in an ordered chain.
-    /// Distinct offsets retain per-batch failure attribution while one map
-    /// replaces a map/poll callback cycle per semantic batch.
-    compute_hot_color_chain_status_readback: Option<ChainStatusReadback>,
-    /// Host-only two-pass planner storage. Every live element is overwritten
-    /// before it is observed; retaining capacities removes target-sized heap
-    /// churn without retaining dispatch, TMEM, or checkpoint ownership.
-    compute_hot_color_plan_scratch: ComputeHotColorPlanScratch,
-    compute_hot_color_resource_generations: u64,
-    /// Cached bind groups for `compute_triangle_hot_color_chain_checkpoints`,
-    /// invalidated only when `compute_hot_color_resource_generations` advances.
-    compute_hot_color_chain_groups: Vec<wgpu::BindGroup>,
-    compute_hot_color_chain_groups_generation: u64,
     /// Pooled readback textures/buffers reused across `submit_with_readback`
     /// calls of the same extent.
     readback_pool: Option<ReadbackResourcePool>,

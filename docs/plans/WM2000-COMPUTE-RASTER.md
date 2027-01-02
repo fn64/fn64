@@ -1,6 +1,9 @@
 # WM2000 exact compute-raster execution plan
 
-Status: active architecture pivot, 2026-08-23.
+Status: **Retired** by owner Decision #32 on 2027-01-02. The plan and
+measurements below are historical. The opt-in triangle compute path and
+its controls were removed after the 240-batch replay routed all 4,740
+members through the CPU. The separate GPU tile rasterizer remains in use.
 
 ## December 5, 2026 WM2000 task replay
 
